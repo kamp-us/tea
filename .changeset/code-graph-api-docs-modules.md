@@ -20,7 +20,7 @@ src/index.ts:25  Queue  no doc block
 api docs: 45 exports, 9 modules and 7 barrel lines judged, 2 with a finding
 ```
 
-A module file is a file the report reads whole: a map entry's file, or the file behind `export * as Name from "./file"` or `import * as Name from "./file"; export { Name }`. Its module block is the first `/** … */` comment above its first statement when that statement is an import or a second `/** … */` comment follows; one block alone above an `export` belongs to that export. A barrel line is an `export * as Name from "…"` statement, judged whatever it names. The doc gate (`--ci`, `--accept-api-docs`) holds both in `api-docs-ledger.json` under `block: "module"` and `block: "barrel"`.
+A module file is a file the report reads whole: a map entry's file, or the file behind `export * as Name from "./file"` or `import * as Name from "./file"; export { Name }`. A JSON module is not one. Its module block is the first `/** … */` comment above its first statement when that statement is an import or a second `/** … */` comment follows; one block alone above an `export` belongs to that export. A barrel line is an `export * as Name from "…"` statement, judged whatever it names, and found when the published name reaches it directly or through named re-exports and renames. The doc gate (`--ci`, `--accept-api-docs`) holds both in `api-docs-ledger.json` under `block: "module"` and `block: "barrel"`.
 
 A shape with only an `export` rule prints what it printed. Two things changed for a caller that reads the data:
 

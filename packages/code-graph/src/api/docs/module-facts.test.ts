@@ -318,6 +318,25 @@ describe("readApiDocFacts: which files are module files", { timeout: 120_000 }, 
     expect(ofKind(facts, "export")).toEqual([]);
   });
 
+  it("judges a barrel line that does not resolve when it is reached through a re-export too", () => {
+    const { facts, gaps } = factsOf({
+      "src/index.ts": [
+        'export { Opt } from "./lines";',
+        'export { Far as Away } from "./hop";',
+        "export const kept = 1;",
+        "",
+      ].join("\n"),
+      "src/hop.ts": 'export { Far } from "./lines";\n',
+      "src/lines.ts": `${D}\nexport * as Opt from "optional-peer";\nexport * as Far from "./gone";\n`,
+    });
+    const barrels = ofKind(facts, "barrel");
+    expect(placed(barrels)).toEqual(["src/lines.ts:2 Opt", "src/lines.ts:3 Far"]);
+    expect(barrels.map((fact) => reaches(fact).join())).toEqual([". Opt", ". Away"]);
+    expect(barrels.map(({ text }) => text)).toEqual([D, null]);
+    expect(gaps.map(({ kind }) => kind)).toContain("no-declaration");
+    expect(placed(ofKind(facts, "module"))).toEqual(["src/index.ts:1 index.ts"]);
+  });
+
   it("judges a barrel line that does not resolve, and says the read has a gap", () => {
     const { facts, gaps } = factsOf({
       "src/index.ts": `${M}\n\n${D}\nexport * as Gone from "./gone";\n`,

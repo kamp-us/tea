@@ -493,7 +493,8 @@ api docs: 45 exports, 9 modules and 7 barrel lines judged, 3 with a finding
 - A module file is a file of your package that the report reads whole: a map
   entry's file, and the file behind `export * as Name from "./file"` or
   `import * as Name from "./file"; export { Name }`. A file reached only
-  through `export *` or a named re-export is not one. It is named by its file
+  through `export *` or a named re-export of its names is not one, and neither
+  is a JSON module, which can hold no comment. It is named by its file
   name (`Queue.ts`) and stands at its module block, or at line 1 without one.
 - The module block is the first `/** … */` comment above the file's first
   statement, when that statement is an import or a second `/** … */` comment
@@ -501,8 +502,10 @@ api docs: 45 exports, 9 modules and 7 barrel lines judged, 3 with a finding
   belongs to that statement, so a file that opens with an `export` needs two
   blocks, and the first is the module's.
 - A barrel line is an `export * as Name from "…"` statement in a file of your
-  package that publishes a name. It is named `Name`, stands at its own line,
-  and is judged whatever it names, a dependency included.
+  package that publishes a name, directly or through named re-exports and
+  renames (`export { Name } from "./lines"`). It is named `Name`, stands at its
+  own line, and is judged whatever it names, a dependency or a module that does
+  not resolve included.
 - A `skip` glob leaves a file out for these too: no module block is owed for
   it, and no barrel line in it is judged.
 
