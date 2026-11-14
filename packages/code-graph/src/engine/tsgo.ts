@@ -22,8 +22,9 @@ export type TypeProgram = {
   readonly symbolAt: (node: Node) => TsSymbol | undefined;
   readonly symbolsAt: (nodes: readonly Node[]) => readonly (TsSymbol | undefined)[];
   readonly aliasTarget: (symbol: TsSymbol) => TsSymbol | undefined;
-  // One step of an alias: what `export { a } from "./b"` names in `./b`, itself perhaps an alias.
-  readonly immediateAliasTarget: (symbol: TsSymbol) => TsSymbol | undefined;
+  // Aliases after this symbol, nearest first, excluding itself and the final non-alias; an
+  // alias counts whether or not its target resolves. A repeated symbol ends the chain.
+  readonly aliasesAfter: (symbol: TsSymbol) => readonly TsSymbol[];
   readonly shorthandValueSymbol: (assignment: Node) => TsSymbol | undefined;
   readonly declarations: (symbol: TsSymbol) => readonly Node[];
   readonly exportsOf: (moduleSymbol: TsSymbol) => ReadonlyMap<string, TsSymbol>;
@@ -183,10 +184,18 @@ function typeProgramOf(project: Project, close: () => void): TypeProgram {
     symbolsAt: (nodes) => (nodes.length === 0 ? [] : checker.getSymbolAtLocation(nodes)),
     aliasTarget: (symbol) =>
       (symbol.flags & SymbolFlags.Alias) === 0 ? undefined : checker.getAliasedSymbol(symbol),
-    immediateAliasTarget: (symbol) =>
-      (symbol.flags & SymbolFlags.Alias) === 0
-        ? undefined
-        : checker.getImmediateAliasedSymbol(symbol),
+    aliasesAfter: (symbol) => {
+      const aliases: TsSymbol[] = [];
+      const seen = new Set([symbol]);
+      while ((symbol.flags & SymbolFlags.Alias) !== 0) {
+        const next = checker.getImmediateAliasedSymbol(symbol);
+        if (next === undefined || (next.flags & SymbolFlags.Alias) === 0 || seen.has(next)) break;
+        seen.add(next);
+        aliases.push(next);
+        symbol = next;
+      }
+      return aliases;
+    },
     shorthandValueSymbol: (assignment) => checker.getShorthandAssignmentValueSymbol(assignment),
     declarations,
     exportsOf: (moduleSymbol) => {

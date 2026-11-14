@@ -59,22 +59,6 @@ function publishedNames(program: ts.TypeProgram, entryFile: string): readonly Pu
   }));
 }
 
-// The last symbol on the way is no alias: its declarations are the name's own, not a place it
-// passes through. Two files that re-export one name from each other come back to a symbol seen.
-function aliasDeclarations(program: ts.TypeProgram, exported: ts.TsSymbol): readonly ts.Node[] {
-  const declarations: ts.Node[] = [];
-  const seen = new Set([exported]);
-  let symbol = program.immediateAliasTarget(exported);
-  while (symbol !== undefined && !seen.has(symbol)) {
-    seen.add(symbol);
-    const target = program.immediateAliasTarget(symbol);
-    if (target === undefined) break;
-    declarations.push(...program.declarations(symbol));
-    symbol = target;
-  }
-  return declarations;
-}
-
 export function publishedDeclarations(
   program: ts.TypeProgram,
   holder: ts.TsSymbol,
@@ -86,7 +70,7 @@ export function publishedDeclarations(
       symbol,
       declarations: program.declarations(symbol),
       exportedAt: program.declarations(exported),
-      passedThrough: aliasDeclarations(program, exported),
+      passedThrough: program.aliasesAfter(exported).flatMap((alias) => program.declarations(alias)),
     };
   });
 }
