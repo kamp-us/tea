@@ -18,6 +18,7 @@ export type JudgedDeclaration = Omit<ApiDocFact, "text"> & {
 };
 
 export type ApiDocsReport = {
+  // One count per block kind the shape holds a rule for, 0 included.
   readonly judged: Readonly<Partial<Record<BlockKind, number>>>;
   readonly declarations: readonly JudgedDeclaration[];
 };

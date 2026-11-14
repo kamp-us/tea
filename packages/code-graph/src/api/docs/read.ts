@@ -109,6 +109,7 @@ function pickedDeclaration(declarations: readonly ts.Node[]): ts.Node | undefine
   return candidates.find((declaration) => !insideDeclaredModule(declaration)) ?? candidates[0];
 }
 
+// The `/** … */` comments among the leading comments at `position`, in source order.
 function docComments(source: ts.SourceFile, position: number): { text: string; pos: number }[] {
   const comments: { text: string; pos: number }[] = [];
   for (const comment of ts.getLeadingCommentRanges(source.text, position) ?? []) {
@@ -125,6 +126,8 @@ function docText(statement: ts.Node): string | null {
   return docComments(statement.getSourceFile(), statement.pos).at(-1)?.text ?? null;
 }
 
+// One block alone above a first statement that is not an import is that statement's own, and the
+// file has no module block (SPEC §13.10).
 function moduleBlock(source: ts.SourceFile): ReturnType<typeof docComments>[number] | undefined {
   const comments = docComments(source, 0);
   const first = source.statements[0];
@@ -150,6 +153,7 @@ class DeclarationRead {
     if (!this.scope.own(file)) return;
     const source = this.program.sourceFile(file);
     if (source === undefined) return;
+    // A file that imports and exports nothing has no symbol, and still owes its module block.
     this.moduleFile(source, { subpath, name: "" });
     const symbol = this.program.symbolAt(source);
     if (symbol === undefined) return;
@@ -194,6 +198,8 @@ class DeclarationRead {
     }
   }
 
+  // The package's own `export * as Name from "…"` statements among the places a name is exported.
+  // A line is judged whatever it names, so this runs before a name is left out.
   private barrelLines(sites: readonly ts.Node[], reached: ApiDocFact["reachedBy"][number]): void {
     for (const site of sites) {
       const source = site.getSourceFile();
@@ -250,6 +256,7 @@ class DeclarationRead {
     );
   }
 
+  // One fact per key however often it is reached, with each reach once.
   private remember(
     key: string,
     reached: ApiDocFact["reachedBy"][number],
