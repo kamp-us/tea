@@ -2,7 +2,6 @@ import path from "node:path";
 import * as ts from "../../engine/tsgo.js";
 import { findRepoRoot, toRelative } from "../../extract/project.js";
 import { byText } from "../../order.js";
-import { moduleSymbolOf } from "../../resolve.js";
 import { apiSubpaths, pathInside } from "../map.js";
 import {
   byFileThenPosition,
@@ -110,15 +109,31 @@ function pickedDeclaration(declarations: readonly ts.Node[]): ts.Node | undefine
   return candidates.find((declaration) => !insideDeclaredModule(declaration)) ?? candidates[0];
 }
 
-function docText(statement: ts.Node): string | null {
-  const source = statement.getSourceFile();
-  let text: string | null = null;
-  for (const comment of ts.getLeadingCommentRanges(source.text, statement.pos) ?? []) {
+function docComments(source: ts.SourceFile, position: number): { text: string; pos: number }[] {
+  const comments: { text: string; pos: number }[] = [];
+  for (const comment of ts.getLeadingCommentRanges(source.text, position) ?? []) {
     if (comment.kind !== ts.SyntaxKind.MultiLineCommentTrivia) continue;
     const written = source.text.slice(comment.pos, comment.end);
-    if (written.startsWith("/**") && written !== "/**/") text = written;
+    if (written.startsWith("/**") && written !== "/**/") {
+      comments.push({ text: written, pos: comment.pos });
+    }
   }
-  return text;
+  return comments;
+}
+
+function docText(statement: ts.Node): string | null {
+  return docComments(statement.getSourceFile(), statement.pos).at(-1)?.text ?? null;
+}
+
+function moduleBlock(source: ts.SourceFile): ReturnType<typeof docComments>[number] | undefined {
+  const comments = docComments(source, 0);
+  const first = source.statements[0];
+  return first === undefined ||
+    ts.isImportDeclaration(first) ||
+    ts.isImportEqualsDeclaration(first) ||
+    comments.length > 1
+    ? comments[0]
+    : undefined;
 }
 
 class DeclarationRead {
@@ -133,7 +148,10 @@ class DeclarationRead {
 
   from(file: string, subpath: string): void {
     if (!this.scope.own(file)) return;
-    const symbol = moduleSymbolOf(this.program, file);
+    const source = this.program.sourceFile(file);
+    if (source === undefined) return;
+    this.moduleFile(source, { subpath, name: "" });
+    const symbol = this.program.symbolAt(source);
     if (symbol === undefined) return;
     this.module(
       symbol,
@@ -153,6 +171,7 @@ class DeclarationRead {
     for (const { name, symbol, declarations, exportedAt } of exports) {
       if (name === "" || exportedOnlyByClassOrEnum(exportedAt)) continue;
       const reached = { subpath, name: `${prefix}${name}` };
+      this.barrelLines(exportedAt, reached);
       if (declarations.length === 0) {
         if (exportedAt.some((site) => this.scope.own(site.getSourceFile().fileName))) {
           this.gaps.push({ kind: "no-declaration", ...reached });
@@ -172,6 +191,21 @@ class DeclarationRead {
       const declaration = pickedDeclaration(declarations);
       if (declaration !== undefined) this.record(declaration, reached);
       this.namespace(symbol, declarations, subpath, `${reached.name}.`, active);
+    }
+  }
+
+  private barrelLines(sites: readonly ts.Node[], reached: ApiDocFact["reachedBy"][number]): void {
+    for (const site of sites) {
+      const source = site.getSourceFile();
+      if (!ts.isNamespaceExport(site) || !this.scope.own(source.fileName)) continue;
+      const statement = site.parent;
+      this.remember(`barrel:${nodeKey(statement)}`, reached, () => ({
+        block: "barrel",
+        file: this.scope.named(source.fileName),
+        line: source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1,
+        name: declaredName(site),
+        text: docText(statement),
+      }));
     }
   }
 
@@ -202,7 +236,12 @@ class DeclarationRead {
     );
     const keys = roots.map(nodeKey);
     if (keys.some((key) => active.has(key))) return;
-    for (const root of roots) this.modules.set(nodeKey(root), root);
+    for (const root of roots) {
+      this.modules.set(nodeKey(root), root);
+      if (ts.isSourceFile(root)) {
+        this.moduleFile(root, { subpath, name: prefix.slice(0, -1) });
+      }
+    }
     this.exportsOf(
       publishedDeclarations(this.program, symbol),
       subpath,
@@ -211,9 +250,11 @@ class DeclarationRead {
     );
   }
 
-  private record(declaration: ts.Node, reached: ApiDocFact["reachedBy"][number]): void {
-    const source = declaration.getSourceFile();
-    const key = nodeKey(declaration);
+  private remember(
+    key: string,
+    reached: ApiDocFact["reachedBy"][number],
+    read: () => Omit<ApiDocFact, "reachedBy">,
+  ): void {
     const previous = this.facts.get(key);
     if (previous !== undefined) {
       const duplicate = previous.reachedBy.some(
@@ -224,20 +265,39 @@ class DeclarationRead {
       }
       return;
     }
-    const statement = documentedStatement(declaration);
-    const names = [declaredName(declaration)];
-    for (let holder = declaration.parent; holder !== undefined; holder = holder.parent) {
-      if (ts.isModuleDeclaration(holder) && ts.isIdentifier(holder.name)) {
-        names.unshift(holder.name.text);
+    this.facts.set(key, { ...read(), reachedBy: [reached] });
+  }
+
+  private moduleFile(source: ts.SourceFile, reached: ApiDocFact["reachedBy"][number]): void {
+    this.remember(`module:${source.fileName}`, reached, () => {
+      const block = moduleBlock(source);
+      return {
+        block: "module",
+        file: this.scope.named(source.fileName),
+        line: block === undefined ? 1 : source.getLineAndCharacterOfPosition(block.pos).line + 1,
+        name: path.basename(source.fileName),
+        text: block?.text ?? null,
+      };
+    });
+  }
+
+  private record(declaration: ts.Node, reached: ApiDocFact["reachedBy"][number]): void {
+    this.remember(nodeKey(declaration), reached, () => {
+      const source = declaration.getSourceFile();
+      const statement = documentedStatement(declaration);
+      const names = [declaredName(declaration)];
+      for (let holder = declaration.parent; holder !== undefined; holder = holder.parent) {
+        if (ts.isModuleDeclaration(holder) && ts.isIdentifier(holder.name)) {
+          names.unshift(holder.name.text);
+        }
       }
-    }
-    this.facts.set(key, {
-      block: "export",
-      file: this.scope.named(source.fileName),
-      line: source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1,
-      name: names.join("."),
-      reachedBy: [reached],
-      text: docText(statement),
+      return {
+        block: "export",
+        file: this.scope.named(source.fileName),
+        line: source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1,
+        name: names.join("."),
+        text: docText(statement),
+      };
     });
   }
 }

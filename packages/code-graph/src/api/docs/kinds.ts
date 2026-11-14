@@ -3,6 +3,8 @@ import type { DocRule } from "./shape.js";
 
 export const BLOCK_KINDS = {
   export: { noBlock: "no doc block", singular: "export", plural: "exports" },
+  module: { noBlock: "no module block", singular: "module", plural: "modules" },
+  barrel: { noBlock: "no doc block", singular: "barrel line", plural: "barrel lines" },
 } satisfies Record<string, { noBlock: string; singular: string; plural: string }>;
 
 export type BlockKind = keyof typeof BLOCK_KINDS;
