@@ -451,6 +451,8 @@ its own:
 | `skip` | Globs over a file's path relative to `<directory>`. A file that matches is not judged. Optional. |
 | `order` | The order tags stand in. A tag it does not name is not order-checked. Optional. |
 | `export` | The rule for a published declaration's doc block. |
+| `module` | The rule for the module block at the top of a module file. |
+| `barrel` | The rule for the doc block above a barrel line, `export * as Name from "…"`. |
 | `block` | `"required"` or `"optional"`: whether a declaration with no block is a finding. An optional block that is there is still held to the rest of the rule. |
 | `description` | `"required"` or `"optional"`: whether a block with an empty description is a finding. |
 | `required`, `forbidden` | Tags a block must carry, and tags it must not. Both optional. |
@@ -473,7 +475,36 @@ or under two names is one declaration, an overload set is judged on its first
 signature, and the members behind `export * as Name` or inside an
 `export namespace Name` are judged as declarations of their own. A name declared in a dependency is not judged. `--json`
 prints `{ declarations, gaps, judged }`, where each declaration with a finding
-carries its `findings` and every `{ subpath, name }` that reaches it.
+carries its `block` kind, its `findings` and every `{ subpath, name }` that
+reaches it, and `judged` holds one count per kind the shape has a rule for
+(`{ "export": 37 }`).
+
+A shape holds a rule for each kind of block it wants judged, and needs at
+least one. With a `module` and a `barrel` rule beside `export`, the report
+also judges the top of each module file and each barrel line:
+
+```
+src/Queue.ts:1  Queue.ts  no module block
+src/index.ts:25  Queue  no doc block
+src/index.ts:29  Retry  missing @stability
+api docs: 45 exports, 9 modules and 7 barrel lines judged, 3 with a finding
+```
+
+- A module file is a file of your package that the report reads whole: a map
+  entry's file, and the file behind `export * as Name from "./file"` or
+  `import * as Name from "./file"; export { Name }`. A file reached only
+  through `export *` or a named re-export is not one. It is named by its file
+  name (`Queue.ts`) and stands at its module block, or at line 1 without one.
+- The module block is the first `/** … */` comment above the file's first
+  statement, when that statement is an import or a second `/** … */` comment
+  follows. One block alone above a first statement that is not an import
+  belongs to that statement, so a file that opens with an `export` needs two
+  blocks, and the first is the module's.
+- A barrel line is an `export * as Name from "…"` statement in a file of your
+  package that publishes a name. It is named `Name`, stands at its own line,
+  and is judged whatever it names, a dependency included.
+- A `skip` glob leaves a file out for these too: no module block is owed for
+  it, and no barrel line in it is judged.
 
 When the read could not see everything, it says so on stderr, one
 `code-graph: warning:` line per gap, and in `gaps` of `--json`: a re-export
@@ -517,8 +548,9 @@ git command and no emit.
 ```
 
 - An entry is keyed by `(scope, block, file, name)`: the package, the block
-  kind, the file relative to `<directory>` and the declaration's name as the
-  report prints it. It holds no line number, so code moving inside a file
+  kind (`export`, `module` or `barrel`), the file relative to `<directory>`
+  and the name the report prints, so a module file and a barrel line are
+  entries like a declaration. It holds no line number, so code moving inside a file
   changes nothing. `reason` is required.
 - It records a declaration, never its findings. An excused declaration stays
   excused while its findings change, until its doc block is in shape.

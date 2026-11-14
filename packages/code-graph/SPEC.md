@@ -907,7 +907,18 @@ The view says what a package publishes. This report says whether each published 
 - Three things a package can publish are not declarations here, and are not judged wherever they are reached: a class's static and an enum's member, which belong to their class or enum; a property assigned onto a function (`make.defaults = …`); and a type a JavaScript file declares inside a comment (`@typedef`, `@callback`).
 - A name that stands for a JSON module (`import pkg from "./package.json"; export { pkg }`) has no declaration of its own: it is not judged and is no gap.
 
+**Which module files and barrel lines are judged.** A shape can also hold a rule for the block at the top of a module file and for the block above a barrel line. Each is one more thing the report judges, and the rest of this section calls it a declaration like the others: it is a line of the report, an item of `declarations` and an entry of the doc gate (§13.11).
+
+- A module file is one of the package's own source files that the report reads whole: the file of a map entry, and the file behind a name that publishes a whole module (`export * as Name from "./module"`, or `import * as Name from "./module"; export { Name }`), and so on through a module inside a module. A map entry's file is a module file whether or not it imports or exports anything. A file reached only through `export *` or a named re-export is not a module file: its names are judged as declarations, and it is no module of its own to a reader. A `declare module "…"` block is not a file and owes no module block.
+- A module file is one declaration however often it is read. It is named by its file's name with the extension (`Deferred.ts`) and stands at the line of its module block, or at line 1 when it has none. It keeps every `{ subpath, name }` it is read under, where `name` is the name that publishes it (`Units`, `Outer.Inner`) and is empty for a map entry.
+- A barrel line is an `export * as Name from "…"` statement in one of the package's own files that publishes a name the report reached. It is judged whatever it names, an own module, a dependency's or one that does not resolve, because the line is the package's own text. It is named `Name` and stands at the statement's line. `import * as Name …; export { Name }` publishes a module too, in two statements, and is not a barrel line.
+- A file that matches a `skip` glob is out for these as for declarations: no module block is owed for it and no barrel line in it is judged.
+
 **The doc block of a declaration** is the last `/** … */` comment among the leading comments of its statement, as TypeScript attaches them. `/**/` is no block. A line comment between the block and the declaration changes nothing. A description block followed by a second block reads as the second block alone, so `/** Describes it. */` above `/** @internal */` is a block with an empty description.
+
+**The doc block of a barrel line** is found the same way: the last `/** … */` comment among the leading comments of the statement.
+
+**The module block of a file** is the first `/** … */` comment before the file's first statement, among that statement's leading comments (in a file with no statement, before its end), when one of these holds: the first statement is an import (`import …` or `import x = require(…)`), the file has no statement, or a second `/** … */` comment follows it there. One block alone above a first statement that is not an import is that statement's own, as the paragraph above reads it, and the file has no module block. So a file that opens with an `export` puts two blocks there, and the first is the module's. `/**/` is no block, and a line comment or a `/* … */` comment before the block changes nothing. The report cannot tell a license header written as `/** … */` from a module block: the first one is the module's.
 
 **The parts of a block.** Each line loses its leading whitespace, one `*` and one space.
 
@@ -935,6 +946,8 @@ The view says what a package publishes. This report says whether each published 
 | `skip` | Globs (`src/kinds/glob.ts`) matched against a file's path relative to the analyzed path, `/`-separated. Optional; no glob is rewritten, so `*.test-support.ts` alone matches only a file at the root. |
 | `order` | The order tags stand in, for every block kind. Optional. |
 | `export` | The rule for the doc block of a published declaration. A block kind with no rule is not judged. |
+| `module` | The rule for the module block of a module file. Optional, like every rule; the file needs at least one. |
+| `barrel` | The rule for the doc block of a barrel line. |
 | a rule's `block` | A required key. `"required"`: a declaration with no block is a finding. `"optional"`: it is not, and a block that is there is still held to the rest of the rule. |
 | a rule's `description` | A required key. `"required"`: a block with an empty description is a finding. `"optional"`: it is not. |
 | a rule's `required`, `forbidden` | Tags a block must carry, and tags it must not. Both optional. |
@@ -946,6 +959,10 @@ A tag is written with its `@` and compared as written, so `@Category` is not `@c
 | Block kind | Whose block | With no block it reads |
 |---|---|---|
 | `export` | a published declaration | `no doc block` |
+| `module` | a module file | `no module block` |
+| `barrel` | a barrel line, `export * as Name from "…"` | `no doc block` |
+
+A row also holds the noun the count line uses for its kind: `export` and `exports`, `module` and `modules`, `barrel line` and `barrel lines`.
 
 **Finding kinds** are the rows of `FINDING_KINDS` in the same file. The rows stand in the order the findings of one declaration print in; this table is that order, and nothing else decides it.
 
@@ -967,7 +984,7 @@ src/ledger/Log.ts:57  open  missing @category
 api docs: 37 exports judged, 2 with a finding
 ```
 
-Declarations print by file, then line, then name, each compared by code unit; the findings of one declaration print in the order of the table above. `<file>` is relative to the analyzed path and `/`-separated, and no absolute path is printed. The count line names how many declarations were judged and how many of them have a finding (`1 export`, `2 exports`). `--json` prints one object with sorted keys:
+Declarations print by file, then line, then name, each compared by code unit; the findings of one declaration print in the order of the table above. `<file>` is relative to the analyzed path and `/`-separated, and no absolute path is printed. The count line names, for each block kind the shape holds a rule for, in the order of the block-kind table, how many were judged, and then how many of them all have a finding. With a rule for `export` alone it reads as above (`0 exports`, `1 export`, `2 exports`); a kind with a rule and nothing to judge is counted as 0; with all three, `api docs: 37 exports, 6 modules and 5 barrel lines judged, 4 with a finding`. Two kinds are joined by ` and `, three by `, ` and then ` and `. `--json` prints one object with sorted keys:
 
 ```json
 {
@@ -982,11 +999,11 @@ Declarations print by file, then line, then name, each compared by code unit; th
     }
   ],
   "gaps": [],
-  "judged": 37
+  "judged": { "export": 37 }
 }
 ```
 
-`declarations` holds only the declarations with a finding, in print order. A finding is `{ kind }`, with `tag` for `missing-tag` and `forbidden-tag`, and `tag` and `before` for `tag-out-of-order`, where `tag` stands too early and `before` is the tag it stands in front of. `reachedBy` is sorted by subpath, then name.
+`judged` holds one count per block kind the shape holds a rule for. `declarations` holds only the declarations with a finding, in print order; `block` says which kind each is. A finding is `{ kind }`, with `tag` for `missing-tag` and `forbidden-tag`, and `tag` and `before` for `tag-out-of-order`, where `tag` stands too early and `before` is the tag it stands in front of. `reachedBy` is sorted by subpath, then name.
 
 **A read that could not see everything says so.** A declaration the read never found would otherwise be missing from the count with no sign. Each gap is one warning line on stderr, and one item of `gaps` in `--json`; stdout's finding lines and the exit code do not change.
 
@@ -1006,13 +1023,13 @@ Gaps print in the table's order, and inside a kind by file then specifier, by fi
 
 **Flags and exit codes.** `--api <map> --api-docs <shape>` prints the report and exits 0 whatever it finds. It takes `--json`, `--pretty` and `--out`; with `--ci` or `--accept-api-docs` it is the doc gate (§13.11). Exit 2, with one stderr line and nothing written: `--api-docs` without `--api`; `--api-docs` beside any other flag but the doc gate's (§13.11), `--api-base`, `--api-policy`, `--accept-api` and a `--reason` with no `--accept-api-docs` among them; an unreadable or invalid shape file, which is read before the map's entries are checked and before any program opens; an invalid map (§13.2); and no tsconfig for `<path>`. Exit 3 as in §13.6. With `--api-docs` absent, every other run of §13.6 prints the bytes and exits with the code it did before.
 
-**Library.** `@demlik/code-graph/api` exports the reader, the judgment and the schema (§13.7). `readApiDocFacts(root, map, options?)` returns `{ facts, gaps }`: one fact per declaration (`block`, `file`, `line`, `name`, `reachedBy`, and `text`, the doc block as written or `null`), unjudged and with no skip applied. `judgeApiDocs(facts, shape)` is pure: it applies `skip` and the rules and returns `{ judged, declarations }`. The CLI reads the two files, calls the two functions and prints.
+**Library.** `@demlik/code-graph/api` exports the reader, the judgment and the schema (§13.7). `readApiDocFacts(root, map, options?)` returns `{ facts, gaps }`: one fact per declaration of every block kind, module files and barrel lines included (`block`, `file`, `line`, `name`, `reachedBy`, and `text`, the doc block as written or `null`), unjudged and with no skip applied. `judgeApiDocs(facts, shape)` is pure: it applies `skip` and the rules of the kinds the shape holds, and returns `{ judged, declarations }`. The CLI reads the two files, calls the two functions and prints.
 
 ### 13.11 The doc gate (`--api <map> --api-docs <shape> --ci`)
 
 The doc report lists and exits 0, so a new public export with no doc block still lands green. The gate fails that run. It is the API ledger (§13.9) with another file, another key and another measure, and it keeps that section's rules one for one; `src/api/ledger/` holds one ledger and a row for each of the two.
 
-`api-docs-ledger.json` at the repo root, beside `api-ledger.json`, holds one entry per excused declaration, `{ scope, block, file, name, reason }`, written with sorted keys and sorted by scope, block, file, then name, each compared by code unit. `scope` is as in §13.9. `block`, `file` and `name` are the report's own (§13.10): the block kind, the file relative to `<path>`, and the declaration's name with its namespaces. An entry is keyed by `(scope, block, file, name)`. It records a declaration and never its findings: an excused declaration stays excused while its findings change, and is one entry until its doc block is in shape. It holds no line number, so code moving inside a file changes nothing.
+`api-docs-ledger.json` at the repo root, beside `api-ledger.json`, holds one entry per excused declaration, `{ scope, block, file, name, reason }`, written with sorted keys and sorted by scope, block, file, then name, each compared by code unit. `scope` is as in §13.9. `block`, `file` and `name` are the report's own (§13.10): the block kind (`export`, `module` or `barrel`), the file relative to `<path>`, and the declaration's name, with its namespaces for an export. An entry is keyed by `(scope, block, file, name)`. It records a declaration and never its findings: an excused declaration stays excused while its findings change, and is one entry until its doc block is in shape. It holds no line number, so code moving inside a file changes nothing.
 
 - **`--api <map> --api-docs <shape> --ci`** runs the report and **exits 1** when a declaration with a finding has no entry, printing each such declaration's finding lines as the report prints them (§13.10), indented by two spaces. It never fails because an entry is stale: it rewrites the ledger without the run's scope's entries whose declaration has no finding in this run, and prints them. The declaration's block may be in shape now, or the declaration is gone, renamed, moved to another file, no longer published, or in a file the shape skips; an entry does not say which. Entries of other scopes are untouched, and a run with nothing to prune does not write. An absent ledger holds nothing, so every declaration with a finding fails.
 - **`--api <map> --api-docs <shape> --accept-api-docs --reason "<text>"`** is the only way the ledger grows: it adds every unrecorded declaration with a finding of the run's scope, each carrying the trimmed reason, and prunes as `--ci` does. An entry already held keeps the reason it has.

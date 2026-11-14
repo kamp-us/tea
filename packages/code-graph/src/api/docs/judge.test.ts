@@ -191,7 +191,7 @@ describe("judgeApiDocs: many facts", () => {
 
   it("counts what it judged, lists only declarations with a finding, by file, line and name in code-unit order", () => {
     const report = judgeApiDocs(facts, shape);
-    expect(report.judged).toBe(5);
+    expect(report.judged).toEqual({ export: 5 });
     expect(report.declarations.map(({ file, line, name }) => `${file}:${line} ${name}`)).toEqual([
       "src/a.ts:4 Z",
       "src/a.ts:4 z",
@@ -217,11 +217,64 @@ describe("judgeApiDocs: many facts", () => {
 
   it("matches a skip glob as written: a bare *.x reaches only the root", () => {
     const bare = shapeOf({}, { skip: ["*.test-support.ts"] });
-    expect(judgeApiDocs(facts, bare).judged).toBe(7);
+    expect(judgeApiDocs(facts, bare).judged).toEqual({ export: 7 });
   });
 
   it("is pure: frozen input, equal output twice", () => {
     const frozen = Object.freeze(facts.map((one) => Object.freeze(one)));
     expect(judgeApiDocs(frozen, shape)).toEqual(judgeApiDocs(frozen, shape));
+  });
+});
+
+describe("judgeApiDocs: a rule per block kind", () => {
+  const MODULE = { block: "required", description: "required", required: ["@stability"] };
+  const BARREL = { block: "required", description: "optional", forbidden: ["@category"] };
+  const facts = [
+    fact(GOOD, { name: "fine" }),
+    fact(null, { block: "module", name: "a.ts" }),
+    fact(GOOD, { block: "module", file: "src/b.ts", name: "b.ts" }),
+    fact(block("@stability stable"), { block: "module", file: "src/c.ts", name: "c.ts" }),
+    fact(null, { block: "barrel", line: 4, name: "A" }),
+    fact(GOOD, { block: "barrel", line: 9, name: "B" }),
+    fact(block("@stability stable"), { block: "barrel", line: 12, name: "C" }),
+  ];
+  const found = (shape: ReturnType<typeof shapeOf>): string[] =>
+    judgeApiDocs(facts, shape).declarations.map(
+      ({ block: kind, name, findings: list }) =>
+        `${kind} ${name}: ${list.map(({ kind: finding }) => finding).join(", ")}`,
+    );
+
+  it("holds each kind to its own rule and counts each kind", () => {
+    const shape = shapeOf({}, { module: MODULE, barrel: BARREL });
+    expect(judgeApiDocs(facts, shape).judged).toEqual({ export: 1, module: 3, barrel: 3 });
+    expect(found(shape)).toEqual([
+      "module a.ts: missing-block",
+      "barrel A: missing-block",
+      "barrel B: forbidden-tag",
+      "module c.ts: missing-description",
+    ]);
+  });
+
+  it("neither judges nor counts a kind the shape holds no rule for", () => {
+    const exports = shapeOf();
+    expect(judgeApiDocs(facts, exports).judged).toEqual({ export: 1 });
+    expect(found(exports)).toEqual([]);
+
+    const modules = ApiDocsShapeSchema.parse({ module: MODULE });
+    expect(judgeApiDocs(facts, modules).judged).toEqual({ module: 3 });
+    expect(found(modules)).toEqual([
+      "module a.ts: missing-block",
+      "module c.ts: missing-description",
+    ]);
+  });
+
+  it("counts a kind it found nothing of as 0", () => {
+    const shape = shapeOf({}, { module: MODULE, barrel: BARREL });
+    expect(judgeApiDocs([fact(GOOD)], shape).judged).toEqual({ export: 1, module: 0, barrel: 0 });
+  });
+
+  it("skips a file for every kind", () => {
+    const shape = shapeOf({}, { module: MODULE, barrel: BARREL, skip: ["src/a.ts"] });
+    expect(judgeApiDocs(facts, shape).judged).toEqual({ export: 0, module: 2, barrel: 0 });
   });
 });

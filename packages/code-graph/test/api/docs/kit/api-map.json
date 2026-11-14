@@ -1,0 +1,18 @@
+{
+  ".": {
+    "entry": "src/index.ts",
+    "tier": "stable"
+  },
+  "./clock": {
+    "entry": "src/Clock.ts",
+    "tier": "stable"
+  },
+  "./extras": {
+    "entry": "src/extras/index.ts",
+    "tier": "experimental"
+  },
+  "./testing": {
+    "entry": "src/testing/index.ts",
+    "tier": "experimental"
+  }
+}

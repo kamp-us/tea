@@ -35,7 +35,7 @@ type Declaration = {
   findings: Finding[];
   reachedBy: { subpath: string; name: string }[];
 };
-type Json = { judged: number; declarations: Declaration[]; gaps: unknown[] };
+type Json = { judged: Record<string, number>; declarations: Declaration[]; gaps: unknown[] };
 
 const lines = (stdout: string): string[] => stdout.trimEnd().split("\n");
 
@@ -112,7 +112,7 @@ describe("code-graph --api <map> --api-docs <shape>", { timeout: 120_000 }, () =
     const out = report("--json").stdout;
     expect(out).not.toContain(root);
     const { judged, declarations, gaps } = JSON.parse(out) as Json;
-    expect(judged).toBe(48);
+    expect(judged).toEqual({ export: 48 });
     expect(gaps).toEqual([]);
     expect(declarations.map(({ file, line, name }) => `${file}:${line} ${name}`)).toEqual([
       ...new Set(

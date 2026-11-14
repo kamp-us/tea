@@ -15,6 +15,14 @@ export const DOCS_REPORT = fs.readFileSync(
   path.join(DOCS_FIXTURE, "expected", "report.txt"),
   "utf8",
 );
+
+// A second committed package beside it (test/api/docs/kit), for the module block of a file and the
+// doc block of a barrel line: `@demo/kit`, four subpaths, a barrel of seven `export * as` lines
+// over nine module files, and 45 published declarations.
+export const KIT_FIXTURE = path.join(DOCS_FIXTURE, "kit");
+export const KIT_MAP = path.join(KIT_FIXTURE, "api-map.json");
+export const KIT_SHAPE = path.join(KIT_FIXTURE, "shape.json");
+export const KIT_REPORT = fs.readFileSync(path.join(KIT_FIXTURE, "expected", "report.txt"), "utf8");
 const CLI = path.join(PACKAGE_DIR, "src", "index.ts");
 
 export function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
@@ -43,6 +51,24 @@ export function writeDocsPackage(root: string): void {
 export function docsPackage(): string {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "code-graph-docs-")));
   writeDocsPackage(root);
+  return root;
+}
+
+// A throwaway copy of the kit package, in a folder that is no git repository.
+export function kitPackage(): string {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "code-graph-kit-")));
+  fs.cpSync(path.join(KIT_FIXTURE, "base"), root, { recursive: true });
+  return root;
+}
+
+// A throwaway package of `files`, with a tsconfig over `src`.
+export function packageOf(files: Readonly<Record<string, string>>): string {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "code-graph-docs-")));
+  writeFiles(root, {
+    "package.json": '{ "name": "@demo/written" }\n',
+    "tsconfig.json": fs.readFileSync(path.join(DOCS_FIXTURE, "base", "tsconfig.json"), "utf8"),
+    ...files,
+  });
   return root;
 }
 

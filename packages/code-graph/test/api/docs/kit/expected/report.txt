@@ -1,0 +1,11 @@
+src/Cache.ts:1  Cache.ts  no module block
+src/Codec.ts:1  Codec.ts  the description is empty
+src/Queue.ts:1  Queue.ts  no module block
+src/Queue.ts:33  take  no doc block
+src/Trace.ts:3  Trace.ts  @category is forbidden
+src/extras/index.ts:31  STARTED  missing @category
+src/index.ts:25  Queue  no doc block
+src/index.ts:29  Retry  missing @stability
+src/index.ts:29  Retry  @category is forbidden
+src/testing/fakes.ts:21  fakeCache  no doc block
+api docs: 45 exports, 9 modules and 7 barrel lines judged, 9 with a finding

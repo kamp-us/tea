@@ -1,0 +1,21 @@
+{
+  "skip": ["**/internal/**"],
+  "order": ["@deprecated", "@see", "@stability", "@category", "@since"],
+  "export": {
+    "block": "required",
+    "description": "required",
+    "required": ["@stability", "@category"]
+  },
+  "module": {
+    "block": "required",
+    "description": "required",
+    "required": ["@stability"],
+    "forbidden": ["@category"]
+  },
+  "barrel": {
+    "block": "required",
+    "description": "optional",
+    "required": ["@stability"],
+    "forbidden": ["@category"]
+  }
+}

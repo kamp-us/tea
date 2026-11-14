@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readApiDocFacts } from "../../api.js";
+import { type ApiDocFact, readApiDocFacts } from "../../api.js";
 import { DOCS_SHAPE, removePackage, runDocsCli, writeFiles } from "./docs-package.fixture.js";
 
 // A read that could not see everything says so (SPEC §13.10): a declaration the read never found
@@ -44,6 +44,10 @@ beforeEach(() => {
 afterEach(() => removePackage(root));
 
 const MAP = { ".": { entry: "src/index.ts" } };
+// The published declarations among the facts. A module file and a barrel line are facts too, and
+// `modules.test.ts` reads those.
+const exportsOf = (facts: readonly ApiDocFact[]): ApiDocFact[] =>
+  facts.filter(({ block }) => block === "export");
 const WARNING = "code-graph: warning: ";
 const UNRESOLVED = (specifier: string, file = "src/index.ts"): string =>
   `${WARNING}${file} names "${specifier}", which the read could not resolve; a name behind it is not judged`;
@@ -77,7 +81,7 @@ describe(
     it("carries the same gaps in --json and returns them from the reader", () => {
       const map = JSON.parse(BROKEN["map.json"] as string);
       const { facts, gaps } = readApiDocFacts(root, map);
-      expect(facts.map(({ name }) => name)).toEqual(["fine"]);
+      expect(exportsOf(facts).map(({ name }) => name)).toEqual(["fine"]);
       expect(gaps.map((gap) => gap.kind)).toEqual([
         "unresolved-specifier",
         "unresolved-specifier",
@@ -115,7 +119,11 @@ describe(
       });
       const { facts, gaps } = readApiDocFacts(root, MAP);
       expect(gaps).toEqual([]);
-      expect(facts.map(({ name }) => name).sort()).toEqual(["fine", "uses"]);
+      expect(
+        exportsOf(facts)
+          .map(({ name }) => name)
+          .sort(),
+      ).toEqual(["fine", "uses"]);
     });
 
     it("takes a broken file and a missing module in a dependency as no gap", () => {
@@ -128,7 +136,7 @@ describe(
       });
       const { facts, gaps } = readApiDocFacts(root, MAP);
       expect(gaps).toEqual([]);
-      expect(facts.map(({ name }) => name)).toEqual(["fine"]);
+      expect(exportsOf(facts).map(({ name }) => name)).toEqual(["fine"]);
     });
 
     it("keeps a gap in a file the shape skips, since a re-export there can lead out of it", () => {
@@ -158,7 +166,7 @@ describe(
       });
       const { facts, gaps } = readApiDocFacts(root, MAP);
       expect(gaps).toEqual([]);
-      expect(facts.map(({ name }) => name)).toEqual(["fine"]);
+      expect(exportsOf(facts).map(({ name }) => name)).toEqual(["fine"]);
     });
 
     it("reads a class merged with a namespace with no gap, and only the namespace's members", () => {
@@ -177,8 +185,12 @@ describe(
       });
       const { facts, gaps } = readApiDocFacts(root, MAP);
       expect(gaps).toEqual([]);
-      expect(facts.map(({ name }) => name).sort()).toEqual(["Svc", "Svc.Opts"]);
-      expect(facts.find(({ name }) => name === "Svc.Opts")?.reachedBy).toEqual([
+      expect(
+        exportsOf(facts)
+          .map(({ name }) => name)
+          .sort(),
+      ).toEqual(["Svc", "Svc.Opts"]);
+      expect(exportsOf(facts).find(({ name }) => name === "Svc.Opts")?.reachedBy).toEqual([
         { subpath: ".", name: "Svc.Opts" },
       ]);
     });
@@ -192,7 +204,9 @@ describe(
       });
       const { facts, gaps } = readApiDocFacts(vendored, MAP);
       expect(gaps).toEqual([]);
-      expect(facts.map(({ file, name }) => `${file} ${name}`)).toEqual(["src/index.ts fine"]);
+      expect(exportsOf(facts).map(({ file, name }) => `${file} ${name}`)).toEqual([
+        "src/index.ts fine",
+      ]);
     });
 
     it("judges an augmented name where it is declared, whatever the augmenting file is called", () => {
@@ -208,10 +222,10 @@ describe(
       });
       const { facts, gaps } = readApiDocFacts(root, MAP);
       expect(gaps).toEqual([]);
-      expect(facts.map(({ file, line, name }) => `${file}:${line} ${name}`)).toEqual([
+      expect(exportsOf(facts).map(({ file, line, name }) => `${file}:${line} ${name}`)).toEqual([
         "src/core.ts:7 Options",
       ]);
-      expect(facts[0]?.text).toContain("Stays fine.");
+      expect(exportsOf(facts)[0]?.text).toContain("Stays fine.");
     });
 
     it("leaves a dependency's name out when an own file augments it", () => {
@@ -226,7 +240,7 @@ describe(
       });
       const { facts, gaps } = readApiDocFacts(root, MAP);
       expect(gaps).toEqual([]);
-      expect(facts.map(({ name }) => name)).toEqual(["fine"]);
+      expect(exportsOf(facts).map(({ name }) => name)).toEqual(["fine"]);
     });
   },
 );

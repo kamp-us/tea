@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ApiDocsShapeSchema } from "../../api.js";
-import { DOCS_SHAPE } from "./docs-package.fixture.js";
+import { DOCS_SHAPE, KIT_SHAPE } from "./docs-package.fixture.js";
 
 // The shape file's schema (SPEC §13.10): strict, with no tag and no rule of its own.
 const RULE = { block: "required", description: "required" };
+const NOTHING = { block: "optional", description: "optional" };
 
 describe("ApiDocsShapeSchema", () => {
   it("parses the fixture's shape as written", () => {
@@ -17,6 +18,22 @@ describe("ApiDocsShapeSchema", () => {
       skip: [],
       order: [],
       export: { ...RULE, required: [], forbidden: [] },
+    });
+  });
+
+  it("parses the kit's shape, with a rule for every block kind, as written", () => {
+    const written = JSON.parse(fs.readFileSync(KIT_SHAPE, "utf8"));
+    expect(ApiDocsShapeSchema.parse(written)).toEqual({
+      ...written,
+      export: { ...written.export, forbidden: [] },
+    });
+  });
+
+  it.each(["export", "module", "barrel"])("accepts a shape whose one rule is %s", (kind) => {
+    expect(ApiDocsShapeSchema.parse({ [kind]: RULE })).toEqual({
+      skip: [],
+      order: [],
+      [kind]: { ...RULE, required: [], forbidden: [] },
     });
   });
 
@@ -42,6 +59,13 @@ describe("ApiDocsShapeSchema", () => {
     ["a glob that does not compile", { skip: ["src/{a"], export: RULE }],
     ["an empty skip glob", { skip: [""], export: RULE }],
     ["no rule at all", { skip: ["**/internal/**"], order: ["@see"] }],
+    ["a rule for a kind there is none of", { export: RULE, file: RULE }],
+    ["a module rule without block", { module: { description: "required" } }],
+    ["a barrel rule with an unknown key", { barrel: { ...RULE, allowed: ["@see"] } }],
+    [
+      "rules that ask for nothing, in every kind",
+      { export: NOTHING, module: NOTHING, barrel: NOTHING },
+    ],
     ["an empty object", {}],
     ["rules that ask for nothing", { export: { block: "optional", description: "optional" } }],
     ["a list in place of the object", []],
