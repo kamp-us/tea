@@ -200,6 +200,124 @@ describe("readApiDocFacts: which files are module files", { timeout: 120_000 }, 
     expect(placed(ofKind(facts, "export"))).toEqual(["src/ambient.d.ts:2 thing"]);
   });
 
+  it("finds a barrel line whose name is published by a named re-export, a rename, or an import exported again", () => {
+    const { facts, gaps } = factsOf({
+      "src/index.ts": [
+        'export { Foo } from "./lines";',
+        'export { Baz as Bar } from "./lines";',
+        'import { Qux } from "./lines";',
+        "export { Qux };",
+        'export { Far } from "./hop";',
+        "",
+      ].join("\n"),
+      "src/hop.ts": 'export { Far } from "./lines";\n',
+      "src/lines.ts": [
+        D,
+        'export * as Foo from "./foo";',
+        'export * as Baz from "./baz";',
+        'export * as Qux from "./qux";',
+        'export * as Far from "./far";',
+        'export * as Unpublished from "./far";',
+        "",
+      ].join("\n"),
+      "src/foo.ts": "export const foo = 1;\n",
+      "src/baz.ts": "export const baz = 1;\n",
+      "src/qux.ts": "export const qux = 1;\n",
+      "src/far.ts": "export const far = 1;\n",
+    });
+    expect(gaps).toEqual([]);
+    const barrels = ofKind(facts, "barrel");
+    expect(placed(barrels)).toEqual([
+      "src/lines.ts:2 Foo",
+      "src/lines.ts:3 Baz",
+      "src/lines.ts:4 Qux",
+      "src/lines.ts:5 Far",
+    ]);
+    expect(barrels.map((fact) => reaches(fact).join())).toEqual([
+      ". Foo",
+      ". Bar",
+      ". Qux",
+      ". Far",
+    ]);
+    expect(barrels[0]?.text).toBe(D);
+    const modules = ofKind(facts, "module");
+    expect(placed(modules)).toEqual([
+      "src/baz.ts:1 baz.ts",
+      "src/far.ts:1 far.ts",
+      "src/foo.ts:1 foo.ts",
+      "src/index.ts:1 index.ts",
+      "src/qux.ts:1 qux.ts",
+    ]);
+    expect(reaches(modules.find(({ name }) => name === "baz.ts"))).toEqual([". Bar"]);
+  });
+
+  it("keeps both reaches of a barrel line published by name and inside a namespace", () => {
+    const { facts } = factsOf({
+      "src/index.ts": 'export { Ns } from "./b";\nexport * as Core from "./b";\n',
+      "src/b.ts": '\nexport * as Ns from "./ns";\n',
+      "src/ns.ts": "export const n = 1;\n",
+    });
+    const barrels = ofKind(facts, "barrel");
+    expect(placed(barrels)).toEqual(["src/b.ts:2 Ns", "src/index.ts:2 Core"]);
+    expect(reaches(barrels.find(({ name }) => name === "Ns"))).toEqual([". Core.Ns", ". Ns"]);
+    expect(reaches(ofKind(facts, "module").find(({ name }) => name === "ns.ts"))).toEqual([
+      ". Core.Ns",
+      ". Ns",
+    ]);
+  });
+
+  it("ends on two files that re-export one name from each other", () => {
+    const { facts } = factsOf({
+      "src/index.ts": 'export { Lost } from "./other";\nexport const kept = 1;\n',
+      "src/other.ts": 'export { Lost } from "./index";\n',
+    });
+    expect(ofKind(facts, "barrel")).toEqual([]);
+    expect(placed(ofKind(facts, "export"))).toEqual(["src/index.ts:2 kept"]);
+  });
+
+  it("names a barrel line by the name it writes, a string name and default included", () => {
+    const { facts } = factsOf({
+      "src/index.ts": 'export * as "my-ns" from "./m";\nexport * as default from "./n";\n',
+      "src/m.ts": "export const m = 1;\n",
+      "src/n.ts": "export const n = 1;\n",
+    });
+    expect(placed(ofKind(facts, "barrel"))).toEqual([
+      "src/index.ts:1 my-ns",
+      "src/index.ts:2 default",
+    ]);
+  });
+
+  it("owes no module block for a JSON module, and still judges the barrel line that names one", () => {
+    const tsconfig = JSON.stringify({
+      compilerOptions: {
+        target: "ES2022",
+        module: "ESNext",
+        moduleResolution: "Bundler",
+        strict: true,
+        types: [],
+        resolveJsonModule: true,
+      },
+      include: ["src"],
+    });
+    const { facts, gaps } = factsOf({
+      "tsconfig.json": tsconfig,
+      "src/index.ts": [
+        M,
+        'import pkg from "../package.json";',
+        "export { pkg };",
+        'import * as Whole from "./data.json";',
+        "export { Whole };",
+        'export * as Data from "./data.json";',
+        "",
+      ].join("\n"),
+      "src/data.json": '{ "answer": 42 }\n',
+    });
+    expect(gaps).toEqual([]);
+    expect(placed(ofKind(facts, "module"))).toEqual(["src/index.ts:1 index.ts"]);
+    expect(placed(ofKind(facts, "barrel"))).toEqual(["src/index.ts:6 Data"]);
+    expect(ofKind(facts, "export")).toEqual([]);
+  });
+
   it("judges a barrel line that does not resolve, and says the read has a gap", () => {
     const { facts, gaps } = factsOf({
       "src/index.ts": `${M}\n\n${D}\nexport * as Gone from "./gone";\n`,

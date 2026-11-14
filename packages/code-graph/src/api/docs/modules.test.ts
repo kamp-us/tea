@@ -7,6 +7,7 @@ import {
   KIT_REPORT,
   KIT_SHAPE,
   kitPackage,
+  packageOf,
   removePackage,
   runDocsCli,
   snapshot,
@@ -81,10 +82,34 @@ describe("code-graph --api-docs on module files and barrel lines", { timeout: 24
     ]);
   });
 
-  it("stands a module file at its module block, or at line 1, and a barrel line at its statement", () => {
-    expect(read("src/Trace.ts").split("\n")[2]).toBe("/**");
-    expect(read("src/index.ts").split("\n")[24]).toBe('export * as Queue from "./Queue";');
-    expect(read("src/index.ts").split("\n")[28]).toBe('export * as Retry from "./Retry";');
+  it("counts one of a kind in the singular", () => {
+    const small = packageOf({
+      "src/index.ts": `${MODULE_BLOCK}\n/**\n * @stability stable\n */\nexport * as One from "./one";\n`,
+      "src/one.ts": `${MODULE_BLOCK}import "./index";\n\nexport const x = 1;\n`,
+    });
+    try {
+      const run = (entry: string): string => {
+        const map = path.join(small, "map.json");
+        fs.writeFileSync(map, JSON.stringify({ ".": { entry } }));
+        return runDocsCli([small, "--api", map, "--api-docs", KIT_SHAPE]).stdout;
+      };
+      expect(run("src/index.ts")).toBe(
+        [
+          "src/one.ts:8  x  no doc block",
+          "api docs: 1 export, 2 modules and 1 barrel line judged, 1 with a finding",
+          "",
+        ].join("\n"),
+      );
+      expect(run("src/one.ts")).toBe(
+        [
+          "src/one.ts:8  x  no doc block",
+          "api docs: 1 export, 1 module and 0 barrel lines judged, 1 with a finding",
+          "",
+        ].join("\n"),
+      );
+    } finally {
+      removePackage(small);
+    }
   });
 
   it("prints the same bytes on a second run and writes no file", () => {
