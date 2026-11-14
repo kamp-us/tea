@@ -8,6 +8,7 @@ export const BLOCK_KINDS = {
 } satisfies Record<string, { noBlock: string; singular: string; plural: string }>;
 
 export type BlockKind = keyof typeof BLOCK_KINDS;
+export const BLOCK_KIND_ORDER = Object.keys(BLOCK_KINDS) as readonly BlockKind[];
 
 export type ApiDocFinding =
   | { readonly kind: "missing-block" }

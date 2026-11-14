@@ -21,6 +21,7 @@ type Published = { readonly name: string; readonly declarations: readonly ts.Nod
 export type PublishedDeclaration = Published & {
   readonly symbol: ts.TsSymbol;
   readonly exportedAt: readonly ts.Node[];
+  readonly passedThrough: readonly ts.Node[];
 };
 
 // A file's first statement starts where the file does, so the kind keeps the two apart.
@@ -56,6 +57,20 @@ function publishedNames(program: ts.TypeProgram, entryFile: string): readonly Pu
   }));
 }
 
+function aliasDeclarations(program: ts.TypeProgram, exported: ts.TsSymbol): readonly ts.Node[] {
+  const declarations: ts.Node[] = [];
+  const seen = new Set([exported]);
+  let symbol = program.immediateAliasTarget(exported);
+  while (symbol !== undefined && !seen.has(symbol)) {
+    seen.add(symbol);
+    const target = program.immediateAliasTarget(symbol);
+    if (target === undefined) break;
+    declarations.push(...program.declarations(symbol));
+    symbol = target;
+  }
+  return declarations;
+}
+
 export function publishedDeclarations(
   program: ts.TypeProgram,
   holder: ts.TsSymbol,
@@ -67,6 +82,7 @@ export function publishedDeclarations(
       symbol,
       declarations: program.declarations(symbol),
       exportedAt: program.declarations(exported),
+      passedThrough: aliasDeclarations(program, exported),
     };
   });
 }

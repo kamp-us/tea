@@ -1,7 +1,7 @@
 import { stableStringify } from "../../render/json.js";
 import type { ApiDocGap } from "./gaps.js";
 import type { ApiDocsReport, JudgedDeclaration } from "./judge.js";
-import { BLOCK_KINDS, type BlockKind, findingWords } from "./kinds.js";
+import { BLOCK_KIND_ORDER, BLOCK_KINDS, findingWords } from "./kinds.js";
 
 export function declarationFindingLines({
   block,
@@ -15,7 +15,7 @@ export function declarationFindingLines({
 
 export function renderApiDocs(report: ApiDocsReport): string {
   const lines = report.declarations.flatMap(declarationFindingLines);
-  const counts = (Object.keys(BLOCK_KINDS) as BlockKind[]).flatMap((kind) => {
+  const counts = BLOCK_KIND_ORDER.flatMap((kind) => {
     const count = report.judged[kind];
     const nouns = BLOCK_KINDS[kind];
     return count === undefined ? [] : [`${count} ${count === 1 ? nouns.singular : nouns.plural}`];

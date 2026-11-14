@@ -172,10 +172,10 @@ class DeclarationRead {
     prefix: string,
     active: ReadonlySet<string>,
   ): void {
-    for (const { name, symbol, declarations, exportedAt } of exports) {
+    for (const { name, symbol, declarations, exportedAt, passedThrough } of exports) {
       if (name === "" || exportedOnlyByClassOrEnum(exportedAt)) continue;
       const reached = { subpath, name: `${prefix}${name}` };
-      this.barrelLines(exportedAt, reached);
+      this.barrelLines([...exportedAt, ...passedThrough], reached);
       if (declarations.length === 0) {
         if (exportedAt.some((site) => this.scope.own(site.getSourceFile().fileName))) {
           this.gaps.push({ kind: "no-declaration", ...reached });
@@ -209,7 +209,7 @@ class DeclarationRead {
         block: "barrel",
         file: this.scope.named(source.fileName),
         line: source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1,
-        name: declaredName(site),
+        name: ts.isStringLiteral(site.name) ? site.name.text : declaredName(site),
         text: docText(statement),
       }));
     }
@@ -276,6 +276,7 @@ class DeclarationRead {
   }
 
   private moduleFile(source: ts.SourceFile, reached: ApiDocFact["reachedBy"][number]): void {
+    if (source.scriptKind === ts.ScriptKind.JSON) return;
     this.remember(`module:${source.fileName}`, reached, () => {
       const block = moduleBlock(source);
       return {

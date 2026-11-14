@@ -1,7 +1,7 @@
 import { globToRegExp } from "../../kinds/glob.js";
 import { byText } from "../../order.js";
 import { parseDocBlock } from "./block.js";
-import { type ApiDocFinding, BLOCK_KINDS, type BlockKind, findingsOf } from "./kinds.js";
+import { type ApiDocFinding, BLOCK_KIND_ORDER, type BlockKind, findingsOf } from "./kinds.js";
 import type { ApiDocsShape } from "./shape.js";
 
 export type ApiDocFact = {
@@ -46,7 +46,7 @@ export function judgeApiDocs(facts: readonly ApiDocFact[], shape: ApiDocsShape):
     .map((fact) => judgeDeclaration(fact, shape))
     .filter((declaration) => declaration.findings.length > 0);
   const counts: Partial<Record<BlockKind, number>> = {};
-  for (const kind of Object.keys(BLOCK_KINDS) as BlockKind[]) {
+  for (const kind of BLOCK_KIND_ORDER) {
     if (shape[kind] !== undefined) {
       counts[kind] = judged.filter((fact) => fact.block === kind).length;
     }
