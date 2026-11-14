@@ -21,6 +21,8 @@ type Published = { readonly name: string; readonly declarations: readonly ts.Nod
 export type PublishedDeclaration = Published & {
   readonly symbol: ts.TsSymbol;
   readonly exportedAt: readonly ts.Node[];
+  // Where the name is written between there and its declarations: each re-export, rename and
+  // import it passes through.
   readonly passedThrough: readonly ts.Node[];
 };
 
@@ -57,6 +59,8 @@ function publishedNames(program: ts.TypeProgram, entryFile: string): readonly Pu
   }));
 }
 
+// The last symbol on the way is no alias: its declarations are the name's own, not a place it
+// passes through. Two files that re-export one name from each other come back to a symbol seen.
 function aliasDeclarations(program: ts.TypeProgram, exported: ts.TsSymbol): readonly ts.Node[] {
   const declarations: ts.Node[] = [];
   const seen = new Set([exported]);

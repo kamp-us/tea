@@ -22,6 +22,7 @@ export type TypeProgram = {
   readonly symbolAt: (node: Node) => TsSymbol | undefined;
   readonly symbolsAt: (nodes: readonly Node[]) => readonly (TsSymbol | undefined)[];
   readonly aliasTarget: (symbol: TsSymbol) => TsSymbol | undefined;
+  // One step of an alias: what `export { a } from "./b"` names in `./b`, itself perhaps an alias.
   readonly immediateAliasTarget: (symbol: TsSymbol) => TsSymbol | undefined;
   readonly shorthandValueSymbol: (assignment: Node) => TsSymbol | undefined;
   readonly declarations: (symbol: TsSymbol) => readonly Node[];

@@ -276,6 +276,7 @@ class DeclarationRead {
   }
 
   private moduleFile(source: ts.SourceFile, reached: ApiDocFact["reachedBy"][number]): void {
+    // A JSON module can hold no comment, so it owes no module block.
     if (source.scriptKind === ts.ScriptKind.JSON) return;
     this.remember(`module:${source.fileName}`, reached, () => {
       const block = moduleBlock(source);
