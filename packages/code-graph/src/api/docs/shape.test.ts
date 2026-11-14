@@ -26,10 +26,16 @@ describe("ApiDocsShapeSchema", () => {
     expect(ApiDocsShapeSchema.parse(written)).toEqual({
       ...written,
       export: { ...written.export, forbidden: [] },
+      member: { ...written.member, required: [] },
     });
   });
 
-  it.each(["export", "module", "barrel"])("accepts a shape whose one rule is %s", (kind) => {
+  it.each([
+    "export",
+    "module",
+    "barrel",
+    "member",
+  ])("accepts a shape whose one rule is %s", (kind) => {
     expect(ApiDocsShapeSchema.parse({ [kind]: RULE })).toEqual({
       skip: [],
       order: [],

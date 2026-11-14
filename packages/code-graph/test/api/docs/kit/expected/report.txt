@@ -1,11 +1,22 @@
 src/Cache.ts:1  Cache.ts  no module block
+src/Cache.ts:8  Cache.entries  no doc block
+src/Clock.ts:61  Clock.read  no doc block
 src/Codec.ts:1  Codec.ts  the description is empty
+src/Codec.ts:13  Codec.encode  no doc block
+src/Codec.ts:14  Codec.decode  no doc block
 src/Queue.ts:1  Queue.ts  no module block
+src/Queue.ts:10  Queue.items  no doc block
 src/Queue.ts:33  take  no doc block
+src/Retry.ts:14  Policy.times  no doc block
+src/Retry.ts:15  Policy.wait  no doc block
+src/Runs.ts:26  Run.url  the description is empty
+src/Runs.ts:26  Run.url  @category is forbidden
 src/Trace.ts:3  Trace.ts  @category is forbidden
+src/Trace.ts:18  Span.name  no doc block
+src/Trace.ts:19  Span.from  no doc block
 src/extras/index.ts:31  STARTED  missing @category
 src/index.ts:25  Queue  no doc block
 src/index.ts:29  Retry  missing @stability
 src/index.ts:29  Retry  @category is forbidden
 src/testing/fakes.ts:21  fakeCache  no doc block
-api docs: 45 exports, 9 modules and 7 barrel lines judged, 9 with a finding
+api docs: 47 exports, 10 modules, 8 barrel lines and 16 members judged, 19 with a finding

@@ -30,4 +30,8 @@ export * as Retry from "./Retry";
 /**
  * @stability stable
  */
+export * as Runs from "./Runs";
+/**
+ * @stability stable
+ */
 export * as Trace from "./Trace";

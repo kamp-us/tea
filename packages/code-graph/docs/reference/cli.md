@@ -453,6 +453,7 @@ its own:
 | `export` | The rule for a published declaration's doc block. |
 | `module` | The rule for the module block at the top of a module file. |
 | `barrel` | The rule for the doc block above a barrel line, `export * as Name from "…"`. |
+| `member` | The rule for the doc block above a member: a field of an interface, of a type literal or of a service's shape. |
 | `block` | `"required"` or `"optional"`: whether a declaration with no block is a finding. An optional block that is there is still held to the rest of the rule. |
 | `description` | `"required"` or `"optional"`: whether a block with an empty description is a finding. |
 | `required`, `forbidden` | Tags a block must carry, and tags it must not. Both optional. |
@@ -509,6 +510,43 @@ api docs: 45 exports, 9 modules and 7 barrel lines judged, 3 with a finding
 - A `skip` glob leaves a file out for these too: no module block is owed for
   it, and no barrel line in it is judged.
 
+With a `member` rule the report judges the members a published declaration
+writes, each under its declaration's name:
+
+```ts
+export class Runs extends Service<
+  Runs,
+  {
+    /** Asks the host for a new set of runs. */
+    readonly start: (commit: string) => void;
+    readonly at: (commit: string) => readonly Run[];
+  }
+>()("Runs") {}
+```
+
+```
+src/Runs.ts:37  Runs.at  no doc block
+api docs: 47 exports, 10 modules, 8 barrel lines and 16 members judged, 1 with a finding
+```
+
+- The members are the properties, methods and accessors written in an
+  interface's body, a class's body, a type alias's type, a variable's declared
+  type, a function's return type, and the type arguments of a class's `extends`
+  and `implements` clauses, which is where a service class writes its shape.
+  A member's own type is read too, so `Runs.at.complete` is a member of the
+  literal `at` returns. Nothing is resolved: a member of a type that is only
+  named is judged where it is written.
+- A call, construct or index signature, a constructor, an enum's member, a
+  parameter's type, and a class member that is `private` or named `#name` are
+  not judged.
+- A member is named `Declaration.path` and stands at its own line. The
+  overloads of a method, a getter and its setter, and the same field in two
+  arms of a union are one member, judged at the first.
+- Its doc block is the last `/** … */` comment above it, starting on a later
+  line than the token before the member. A comment on the same line as the
+  `{` or `;` before it is not attached by TypeScript and is not read:
+  `{ /** The name. */ readonly name: string }` has no block for `name`.
+
 When the read could not see everything, it says so on stderr, one
 `code-graph: warning:` line per gap, and in `gaps` of `--json`: a re-export
 it could not resolve, a file with a syntax error, or a published name with no
@@ -551,9 +589,9 @@ git command and no emit.
 ```
 
 - An entry is keyed by `(scope, block, file, name)`: the package, the block
-  kind (`export`, `module` or `barrel`), the file relative to `<directory>`
-  and the name the report prints, so a module file and a barrel line are
-  entries like a declaration. It holds no line number, so code moving inside a file
+  kind (`export`, `module`, `barrel` or `member`), the file relative to
+  `<directory>` and the name the report prints, so a module file, a barrel line
+  and a member are entries like a declaration. It holds no line number, so code moving inside a file
   changes nothing. `reason` is required.
 - It records a declaration, never its findings. An excused declaration stays
   excused while its findings change, until its doc block is in shape.

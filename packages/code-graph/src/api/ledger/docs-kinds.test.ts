@@ -13,8 +13,8 @@ import {
 import { API_DOCS_LEDGER_FILENAME } from "./docs.js";
 import { entries, FAILED_TAIL, ledgerText, replaceIn } from "./docs-ledger.fixture.js";
 
-// The doc gate over every block kind (SPEC §13.11), on the kit package: a module file and a barrel
-// line are entries like a declaration, keyed by their own kind.
+// The doc gate over every block kind (SPEC §13.11), on the kit package: a module file, a barrel
+// line and a member are entries like a declaration, keyed by their own kind.
 let root: string;
 beforeEach(() => {
   root = kitPackage();
@@ -38,7 +38,7 @@ describe(
       expect(first.code).toBe(1);
       expect(first.stdout).toBe(
         [
-          `API DOCS LEDGER FAILED — 9 declaration(s) in scope . not in ${API_DOCS_LEDGER_FILENAME}:`,
+          `API DOCS LEDGER FAILED — 19 declaration(s) in scope . not in ${API_DOCS_LEDGER_FILENAME}:`,
           ...FINDING_LINES.map((line) => `  ${line}`),
           FAILED_TAIL,
           "",
@@ -49,12 +49,22 @@ describe(
       expect(baseline.code).toBe(0);
       expect(baseline.stdout).toBe(
         [
-          `accepted 9 declaration(s) of scope . into ${API_DOCS_LEDGER_FILENAME}, reason "baseline":`,
+          `accepted 19 declaration(s) of scope . into ${API_DOCS_LEDGER_FILENAME}, reason "baseline":`,
           "  src/Cache.ts  Cache.ts",
+          "  src/Cache.ts  Cache.entries",
+          "  src/Clock.ts  Clock.read",
           "  src/Codec.ts  Codec.ts",
+          "  src/Codec.ts  Codec.encode",
+          "  src/Codec.ts  Codec.decode",
           "  src/Queue.ts  Queue.ts",
+          "  src/Queue.ts  Queue.items",
           "  src/Queue.ts  take",
+          "  src/Retry.ts  Policy.times",
+          "  src/Retry.ts  Policy.wait",
+          "  src/Runs.ts  Run.url",
           "  src/Trace.ts  Trace.ts",
+          "  src/Trace.ts  Span.name",
+          "  src/Trace.ts  Span.from",
           "  src/extras/index.ts  STARTED",
           "  src/index.ts  Queue",
           "  src/index.ts  Retry",
@@ -69,6 +79,16 @@ describe(
         "export src/Queue.ts take",
         "export src/extras/index.ts STARTED",
         "export src/testing/fakes.ts fakeCache",
+        "member src/Cache.ts Cache.entries",
+        "member src/Clock.ts Clock.read",
+        "member src/Codec.ts Codec.decode",
+        "member src/Codec.ts Codec.encode",
+        "member src/Queue.ts Queue.items",
+        "member src/Retry.ts Policy.times",
+        "member src/Retry.ts Policy.wait",
+        "member src/Runs.ts Run.url",
+        "member src/Trace.ts Span.from",
+        "member src/Trace.ts Span.name",
         "module src/Cache.ts Cache.ts",
         "module src/Codec.ts Codec.ts",
         "module src/Queue.ts Queue.ts",
@@ -76,7 +96,7 @@ describe(
       ]);
       const passed = check();
       expect(passed.stdout).toBe(
-        "api docs ledger: PASS — scope ., 9 recorded declaration(s), none new.\n",
+        "api docs ledger: PASS — scope ., 19 recorded declaration(s), none new.\n",
       );
       expect(passed.code).toBe(0);
 
@@ -90,7 +110,7 @@ describe(
       expect(pruned.code).toBe(0);
       expect(pruned.stdout).toBe(
         [
-          "api docs ledger: PASS — scope ., 8 recorded declaration(s), none new.",
+          "api docs ledger: PASS — scope ., 18 recorded declaration(s), none new.",
           `pruned 1 entry from ${API_DOCS_LEDGER_FILENAME} — the declaration has no finding any more:`,
           "  src/Queue.ts  Queue.ts",
           "",
@@ -125,7 +145,7 @@ describe(
       );
       const run = check();
       expect(run.stdout).toBe(
-        "api docs ledger: PASS — scope ., 9 recorded declaration(s), none new.\n",
+        "api docs ledger: PASS — scope ., 19 recorded declaration(s), none new.\n",
       );
       expect(gate().stdout).toContain("src/Trace.ts:3  Trace.ts  missing @stability\n");
     });
@@ -146,7 +166,7 @@ describe(
           "",
         ].join("\n"),
       );
-      expect(entries(root)).toHaveLength(8);
+      expect(entries(root)).toHaveLength(18);
     });
   },
 );

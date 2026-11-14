@@ -16,9 +16,9 @@ export const DOCS_REPORT = fs.readFileSync(
   "utf8",
 );
 
-// A second committed package beside it (test/api/docs/kit), for the module block of a file and the
-// doc block of a barrel line: `@demo/kit`, four subpaths, a barrel of seven `export * as` lines
-// over nine module files, and 45 published declarations.
+// A second committed package beside it (test/api/docs/kit), for every block kind: `@demo/kit`, four
+// subpaths, a barrel of eight `export * as` lines over ten module files, 47 published declarations
+// and their 16 members, a service class's shape among them.
 export const KIT_FIXTURE = path.join(DOCS_FIXTURE, "kit");
 export const KIT_MAP = path.join(KIT_FIXTURE, "api-map.json");
 export const KIT_SHAPE = path.join(KIT_FIXTURE, "shape.json");

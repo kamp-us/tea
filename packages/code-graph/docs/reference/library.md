@@ -126,7 +126,7 @@ Source: [resolver](../../src/resolve.ts).
 | `diffPublishedApi(root, map, base, options?)` | `Promise<ApiDiff>`: per subpath, the names added, removed and changed against the commit `base` names |
 | `readChangesetsSince(root, base, options?)` | `ChangesetsSince`: the package's name and its changesets added since the commit `base` names |
 | `ratchetApiDiff(diff, policy, changesets)` | `ApiRatchetVerdict`: the changes that miss the bump the policy asks for; pure, no I/O |
-| `readApiDocFacts(root, map, options?)` | `ApiDocFacts`: `{ facts, gaps }`, one fact per published declaration, module file and barrel line with its source doc block; synchronous, runs no emit |
+| `readApiDocFacts(root, map, options?)` | `ApiDocFacts`: `{ facts, gaps }`, one fact per published declaration, module file, barrel line and member with its source doc block; synchronous, runs no emit |
 | `judgeApiDocs(facts, shape)` | `ApiDocsReport`: `{ judged, declarations }`, a count per judged block kind and the declarations out of the shape with their findings; pure, no I/O |
 | `ApiMapSchema`, `BumpPolicySchema`, `ApiDocsShapeSchema` | The zod schemas an API map, a bump policy and a doc shape are parsed through |
 | `ApiInputError` | Thrown for every input the CLI refuses with exit 2, with the same message |
@@ -248,8 +248,9 @@ if (!verdict.passed) process.exitCode = 1;
 `readApiDocFacts` and `judgeApiDocs` are the library side of
 [`--api-docs`](cli.md#the-doc-report). The reader takes the same `root` and
 `map` and `{ repoRoot? }`, opens the package's source and returns every
-published declaration, module file and barrel line as a fact (`block`, which
-is `"export"`, `"module"` or `"barrel"`, `file`, `line`, `name`, `reachedBy`,
+published declaration, module file, barrel line and member as a fact (`block`,
+which is `"export"`, `"module"`, `"barrel"` or `"member"`, `file`, `line`,
+`name`, `reachedBy`,
 and `text`, the doc block as written or `null`), with the `gaps` in what it
 could see. It applies no shape. The judgment takes those facts and a shape
 parsed through `ApiDocsShapeSchema`, applies the shape's `skip` globs and the

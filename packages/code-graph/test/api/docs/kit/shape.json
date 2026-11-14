@@ -17,5 +17,10 @@
     "description": "optional",
     "required": ["@stability"],
     "forbidden": ["@category"]
+  },
+  "member": {
+    "block": "required",
+    "description": "required",
+    "forbidden": ["@category"]
   }
 }

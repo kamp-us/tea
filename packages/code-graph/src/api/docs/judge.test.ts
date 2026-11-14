@@ -277,4 +277,30 @@ describe("judgeApiDocs: a rule per block kind", () => {
     const shape = shapeOf({}, { module: MODULE, barrel: BARREL, skip: ["src/a.ts"] });
     expect(judgeApiDocs(facts, shape).judged).toEqual({ export: 0, module: 2, barrel: 0 });
   });
+
+  it("judges a member by the member rule, counts it last, and skips its file like any other", () => {
+    const MEMBER = { block: "required", description: "required", forbidden: ["@category"] };
+    const members = [
+      ...facts,
+      fact(null, { block: "member", line: 20, name: "fine.a" }),
+      fact(block("Says it."), { block: "member", line: 21, name: "fine.b" }),
+      fact(GOOD, { block: "member", file: "src/b.ts", line: 3, name: "Other.c" }),
+    ];
+    const shape = shapeOf({}, { module: MODULE, member: MEMBER });
+    const report = judgeApiDocs(members, shape);
+    expect(Object.entries(report.judged)).toEqual([
+      ["export", 1],
+      ["module", 3],
+      ["member", 3],
+    ]);
+    expect(
+      report.declarations
+        .filter(({ block: kind }) => kind === "member")
+        .map(({ name, findings: list }) => `${name}: ${list.map(({ kind }) => kind).join(", ")}`),
+    ).toEqual(["fine.a: missing-block", "Other.c: forbidden-tag"]);
+
+    const skipped = shapeOf({}, { member: MEMBER, skip: ["src/b.ts"] });
+    expect(judgeApiDocs(members, skipped).judged).toEqual({ export: 1, member: 2 });
+    expect(judgeApiDocs(members, shapeOf()).judged).toEqual({ export: 1 });
+  });
 });
