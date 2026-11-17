@@ -218,7 +218,7 @@ export type EffectRunOptions<
   InterpretOption<C, I> &
   SubscribeOption<U, B> &
   StoreAndOnError<S> & {
-    /** Stamps `at` on minted Msgs and telemetry. Defaults to `Date.now`. */
+    /** Stamps `at` on minted Msgs, telemetry, and the durable log's records. Defaults to `Date.now`. */
     readonly clock?: () => number;
     /** Projects each applied transition to the public events `on` serves. */
     readonly events?: (msg: M, state: S) => readonly E[];
@@ -499,6 +499,7 @@ function start<
 
   // The sink is handed what was thrown, never the edge's marker around it.
   const sink = opts.onError ?? defaultOnError;
+  const { now, extensions } = builtinExtensions<S, M, C, E>(machine, opts);
 
   const handle = startLoop<S, M, C, Ctx>({
     init: machine.init,
@@ -512,11 +513,10 @@ function start<
     onError: (error, context) => sink(unwrapped(error), context),
     disposeTimeoutMs: opts.disposeTimeoutMs ?? 5_000,
     idleCap: 100_000,
+    now,
+    newId: () => crypto.randomUUID(),
     // The save marker wraps outermost, around the fence the built-ins add.
-    extensions: [
-      saveFailures<S, M, C>(),
-      ...builtinExtensions<S, M, C, E>(machine, opts),
-    ],
+    extensions: [saveFailures<S, M, C>(), ...extensions],
     // A Sub failure closes the run's Scope with the Stream's own Cause, and a
     // halting reducer throw with what was thrown as a defect (ADR 0033).
     stopOnFailure: (failure) =>

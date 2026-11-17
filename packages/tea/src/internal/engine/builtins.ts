@@ -536,8 +536,8 @@ export interface BuiltinOptions<
 }
 
 /**
- * The built-ins, in the one order that gives them their meaning. Every engine
- * builds its loop from this list, so a machine means the same thing on each.
+ * The built-ins and their resolved clock, in the one order that gives them
+ * their meaning. Every engine builds its loop from this assembly.
  *
  * Update middleware nests first-outermost: supervision wraps the identity
  * filter (a throwing `ofMsg` is supervised like a reducer throw — spike #264
@@ -557,9 +557,12 @@ export function builtinExtensions<
     readonly cmds?: readonly AnyCmdDef[];
   },
   opts: BuiltinOptions<S, M, E>,
-): readonly ExtensionFactory<S, M, C>[] {
+): {
+  readonly now: () => number;
+  readonly extensions: readonly ExtensionFactory<S, M, C>[];
+} {
   const clock = opts.clock ?? Date.now;
-  return [
+  const extensions: readonly ExtensionFactory<S, M, C>[] = [
     supervision(opts.supervision, machine),
     identityFilter(machine.identity),
     devChecks(),
@@ -571,4 +574,5 @@ export function builtinExtensions<
     terminality(opts.terminal),
     telemetry(opts.telemetry, clock),
   ];
+  return { now: clock, extensions };
 }

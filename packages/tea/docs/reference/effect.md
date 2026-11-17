@@ -333,7 +333,7 @@ type EffectRunOptions<
   I,
   B,
 > = CtxArg<Ctx> & InterpretOption<C, I> & SubscribeOption<U, B> & StoreAndOnError<S> & {
-  /** Stamps `at` on minted Msgs and telemetry. Defaults to `Date.now`. */
+  /** Stamps `at` on minted Msgs, telemetry, and the durable log's records. Defaults to `Date.now`. */
   readonly clock?: () => number;
   /**
    * How long `stop()` waits for the queue, and then for async teardown,

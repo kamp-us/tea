@@ -205,6 +205,8 @@ export interface LoopConfig<S, M extends { _tag: string }, C, Ctx> {
   readonly onError: OnError | undefined;
   readonly disposeTimeoutMs: number;
   readonly idleCap: number;
+  readonly now: () => number;
+  readonly newId: () => string;
   readonly extensions: readonly ExtensionFactory<S, M, C>[];
   /**
    * How the engine stops the run once tea itself closed it because of a
@@ -393,7 +395,7 @@ class MsgLine {
 export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   config: LoopConfig<S, M, C, Ctx>,
 ): LoopHandle<S, M> {
-  const { idleCap, disposeTimeoutMs } = config;
+  const { idleCap, disposeTimeoutMs, now, newId } = config;
   const onError: OnError = config.onError ?? defaultOnError;
 
   // Two failures are reported where they happen and then reject the step that
@@ -1068,7 +1070,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     if (existing && answerTo === undefined) return existing;
     if (session === undefined)
       throw new Error("Durable admission requires a logged store");
-    const at = Date.now();
+    const at = now();
     const append = () =>
       session.write((store) =>
         store.appendMessage({
@@ -1221,7 +1223,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         const result = await session.write((store) =>
           store.commitStep({
             _tag: "birth",
-            at: Date.now(),
+            at: now(),
             state: initial,
             cmds,
             timers: [],
@@ -1284,7 +1286,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         opts?.answerTo !== undefined
           ? messageId("answer", opts.answerTo, 0)
           : opts?.id === undefined
-            ? messageId("generated", crypto.randomUUID())
+            ? messageId("generated", newId())
             : messageId("caller", opts.id),
         opts?.answerTo,
       ).folded;

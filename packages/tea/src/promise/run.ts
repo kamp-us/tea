@@ -62,9 +62,9 @@ export type PromiseRunOptions<
   StoreAndOnError<S> & {
     /**
      * The clock that stamps `at` on a `Cmd.define`d effect's settled Msg at
-     * the interpret edge, and on each `telemetry` event. Defaults to
-     * `Date.now`. Inject a fixed one for a deterministic run; a `replay` log
-     * carries its own `at`s and never reads this.
+     * the interpret edge, on each `telemetry` event, and on the durable log's
+     * records. Defaults to `Date.now`. Inject a fixed one for a deterministic
+     * run; a `replay` log carries its own `at`s and never reads this.
      */
     clock?: () => number;
     /**
@@ -240,7 +240,8 @@ export function run<
     onError: opts.onError,
     disposeTimeoutMs: opts.disposeTimeoutMs ?? 5_000,
     idleCap: opts.__idleCap ?? 100_000,
-    extensions: builtinExtensions<S, M, C, E>(machine, opts),
+    ...builtinExtensions<S, M, C, E>(machine, opts),
+    newId: () => crypto.randomUUID(),
     // A Sub failure and a halting reducer throw stop the run the same way
     // (ADR 0033). Deferred: a runner that throws during a storeless boot fails
     // before `startLoop` has returned the handle.

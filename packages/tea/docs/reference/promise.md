@@ -96,9 +96,9 @@ type PromiseRunOptions<
 > = CtxArg<Ctx> & NoInfer<RunHandlers<M, C, U, Ctx>> & StoreAndOnError<S> & {
   /**
    * The clock that stamps `at` on a `Cmd.define`d effect's settled Msg at
-   * the interpret edge, and on each `telemetry` event. Defaults to
-   * `Date.now`. Inject a fixed one for a deterministic run; a `replay` log
-   * carries its own `at`s and never reads this.
+   * the interpret edge, on each `telemetry` event, and on the durable log's
+   * records. Defaults to `Date.now`. Inject a fixed one for a deterministic
+   * run; a `replay` log carries its own `at`s and never reads this.
    */
   clock?: () => number;
   /**
