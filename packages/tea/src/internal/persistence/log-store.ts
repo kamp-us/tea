@@ -40,8 +40,10 @@ import {
   type DurableView,
   durableView,
   durableViewOf,
+  durableWindow,
   logStream,
   type ViewCapable,
+  type WindowCapable,
 } from "./durable-log/format";
 import { decide, type Operation, response } from "./durable-log/operations";
 import {
@@ -65,6 +67,7 @@ import {
   type Result,
   refusalMessage,
 } from "./durable-log/refusals";
+import { stepWindowOf } from "./durable-log/window";
 
 type Recovery = "anchored" | "full";
 
@@ -773,8 +776,11 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       timers: projection.timers,
     };
   };
-  const store: LoggedStore<S, M, C> & ViewCapable<S, M, C> = {
+  const store: LoggedStore<S, M, C> &
+    ViewCapable<S, M, C> &
+    WindowCapable<S, M, C> = {
     [durableView]: view,
+    [durableWindow]: stepWindowOf(journal, key, options),
     logged: true,
     async load() {
       throw new Error(notHeld);
