@@ -12,9 +12,9 @@
  * back to a STRUCTURAL self-edge annotated with `?` — visually distinct from a
  * resolved edge and documented in the diagram's legend.
  *
- * Form detection is `formOf(machine)` — the same reader `run`/`replay` use,
- * honoring the authoritative `__form` tag `defineMachine` stamps (falling back
- * to the structural heuristic for machines built without it; #275).
+ * The form, the phases and the Msg types each one handles are
+ * `describeMachine(machine)`'s answer, the reading dispatch agrees with, so the
+ * diagram draws exactly the cells `run`/`replay` would run (#275).
  *
  * What we MUST NOT do (these are the effectful paths, off-limits here):
  *   - call `interpret[*]` handlers (perform I/O)
@@ -24,7 +24,13 @@
  * — all pure by the invariants (same set `replay` is allowed to touch).
  */
 
-import { type Cmd, formOf, type Machine, type Sub } from "../index";
+import {
+  type Cmd,
+  describeMachine,
+  type Machine,
+  type MachineShape,
+  type Sub,
+} from "../index";
 import { diagramIds, safeLabel } from "./mermaid-id";
 
 // The sanitizers live in a dependency-free module and are re-exported here,
@@ -86,8 +92,8 @@ type Edge =
  *   node listing the handled `msg._tag`s and an honest note saying so. No edges
  *   are invented.
  *
- * Output is deterministic for the same input (keys iterated in insertion order,
- * no clocks, no randomness).
+ * Output is deterministic for the same input (phases and Msg types in the order
+ * `describeMachine` lists them, no clocks, no randomness).
  */
 export function toMermaid<
   S,
@@ -108,7 +114,7 @@ export function toMermaid<
   const msgSamples = opts.samples?.msgs ?? {};
   const hasCtx = opts.samples !== undefined && "ctx" in opts.samples;
 
-  const mode = formOf(machine);
+  const shape = describeMachine(machine);
   const idOf = diagramIds();
   const lines: string[] = [];
 
@@ -119,10 +125,10 @@ export function toMermaid<
   lines.push("stateDiagram-v2");
   lines.push(`  direction ${direction}`);
 
-  if (mode === "reducer") {
-    emitReducer(machine, lines);
+  if (shape.form === "reducer") {
+    emitReducer(shape.msgs, lines);
   } else {
-    emitTransitions(machine, lines, idOf, {
+    emitTransitions(machine, shape, lines, idOf, {
       stateSamples,
       msgSamples,
       hasCtx,
@@ -142,11 +148,9 @@ export function toMermaid<
 
 /**
  * Reducer form has no phase graph. Emit one node listing the handled msg types
- * plus an honest note. The msg set is the `update` record's keys (the Reducer
- * mapped type guarantees one cell per Msg variant).
+ * plus an honest note.
  */
-function emitReducer(machine: { update: unknown }, lines: string[]): void {
-  const msgTypes = Object.keys(machine.update as object);
+function emitReducer(msgTypes: readonly string[], lines: string[]): void {
   const idOf = diagramIds();
   lines.push("  state ReducerMachine {");
   if (msgTypes.length === 0) {
@@ -191,6 +195,7 @@ function emitTransitions<
   Ctx,
 >(
   machine: Machine<S, M, C, U, Ctx>,
+  shape: Extract<MachineShape, { form: "transitions" }>,
   lines: string[],
   idOf: (raw: string) => string,
   ctx: TransitionsCtx<S, M>,
@@ -198,7 +203,7 @@ function emitTransitions<
   type CellFn = (state: S, msg: M) => readonly [S, readonly C[]];
   type Table = Record<string, Record<string, CellFn>>;
   const table = machine.update as unknown as Table;
-  const stateTypes = Object.keys(table);
+  const stateTypes = shape.states;
 
   // Declare every node up front so even unreachable phases render.
   for (const st of stateTypes) {
@@ -219,11 +224,8 @@ function emitTransitions<
 
   let anyStructural = false;
   for (const st of stateTypes) {
-    const row = table[st];
-    if (row === undefined) continue;
-    const msgTypes = Object.keys(row);
-    for (const mt of msgTypes) {
-      const edge = resolveEdge(row, st, mt, ctx);
+    for (const mt of shape.accepts[st] ?? []) {
+      const edge = resolveEdge(table[st]?.[mt], st, mt, ctx);
       if (edge.kind === "resolved") {
         lines.push(
           `  ${idOf(edge.from)} --> ${idOf(edge.to)} : ${safeLabel(edge.msg)}`,
@@ -251,6 +253,14 @@ function emitTransitions<
   lines.push("  end note");
 }
 
+/** The sample given for `name`, never a member every object inherits. */
+function ownSample<T>(
+  samples: Partial<Record<string, T>>,
+  name: string,
+): T | undefined {
+  return Object.hasOwn(samples, name) ? samples[name] : undefined;
+}
+
 /**
  * Resolve a single `(stateType, msgType)` cell into an Edge. With both a sample
  * state and a sample msg, EXECUTE the pure cell to read the real target. Any
@@ -259,7 +269,7 @@ function emitTransitions<
  * the diagram is a best-effort visualization, not a correctness gate.
  */
 function resolveEdge<S, M extends { _tag: string }, C extends Cmd>(
-  row: Record<string, (state: S, msg: M) => readonly [S, readonly C[]]>,
+  cell: ((state: S, msg: M) => readonly [S, readonly C[]]) | undefined,
   stateType: string,
   msgType: string,
   ctx: {
@@ -267,9 +277,8 @@ function resolveEdge<S, M extends { _tag: string }, C extends Cmd>(
     msgSamples: Partial<Record<string, M>>;
   },
 ): Edge {
-  const sampleState = ctx.stateSamples[stateType];
-  const sampleMsg = ctx.msgSamples[msgType];
-  const cell = row[msgType];
+  const sampleState = ownSample(ctx.stateSamples, stateType);
+  const sampleMsg = ownSample(ctx.msgSamples, msgType);
   if (
     sampleState === undefined ||
     sampleMsg === undefined ||

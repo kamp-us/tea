@@ -109,6 +109,21 @@ describe("msgKeysOf — ragged Transitions table", () => {
   });
 });
 
+describe("msgKeysOf — hidden entries", () => {
+  const cell = (s: unknown) => [s, []] as const;
+  const hide = (table: object, key: string, value: unknown): object =>
+    Object.defineProperty(table, key, { value, enumerable: false });
+
+  it("counts hidden rows and hidden cells once each, in declaration order", () => {
+    const update = hide({ idle: hide({ go: cell }, "stop", cell) }, "late", {
+      stop: cell,
+      toString: cell,
+    });
+    expect(msgKeysOf({ update })).toEqual(["go", "stop", "toString"]);
+    expect(msgKeysOf({ update: hide({}, "go", cell) })).toEqual(["go"]);
+  });
+});
+
 describe("msgKeysOf — total tables and reducers are UNCHANGED (pure widening)", () => {
   type LightState = { readonly _tag: "red" } | { readonly _tag: "green" };
   type LightMsg = { readonly _tag: "go" } | { readonly _tag: "stop" };
