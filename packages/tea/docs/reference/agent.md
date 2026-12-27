@@ -633,7 +633,10 @@ interface AgentState<R> {
   /**
    * The user's request this run answers, durable beside `instructions` and
    * read by `brainCall` the same way. `null` when the config named none. Set
-   * at `init` and at every `start`.
+   * at `init`, and kept by the first `start`. A `start` that replaces what the
+   * Model holds, another run or a cancel from before any start, sets it to what
+   * the config names then. A Model saved before 0.41 with no run has none, and its
+   * first `start` sets it the same way.
    */
   readonly input: string | null;
   /**
@@ -1208,15 +1211,19 @@ interface DefinedAgent<T extends AnyToolDef, D = never, Declared extends string 
    * With a `store`, the same call is also the resume: a Model the Store hands
    * back mid-run is booted (`agent_boot`) at its one outstanding effect —
    * same `runId`, no tool re-run — and one already `done` resolves as it is.
-   * A fresh start needs an empty Store.
+   * A resumed run keeps the request it was started with, and `input` is not
+   * read. A fresh start needs an empty Store: give each distinct run its own.
+   * Check two kinds of old log before you wake them, as `input` is read there: one
+   * where a start replaced another run, and one born before 0.41 whose first start
+   * was never applied (see "Make a machine durable").
    *
    * It resolves with DefinedAgentResolvedState — the Model whose `run`
    * slice is narrowed to the ENDED phases, so `(await agent.run(i)).run.runId`
    * reads without a guard against an `idle` arm this promise cannot produce.
    */
-  readonly run: (
+  readonly run: <Logged extends boolean = boolean>(
     input: string,
-    ...opts: [Record<never, never>] extends [UnionToIntersection<KnownToolCtx<ToolCtxBoxed<T>>>] ? [opts?: DefinedAgentRunOptions<T, D>] : [opts: DefinedAgentRunOptions<T, D>],
+    ...opts: [Record<never, never>] extends [UnionToIntersection<KnownToolCtx<ToolCtxBoxed<T>>>] ? [opts?: LoggedRunOptions<T, D, Declared, Logged>] : [opts: LoggedRunOptions<T, D, Declared, Logged>],
   ) => Promise<DefinedAgentResolvedState<T, D>>;
   /**
    * Wrap ONE interpret cell of the machine this agent builds and get back a NEW

@@ -28,7 +28,7 @@ A prior bounded-wake design moved checkpoints to a second fenced stream after ea
 4. `checkpoint()` writes nothing and returns true only when it newly requests that the next applied commit carry a checkpoint. A crash before that commit leaves no manual checkpoint. It has no production caller. A separate durable manual record would require a protocol old readers could not read; the automatic cadence already bounds the applied tail.
 5. `readLog()` validates and returns the entire retained history through a throwaway full recovery on every call, O(history) in time and memory. It does not refresh the live store's fence.
 6. `settledAfter()` defines one shared admission and commitment retry window: sources consumed since the last checkpoint and at least the last `snapshotEvery` consumed sources, with their commit positions. A settled repeat appends nothing; when its original admission has been dropped, its response echoes the caller's message with `seq: 0` and `appended: false`. A commitment retry in the window reads its original commitment on demand if needed. Outside it, commitment is refused with `commit_outside_window`, and a repeated admission is a new message. Pending duplicate admissions are still refused when folding corrupt history.
-7. The engine folds exactly when the store reports `appended`. Its consumed-ID set is removed. A delivery ID at or below the high-water that is no longer owed is settled, so a late answer is a no-op even after its admission is dropped. An ID above the high-water is unknown.
+7. The engine folds exactly when the store reports `appended`. (**Amended [below](#amendments):** also when the reported message is still pending.) Its consumed-ID set is removed. A delivery ID at or below the high-water that is no longer owed is settled, so a late answer is a no-op even after its admission is dropped. An ID above the high-water is unknown.
 
 **Binding constraints.**
 
@@ -58,3 +58,11 @@ The cadence counts applied commits, so a machine that only ignores or rejects me
 ## Records
 
 No vocabulary impact. Checkpoint, admission, delivery and fence keep their existing meanings.
+
+## Amendments
+
+- **2026-12-27 — `appended: false` can name a message still to be folded ([#1070](https://github.com/kamp-us/tea/pull/1070), [#1154](https://github.com/kamp-us/tea/issues/1154)).** Decision 7 says the engine folds exactly when the store reports `appended`. #1070 already made one exception: when an append landed, its acknowledgement was lost and the store's owner retried it, the store answers `appended: false` for a message that is on the log and not yet consumed, and the engine must fold it. #1070 asked the store with a second read. A refusal of that read left the message pending, and the next commit was then refused as out of order.
+  - **How they are told apart now.** By position, with no read. The engine keeps the log position of the last message it consumed, starting from the log's end at recovery, because a wake consumes everything pending there. Messages are consumed in log order, so an `appended: false` whose `entry.seq` is after that position is still pending and is folded, and any other is a settled repeat and is not. A repeat whose admission has been dropped answers `seq: 0`, so it is settled too.
+  - **What a store must answer.** A pending message's exact admission position, and `0` only for a settled repeat it has dropped. This binds a store a host writes itself as much as `eventSourcedStore`: `0` for a pending message reads as settled, and the run skips it.
+  - **Matching bytes do not say who wrote them.** A retried append whose reply was lost is found by its bytes, and another activation that folds the same pending message writes the same bytes. So a host that retries inside its `guard` must first check a lease unique to its activation, and must never take a match alone as its own append.
+  - **What does not change.** The settled window of decision 6, the high-water rule for delivery IDs, the fence and its binding constraints, and the refusal of a conflicting append.

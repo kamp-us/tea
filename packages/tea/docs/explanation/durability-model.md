@@ -46,8 +46,10 @@ start for the `runId` the State already holds, in any phase, returns that State
 and issues no command, so a request retried or sent twice does not issue the
 first model call again, reset the run's usage or clear a finished run's output.
 Only a State with no run, or a start for a different `runId`, begins a new run
-and resets them. A host that wants a second run on the same State passes a new
-`runId`.
+and resets them. On a store that keeps one saved State, a host that wants a
+second run passes a new `runId`. On a log store, give each distinct run
+[its own empty log](../how-to/make-durable.md) instead: a start does not log its
+input, so a wake can replay a second one with another request.
 
 A host that sleeps and wakes on its next Msg boots on every wake, so `init`'s
 Cmds run on every wake. Passing `boot: "restored"` to `run` says this start is a

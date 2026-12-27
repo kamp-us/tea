@@ -247,9 +247,9 @@ export interface AgentConfigCore<T extends AnyToolDef, D = never> {
    */
   readonly instructions?: string;
   /**
-   * The user's request this run answers, stored ON THE MODEL at `init` and
-   * again at every `start` (`AgentState.input`) for the same reasons as
-   * `instructions`. It reaches the brain call through `payloadOf`'s third
+   * The user's request this run answers, stored ON THE MODEL at `init`, and
+   * again at a `start` that replaces what the Model holds (`AgentState.input`),
+   * for the same reasons as `instructions`. It reaches the brain call through `payloadOf`'s third
    * argument. Omit → `null`.
    */
   readonly input?: string;
@@ -588,6 +588,9 @@ export function createAgent<T extends AnyToolDef, D = never>(
       : { ...s, compactionFailures: { consecutive: 0, disabled: false } };
   }
 
+  /** The request the host makes now. */
+  const requested = config.input ?? null;
+
   /** The starting slice — every brick's `init`, no conversation yet. */
   function init(): State {
     return withDomain({
@@ -601,8 +604,19 @@ export function createAgent<T extends AnyToolDef, D = never>(
       failure: null,
       output: null,
       instructions: config.instructions ?? null,
-      input: config.input ?? null,
+      input: requested,
     });
+  }
+
+  /**
+   * A State a store with no log hands back. One whose run has not begun takes the
+   * request the host makes now: nothing has been asked for the saved one. A log
+   * never comes this way, so its start replays for the request it was born with.
+   */
+  function reopened(s: State): State {
+    return s.run.phase === "idle" && s.input !== requested
+      ? { ...s, input: requested }
+      : s;
   }
 
   function withDomain(base: AgentState<R>): State {
@@ -780,9 +794,9 @@ export function createAgent<T extends AnyToolDef, D = never>(
    * the machine drops stale answers by, so a call it no longer waits on has no
    * answer to fold and is not issued again.
    */
-  const brainRun = brainRunFrom((state, id) => {
-    const s = state as State;
-    return id !== undefined && awaitedId(s) === id ? brainCall(s) : null;
+  const brainRun = brainRunFrom({
+    awaits: (state, id) => awaitedId(state as State) === id,
+    requestOf: (state) => brainCall(state as State),
   });
 
   /** Mark the brain attempt running and build its prompt for the Cmd. */
@@ -864,14 +878,15 @@ export function createAgent<T extends AnyToolDef, D = never>(
   /**
    * Begin the run for `runId` at `at`, entering the agentic loop: seed the
    * run, seed a fresh conversation, and fire the first
-   * brain call. It always resets: whether a Model should be reset is decided in
-   * `entering.start` ({@link STARTS}), before this runs. PURE — `at` is the only
-   * clock.
+   * brain call. It always resets: whether a Model should be reset, and which
+   * `input` the run answers, is decided in `entering.start` ({@link STARTS}),
+   * before this runs. PURE — `at` is the only clock.
    */
   function start(
     s: State,
     runId: string,
     at: number,
+    input: string | null,
   ): readonly [State, readonly AgentCmd<TC>[]] {
     const [runSlice] = run.start(s.run, runId, at);
     const conversation = freshConversation<R>();
@@ -892,7 +907,7 @@ export function createAgent<T extends AnyToolDef, D = never>(
       // the prior run cannot consume a new wait.
       resilience: initCalls(s.resilience.waitSequence),
       compaction: initCalls(s.compaction.waitSequence),
-      input: config.input ?? null,
+      input,
       ...(config.domain === undefined ? {} : { domain: config.domain.init() }),
     };
     return fireBrainCall(withRun, at);
@@ -1562,9 +1577,8 @@ export function createAgent<T extends AnyToolDef, D = never>(
   }
 
   /**
-   * Whether this Model still waits on an owed Cmd of the agent's own: a tool call by
-   * its turn and its `callId`, a summary by its attempt. The brain's Cmd answers for
-   * itself (`brainRun`). A Cmd that carries no id is addressed to no turn, and its
+   * Whether this Model still waits on an owed tool call, by its turn and its `callId`.
+   * The two model calls answer for themselves (`brainRun`). A Cmd that carries no id is addressed to no turn, and its
    * answer would be dropped, so nothing here can say it is done or send it again. PURE.
    */
   function asksForCmd(
@@ -1575,16 +1589,14 @@ export function createAgent<T extends AnyToolDef, D = never>(
     },
     s: State,
   ): boolean {
-    const summary = cmd._tag === MsgType.CompactRun;
-    if (!summary && !config.tools.defs.some((d) => d.cmdType === cmd._tag))
-      return true;
+    if (!config.tools.defs.some((d) => d.cmdType === cmd._tag)) return true;
     if (cmd.id === undefined)
       throw new Error(
         `"${cmd._tag}"${cmd.callId === undefined ? "" : ` for call "${cmd.callId}"`} names no turn, so no State can say whether it is still wanted. It was not sent`,
       );
-    if (awaitedId(s) !== cmd.id) return false;
     return (
-      summary || s.tools.running.some(({ callId }) => callId === cmd.callId)
+      awaitedId(s) === cmd.id &&
+      s.tools.running.some(({ callId }) => callId === cmd.callId)
     );
   }
 
@@ -1778,7 +1790,7 @@ export function createAgent<T extends AnyToolDef, D = never>(
     > & {
       readonly update: Reducer<State, M, ACmd>;
     } = {
-      init: (loaded) => (loaded !== null ? [loaded, []] : [init(), []]),
+      init: (loaded) => [loaded === null ? init() : reopened(loaded), []],
       update,
       // An answer is addressed to what it settles: a model answer to its call
       // (`callIdFor`), a tool answer to its turn's batch (`toolBatchIdOf`). The
@@ -1794,7 +1806,8 @@ export function createAgent<T extends AnyToolDef, D = never>(
       subs: [deadlinesSub(subs)],
       // The brain run Cmd is `Cmd.define`d: listing it is what makes the
       // engine mint `resilient_run_ok` / `resilient_run_err` from the brain
-      // handler's outcome. The router's defs ride beside it.
+      // handler's outcome. It also tells the engine which owed model calls, the
+      // summary included, a wake may make. The router's defs ride beside it.
       cmds: [brainRun, ...tools.defs],
     };
     // The machine carries no handlers (#278, #279): `interpret` and the
@@ -1878,17 +1891,31 @@ export function createAgent<T extends AnyToolDef, D = never>(
         : "restart";
 
   type Entered = readonly [State, readonly AgentCmd<TC>[]];
-  const begun = (s: State, runId: string, at: number): Entered =>
-    transition(s, at, (e) => start(e, runId, at));
+  const begun = (
+    s: State,
+    runId: string,
+    at: number,
+    input: string | null,
+  ): Entered => transition(s, at, (e) => start(e, runId, at, input));
   /**
    * One interpreter for the start decision, one row per {@link StartCase}. A
    * `repeat` is the Model itself and no Cmd, ahead of `transition`, so it leaves
    * a Model with lifecycle notes exactly as it found it and a settled run
    * settled. Only a `begin` or a `restart` runs the one reset, `start`.
+   *
+   * A `begin` answers the request the Model was born with, as it follows the
+   * `instructions` it was born with: a wake replays the logged start, and the
+   * host that wakes the run may be asking for something else by then. A Model
+   * from before 0.41 saved none, so its first start takes the waking host's. A
+   * `restart` answers the request the
+   * host makes now.
    */
   const STARTS = {
-    begin: begun,
-    restart: begun,
+    begin: (s, runId, at) => {
+      const born: string | null | undefined = s.input;
+      return begun(s, runId, at, born === undefined ? requested : born);
+    },
+    restart: (s, runId, at) => begun(s, runId, at, requested),
     repeat: (s): Entered => [s, []],
   } satisfies Record<
     StartCase,

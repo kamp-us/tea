@@ -114,10 +114,28 @@ import {
   handlerFailed,
   handlerOwed,
   keptAnswer,
+  LogWriteFailure,
   readsReceipt,
   storeSession,
 } from "./store-session";
 import type { SubAdmission } from "./sub-gate";
+
+/** What failed, out of the shape the session gives a failed write. */
+const bare = (error: unknown): unknown =>
+  error instanceof LogWriteFailure ? error.cause : error;
+
+/** Owed work ready for its handler. */
+type HandedWork<C> = {
+  /** The delivery as the log keeps it. */
+  readonly owed: OwedEffect<C>;
+  /** What its def restores from a State; `null` when that State does not ask for it. */
+  readonly effect: C | null;
+  /**
+   * Whether the State that issued it asked for it. If so, a later `null` says the run has
+   * since dropped the work; if not, the def's `restore` is not the inverse of its `keep`.
+   */
+  readonly asked: boolean;
+};
 
 // === The extension points ===
 
@@ -210,7 +228,8 @@ export interface Extension<S, M, C> {
   readonly answer?: (cmd: C, msg: M) => M;
   /**
    * What a logged run writes of an owed Cmd and what it hands the handler: the
-   * def's `loggedCmd`, or the Cmd as it is.
+   * def's `loggedCmd`, or the Cmd as it is. A plain Cmd an agent owns and no
+   * longer waits on is handed out as `null` too (`internal/owed-calls`).
    */
   readonly logged?: {
     readonly keep: (cmd: C) => C;
@@ -221,6 +240,8 @@ export interface Extension<S, M, C> {
     readonly outcomes: (
       cmd: C,
     ) => ((msg: { readonly _tag: string }) => boolean) | undefined;
+    /** Why the machine refuses to run this owed Cmd at all, or `null`. */
+    readonly refusal: (cmd: C) => string | null;
   };
   readonly update?: (next: Step<S, M, C>) => Step<S, M, C>;
   readonly interpret?: (next: InterpretStep<C, M>) => InterpretStep<C, M>;
@@ -697,6 +718,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     readonly fail: (error: unknown) => boolean;
     /** Set when the handler reads its receiver's first outcome back. */
     readonly edge?: CmdEdge;
+    /** The first answer sent by order that the log refused. */
+    refused?: Promise<void>;
   }
   let invocation: Invocation | undefined;
   let refused = false;
@@ -714,6 +737,20 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   const turns = new Map<
     string,
     { admitted: Promise<void>; folded: Promise<void>; kept: Promise<M> }
+  >();
+  /**
+   * The log position of the last message this run has consumed. Messages are consumed in log
+   * order, so one the log already kept is still pending exactly when it stands after this.
+   */
+  let consumed = 0;
+  /**
+   * What a message's step committed and never handed out, because the read before a handout
+   * was refused. It stays owed on the log; a repeat of the message goes on from here, with
+   * the Cmds restored again from the State held by then, as a wake restores them.
+   */
+  const unstarted = new Map<
+    string,
+    readonly Pick<HandedWork<C>, "owed" | "asked">[]
   >();
   let admitReady!: () => void;
   let refuseAdmission!: (error: unknown) => void;
@@ -793,16 +830,16 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       ? { cmds: written, kept: true }
       : { cmds: written };
   };
+  // `asked` is known for work offered before; the first offer finds it out.
   const restored = (
-    owed: readonly OwedEffect<C>[],
+    owed: OwedEffect<C>,
     at: S,
-  ): readonly { readonly id: DeliveryId; readonly effect: C | null }[] =>
-    logged === undefined
-      ? owed
-      : owed.map(({ id, effect }) => ({
-          id,
-          effect: logged.restore(effect, at),
-        }));
+    asked?: boolean,
+  ): HandedWork<C> => {
+    const effect =
+      logged === undefined ? owed.effect : logged.restore(owed.effect, at);
+    return { owed, effect, asked: asked ?? effect !== null };
+  };
   // In development, before a step is logged: a def's `restore` must give back the Cmd its
   // `keep` was given, from the State the step made, and `keep` must not change what it kept.
   // A wake builds the Cmd it hands out from `restore`, so a pair that is not inverse hands
@@ -1244,18 +1281,32 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     return gate !== "abandoned" && !storeClosed && !session?.poisoned();
   }
 
+  /** Hand each Cmd out in turn; `false` when the run stopped or lost its writes before the last. */
   async function runDeliveries(
-    owed: readonly { readonly id: DeliveryId; readonly effect: C | null }[],
+    work: readonly HandedWork<C>[],
     recoveredState?: S,
+    sourceId?: string,
     // Work an earlier activation may have sent.
     again = false,
-  ): Promise<void> {
-    for (const { id, effect } of owed) {
-      if (gate === "abandoned" || session?.poisoned() || storeClosed) return;
-      if (!session || !(await session.owes(id))) continue;
-      if (!canCompleteDelivery()) return;
+  ): Promise<boolean> {
+    for (const [at, { owed, effect, asked }] of work.entries()) {
+      const { id } = owed;
+      if (!session || !canCompleteDelivery()) return false;
+      let owes: boolean;
+      try {
+        owes = await session.owes(id);
+      } catch (error) {
+        if (sourceId !== undefined)
+          unstarted.set(
+            sourceId,
+            work.slice(at).map(({ owed, asked }) => ({ owed, asked })),
+          );
+        throw error;
+      }
+      if (!owes) continue;
+      if (!canCompleteDelivery()) return false;
       if (effect === null) {
-        if (recoveredState === undefined) {
+        if (!asked) {
           // The step that issued this Cmd made the State it was restored from, so a State
           // that does not ask for it is a def whose `restore` is not the inverse of `keep`.
           // Confirming it would drop the work with nothing said, and the run would wait for
@@ -1266,7 +1317,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           failedHandler(error);
           throw error;
         }
-        // On a wake, the def's restore found that the State no longer asks for this Cmd.
+        // On a wake or a repeat, restore found that the State no longer asks for this Cmd.
         await confirm(id);
         continue;
       }
@@ -1301,8 +1352,10 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         admissions: [],
         fail: (error) => {
           own.failed = true;
-          if (!again || fault !== undefined) return false;
-          fault = { error };
+          if (!again) return false;
+          // The same refusal, passed on by a handler that awaited it, is said once.
+          if (fault !== undefined) return fault.error === bare(error);
+          fault = { error: bare(error) };
           return true;
         },
         ...(reading
@@ -1331,16 +1384,23 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       let gaveReturned = false;
       let settledReturn = false;
       let answers = 0;
-      const admit = (msg: M, inputId: string): Promise<void> => {
+      const admit = (msg: M, inputId: string, named = false): Promise<void> => {
         const turn = admitLogged(msg, "loop", inputId, undefined, reading);
-        // A receipt the log cannot keep settles nothing, and the run goes on.
+        // A refused repeat is on the log all the same.
+        const onLog = (error: unknown) =>
+          error instanceof LogWriteFailure && error.kept;
+        // A receipt the log cannot keep settles nothing, and the run goes on. Nor does a
+        // later send whose answer was refused before it was compared.
         const taken = (error: unknown) =>
-          reading && error instanceof MessageRefusedError;
-        own.admissions.push(
-          turn.admitted.catch((error) => {
-            if (!taken(error) || !own.fail(error)) throw error;
-          }),
-        );
+          (reading && error instanceof MessageRefusedError) ||
+          (again && onLog(error));
+        const settled = turn.admitted.catch((error) => {
+          if (!named) own.refused = turn.admitted;
+          if (named && !evidence && onLog(error)) return;
+          if (!taken(error) || !own.fail(error)) throw error;
+        });
+        settled.catch(() => {});
+        own.admissions.push(settled);
         // The log keeps the first Msg under an id, and hands it back here.
         if (evidence && (outcomes === undefined || outcomes(msg)))
           own.admissions.push(
@@ -1413,13 +1473,16 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           own.admissions.push(met);
           return met;
         }
-        if (part !== undefined) return admit(msg, answerPartId(id, part));
+        if (part !== undefined) return admit(msg, answerPartId(id, part), true);
+        // Send order names this answer, so a caught refusal sent again would take the next
+        // name. Nothing more is sent by order, and the delivery stays owed.
+        if (own.refused !== undefined) return own.refused;
         return admit(msg, messageId("answer", id, single ? 0 : ++own.ordinal));
       };
       if (recoveredState !== undefined) {
         for (const ext of extensions)
           ext.recoveredDelivery?.(effect, recoveredState);
-        if (!canCompleteDelivery()) return;
+        if (!canCompleteDelivery()) return false;
       }
       invocation = own;
       try {
@@ -1521,6 +1584,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         );
       }
     }
+    return true;
   }
 
   /**
@@ -1679,9 +1743,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       await leaveOwed(
         delivery,
         key,
-        `the receiver's record could not be used: ${describeError(error)}`,
+        `the receiver's record could not be used: ${describeError(bare(error))}`,
         ASKS_AGAIN,
-        error,
+        bare(error),
       );
       return;
     }
@@ -1746,11 +1810,12 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   async function redeliver(
     offered: OwedEffect<C>,
     at: S,
-  ): Promise<(() => Promise<void>) | undefined> {
+  ): Promise<(() => Promise<unknown>) | undefined> {
     const { id } = offered;
-    let effect: C | null;
+    let work: HandedWork<C>;
     try {
-      effect = restored([offered], at)[0]?.effect ?? null;
+      // The State that issued it asked for it.
+      work = restored(offered, at, true);
     } catch (cause) {
       owing = true;
       unresolved(
@@ -1763,8 +1828,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       return undefined;
     }
     // The State no longer asks for it: `runDeliveries` confirms it.
+    const { effect } = work;
     if (effect === null) {
-      await runDeliveries([{ id, effect }], at);
+      await runDeliveries([work], at);
       return undefined;
     }
     owing = true;
@@ -1779,7 +1845,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       return undefined;
     }
     if (choice?._tag !== "query")
-      return () => runDeliveries([{ id, effect }], at, true);
+      return () => runDeliveries([work], at, undefined, true);
     detachInFlight(
       askReceiver(choice, effect).then((answer) => {
         // Back on the one queue, against the State of that moment: a cancel that
@@ -1787,9 +1853,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         // answer someone dispatched is on the ledger.
         const turn = tail.then(async () => {
           const now = state as S;
-          const [current] = restored([offered], now);
-          if (current === undefined) return;
-          if (current.effect === null) return runDeliveries([current], now);
+          const current = restored(offered, now, true);
+          if (current.effect === null) {
+            await runDeliveries([current], now);
+            return;
+          }
           const asked = { id, effect: current.effect };
           if (answer._tag === "unknown")
             return leaveOwed(asked, key, answer.why, ASKS_AGAIN, answer.cause);
@@ -1797,9 +1865,14 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
             return leaveOwed(asked, key, STOPPED, ASKS_AGAIN);
           if (answer._tag === "settled")
             return settleRecorded(asked, key, answer.answer);
-          return runDeliveries([asked], now, true);
+          await runDeliveries([current], now, undefined, true);
         });
-        tail = turn.catch((error) => reportHandlerFailure(error, "interpret"));
+        // A read the store refused leaves it as owed as an answer that never came.
+        tail = turn.catch((error) => {
+          if (session?.poisoned())
+            return reportHandlerFailure(error, "interpret");
+          unresolved(offered, key, describeError(error), ASKS_AGAIN, error);
+        });
         return tail;
       }),
     );
@@ -1812,7 +1885,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   // hear what the log holds (#311, #695).
   async function publishLogged(
     next: S,
-    msg: M | undefined,
+    source: LogMessage<M> | undefined,
     owed: readonly OwedEffect<C>[],
     // Present on a wake: what the log already owed before this activation, so an
     // earlier one may have sent it. `owed` is then only what this boot committed.
@@ -1826,14 +1899,16 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     for (const callback of installedCallbacks) callback();
     let cmds: readonly C[] = [];
     try {
-      const handed = restored(owed, next);
+      // A wake's deliveries are not this transition's Cmds, and their own State asked for them.
       if (owed.length > 0) owing = true;
-      // A wake's deliveries are not this transition's Cmds.
+      const handed = owed.map((work) =>
+        restored(work, next, recovering ? true : undefined),
+      );
       if (!recovering)
         cmds = handed.flatMap(({ effect }) =>
           effect === null ? [] : [effect],
         );
-      const again: (() => Promise<void>)[] = [];
+      const again: (() => Promise<unknown>)[] = [];
       // A cell that cannot say its key leaves that one operation owed; the rest go on.
       const alone = async (use: () => unknown): Promise<void> => {
         try {
@@ -1849,10 +1924,10 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           const send = await redeliver(delivery, next);
           if (send !== undefined) again.push(send);
         });
-      await runDeliveries(handed, recovering ? next : undefined);
+      await runDeliveries(handed, recovering ? next : undefined, source?.id);
       for (const run of again) await alone(run);
     } finally {
-      for (const callback of commitCallbacks) callback(msg, next, cmds);
+      for (const callback of commitCallbacks) callback(source?.msg, next, cmds);
     }
   }
 
@@ -1928,8 +2003,24 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     }
     // Where the store wrote a State, continue from the State a wake would decode.
     state = committed.state === undefined ? next : committed.state;
-    if (!recovering) await publishLogged(state, source.msg, committed.owed);
+    if (!recovering) await publishLogged(state, source, committed.owed);
     return committed.owed;
+  }
+
+  /** Hand out what a refused read kept a message's step from starting, if anything. */
+  async function resume(sourceId: string): Promise<void> {
+    const rest = unstarted.get(sourceId);
+    if (rest === undefined) return;
+    const handed = rest.map(({ owed, asked }) =>
+      restored(owed, state as S, asked),
+    );
+    unstarted.delete(sourceId);
+    // Not a recovery: observers heard of these Cmds when their step committed.
+    const finished = await runDeliveries(handed, undefined, sourceId);
+    // A write that failed since the repeat was sent ends this activation. What is left stays
+    // owed for the next wake, so the repeat fails as that write did.
+    const lost = session?.poisoned();
+    if (!finished && lost) throw lost;
   }
 
   function admitLogged(
@@ -1941,20 +2032,48 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     refusable = false,
   ) {
     const existing = turns.get(inputId);
-    if (existing && answerTo === undefined) return existing;
+    if (existing && answerTo === undefined) {
+      // The repeat shares the first admission and its fold. A guarded store still asks
+      // its host whether this owner may: `admitted` waits for that alone, and `folded` for
+      // the first fold too. Neither takes a turn on the tail, which another Cmd may hold.
+      const repeat = session?.repeat;
+      if (repeat === undefined && !unstarted.has(inputId)) return existing;
+      const admitted =
+        repeat === undefined
+          ? existing.admitted
+          : existing.admitted.then(repeat);
+      const folded = admitted.then(async () => {
+        const first = existing.folded;
+        try {
+          return await first;
+        } catch (error) {
+          // A failed turn is shared as it ended, unless a refused read left its work unstarted.
+          if (existing.folded === first) {
+            if (!unstarted.has(inputId) || gate !== "open") throw error;
+            existing.folded = enqueueStep(msg, origin, () => resume(inputId));
+          }
+          return existing.folded;
+        }
+      });
+      // `stop()` waits for the check, as it does for a queued save.
+      const checked = admitted
+        .catch(() => {})
+        .finally(() => detachedWork.delete(checked));
+      detachedWork.add(checked);
+      return { admitted, folded, kept: existing.kept };
+    }
     if (session === undefined)
       throw new Error("Durable admission requires a logged store");
     const at = Date.now();
     const append = () =>
-      session.write(
-        (store) =>
-          store.appendMessage({
-            _tag: "message",
-            id: inputId,
-            at,
-            msg,
-            ...(answerTo === undefined ? {} : { answerTo }),
-          }),
+      session.append(
+        {
+          _tag: "message",
+          id: inputId,
+          at,
+          msg,
+          ...(answerTo === undefined ? {} : { answerTo }),
+        },
         refusable,
       );
     const prepareAnswer = async (id: DeliveryId) => {
@@ -2004,8 +2123,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       const ack = await appended;
       // `appended: false` is either a repeat the log already applied, or a won retry:
       // the first write landed, its answer was lost, and the message is still pending.
-      if (ack.appended || (await session.pending(inputId)))
-        await stepLogged(ack.entry.record);
+      // No read tells them apart: one refused here would leave a message the next one
+      // cannot be committed past.
+      if (!ack.appended && ack.entry.seq <= consumed) return resume(inputId);
+      consumed = ack.entry.seq;
+      await stepLogged(ack.entry.record);
     });
     const kept = appended.then((ack) => ack.entry.record.msg);
     kept.catch(() => {});
@@ -2114,6 +2236,15 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         await publishLogged(state, undefined, result.owed);
         return;
       }
+      // Before replay and before a waiting message is folded and written: a machine that cannot
+      // run a Cmd the log owes refuses the wake, and the log stays as it was.
+      for (const { id, effect } of recovered.owed) {
+        const reason = logged?.refusal(effect) ?? null;
+        if (reason !== null)
+          throw new StoreRefusedError(`owed delivery ${id} ${reason}`);
+      }
+      // Everything on the log now is consumed below, before any admission.
+      consumed = recovered.version;
       state = replayApplied(recovered.state, recovered.replay, config.reduce);
       // Pending sources can owe new work; hand it out only after all sources are consumed.
       const fresh: OwedEffect<C>[] = [];

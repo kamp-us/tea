@@ -92,4 +92,58 @@ describe("a Cmd that restore gives no Cmd for, right after the step that issued 
         .map(({ effect }) => effect),
     ).toEqual([{ _tag: "lost", prompt: null }]);
   });
+
+  it("is reported again, and not confirmed, when a refused read put off its first offer", async () => {
+    const journal = memoryJournal();
+    const options = {
+      state: anything<{ n: number }>(),
+      message: anything<Msg | Settled<typeof lost>>(),
+      command: anything<LostCmd>(),
+    };
+    const handled = { calls: 0 };
+    let appends = 0;
+    // The read before the handout, then a repeat's check, then its read before the handout.
+    const answers = ["refuse", "allow", "refuse"];
+    const rt = await run(machine, {
+      store: eventSourcedStore(
+        {
+          ...journal,
+          append: (stream, records) => {
+            appends += 1;
+            return journal.append(stream, records);
+          },
+        },
+        {
+          ...options,
+          // The birth and the input's two writes come first.
+          guard: async (operation) => {
+            const before = appends;
+            const result = await operation();
+            if (before === 3 && answers.shift() === "refuse")
+              throw new Error("no lease");
+            return result;
+          },
+        },
+      ),
+      interpret: {
+        lost: recover(async () => {
+          handled.calls += 1;
+          return owed();
+        }, REPEAT),
+      },
+      onError: () => {},
+    }).ready;
+    const go = () => rt.dispatch({ _tag: "go" }, { id: "one" });
+
+    for (let i = 0; i < 2; i++)
+      await expect(go()).rejects.toThrow("ledger could not be read");
+    expect(answers).toEqual([]);
+    await expect(go()).rejects.toThrow("loggedCmd.restore gave no Cmd");
+    expect(handled.calls).toBe(0);
+    expect(
+      logLedger(
+        await eventSourcedStore(journal, options).readLog(),
+      ).surviving(),
+    ).toHaveLength(1);
+  });
 });

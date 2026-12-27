@@ -32,9 +32,10 @@ function useMachine<
   U extends Sub,
   Ctx,
   F extends HandlerFamily = PromiseHandlers,
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
-  opts: NoInfer<UseMachineOpts<S, M, C, U, Ctx, F>> & FamilyOfRun<F>,
+  opts: NoInfer<UseMachineOpts<S, M, C, U, Ctx, F>> & FamilyOfRun<F> & { readonly store?: StoreLogged<Logged> } & LoggedCells<Logged, NoInfer<C>>,
 ): [S, (msg: M) => void]
 ```
 

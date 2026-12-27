@@ -25,7 +25,7 @@ import {
 import { defineMachine, logLedger, Outcome } from "../index";
 import type { Journal } from "../internal/journal";
 import { memoryJournal } from "../mem";
-import { eventSourcedStore } from "../persistence";
+import { eventSourcedStore, type LogGuard } from "../persistence";
 import * as promise from "../promise";
 import { detachWorkOf } from "../pure/core";
 import * as effect from "./index";
@@ -865,8 +865,9 @@ describe.each([
       sent: (s, m) => [{ at: [...s.at, m.at] }, []],
     },
   });
-  const storeOf = (journal: Journal) =>
+  const storeOf = (journal: Journal, guard?: LogGuard) =>
     eventSourcedStore(journal, {
+      guard,
       state: z.object({ at: z.array(z.string()) }),
       message: z.discriminatedUnion("_tag", [
         z.object({ _tag: z.literal("go") }),
@@ -1075,16 +1076,27 @@ describe.each([
     sends: readonly (readonly [Msg, number?])[],
     last?: Msg | readonly Msg[],
     late = false,
+    lease?: { refuses: number },
   ) {
     const reports: unknown[] = [];
     const onError = (error: unknown) => void reports.push(error);
-    const store = storeOf(journal);
+    let sending = false;
+    const store = storeOf(
+      journal,
+      lease === undefined
+        ? undefined
+        : async (operation) => {
+            if (sending && lease.refuses-- > 0) throw new Error("no lease");
+            return operation();
+          },
+    );
     const choice = {
       _tag: "receipt",
       key: (cmd: Post) => cmd.note,
     } as const;
     type Dispatch = (msg: Msg, part?: number) => unknown;
     const giveBack = async (dispatch: Dispatch) => {
+      sending = true;
       for (const [msg, part] of sends) await dispatch(msg, part);
     };
     const live =
@@ -1119,6 +1131,7 @@ describe.each([
                 (_cmd: Post, ctx?: unknown) =>
                   Effect.gen(function* () {
                     const answers = effect.Cmd.answers<Msg>(ctx);
+                    sending = true;
                     for (const [msg, part] of sends)
                       yield* answers?.save(msg, part ?? 1) ?? Effect.void;
                     return last as Msg;
@@ -1227,6 +1240,22 @@ describe.each([
         at: ["noon", "one"],
         reports: [],
       });
+      expect(await owes(journal)).toEqual([]);
+    });
+
+    it("over a guard that refuses the repeat, nothing was compared: it stays owed, and the next start settles it", async () => {
+      const journal = await owing(noon, "part 7");
+      const refused = await resend(journal, [[noon, 7]], undefined, false, {
+        refuses: 1,
+      });
+      expect(refused).toMatchObject({
+        at: ["noon"],
+        reports: [{ key: "n1", why: expect.stringContaining("no lease") }],
+      });
+      expect(await owes(journal)).toEqual([1]);
+      expect(
+        await resend(journal, [[noon, 7]], undefined, false, { refuses: 0 }),
+      ).toEqual({ at: ["noon"], reports: [] });
       expect(await owes(journal)).toEqual([]);
     });
 

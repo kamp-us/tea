@@ -698,7 +698,11 @@ export interface DefinedAgent<
    * With a `store`, the same call is also the resume: a Model the Store hands
    * back mid-run is booted (`agent_boot`) at its one outstanding effect —
    * same `runId`, no tool re-run — and one already `done` resolves as it is.
-   * A fresh start needs an empty Store.
+   * A resumed run keeps the request it was started with, and `input` is not
+   * read. A fresh start needs an empty Store: give each distinct run its own.
+   * Check two kinds of old log before you wake them, as `input` is read there: one
+   * where a start replaced another run, and one born before 0.41 whose first start
+   * was never applied (see "Make a machine durable").
    *
    * It resolves with {@link DefinedAgentResolvedState} — the Model whose `run`
    * slice is narrowed to the ENDED phases, so `(await agent.run(i)).run.runId`

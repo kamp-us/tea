@@ -63,7 +63,9 @@ it names a place on this run's log, and the receiver has never heard of it.
 - **An agent declares it where it is known.** `recovery` on `tool()`; `modelRecovery` on
   `defineAgent` for the model call and the summary. A wrapper given to `.with` declares again
   unless it returns the same cell. The agent also says whether its State still waits on a call, by
-  turn and `callId`. A router used without an agent is not asked.
+  turn and `callId`. A model call the log keeps without an id refuses the wake before any of this
+  ([0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md#amendments)). A router used
+  without an agent is not asked.
 - **No format change.** The declaration is code. The log's records are as they were.
 
 ## What was refused

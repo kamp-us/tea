@@ -205,9 +205,10 @@ export type AsksFor<S> = (cmd: { readonly _tag: string }, state: S) => boolean;
 
 /**
  * Where a machine keeps its {@link AsksFor}. Not enumerable, so a machine built
- * around this one, whose State is another, does not carry it.
+ * around this one, whose State is another, does not carry it. `Symbol.for`, so an
+ * engine from another installed copy of tea reads it too.
  */
-export const asksFor: unique symbol = Symbol("tea.asksFor");
+export const asksFor: unique symbol = Symbol.for("@kampus/tea:asks-for");
 
 // A timer set for longer fires at once.
 const LONGEST_WAIT_MS = 2 ** 31 - 1;

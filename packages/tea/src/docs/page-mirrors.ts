@@ -419,13 +419,38 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
   },
   {
     page: "docs/how-to/ignore-a-late-answer.md",
-    shows: regions(
-      "src/docs/how-to/ignore-a-late-answer.test.ts",
-      "search",
-      "identity",
-      "manual",
-      "defined",
-    ),
+    shows: [
+      ...regions(
+        "src/docs/how-to/ignore-a-late-answer.test.ts",
+        "search",
+        "identity",
+        "manual",
+        "defined",
+      ),
+      ...regions(
+        "examples/live-search-walk.ts",
+        "same-text",
+        "same-text-waiting",
+      ),
+      ...regions(
+        "examples/live-search.ts",
+        "reply-check",
+        "settle",
+        "request",
+        "decoder",
+        "submit",
+        "live",
+        "subs",
+        "runner",
+        "waiting-row",
+      ),
+      ...regions("examples/live-search-walk.ts", "one-sided", "stuck"),
+    ],
+    only: true,
+  },
+  {
+    page: "docs/how-to/guard-a-logged-store.md",
+    shows: regions("examples/guarded-lease.ts", "guard", "open"),
     only: true,
   },
   {

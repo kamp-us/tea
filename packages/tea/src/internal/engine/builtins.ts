@@ -25,6 +25,7 @@ import {
   isFencedStore,
   SubFailedError,
 } from "../../runtime-types";
+import { owedCallsOf } from "../owed-calls";
 import type { Extension, ExtensionFactory, LoopServices } from "./loop";
 import { type AsksFor, asksFor } from "./recovery";
 
@@ -162,16 +163,22 @@ export function cmdDefinitions<S, M extends { _tag: string }, C>(
       outcomes,
     } = cmdContractOver(defs, clock);
     const defined = new Set(defs.map((d) => d.cmdType));
+    const calls = owedCallsOf(defs);
     return {
       answer: (cmd, msg) => answer(cmd as { _tag: string }, msg) as M,
       logged: {
         keep: (cmd) => logged.keep(cmd as { _tag: string }) as C,
-        restore: (cmd, state) =>
-          asks?.(cmd as { _tag: string }, state) === false
-            ? null
-            : (logged.restore(cmd as { _tag: string }, state) as C | null),
         recorded: (cmd, record) => recorded(cmd as { _tag: string }, record),
         outcomes: (cmd) => outcomes(cmd as { _tag: string }),
+        refusal: (cmd) => calls?.refusal(cmd as { _tag: string }) ?? null,
+        // A defined Cmd's own `restore` says whether the State still asks for it.
+        restore: (cmd, state) => {
+          const owed = cmd as { _tag: string };
+          if (asks?.(owed, state) === false) return null;
+          if (defined.has(owed._tag))
+            return logged.restore(owed, state) as C | null;
+          return calls?.awaited(owed, state) === false ? null : cmd;
+        },
       },
       interpret: (next) => async (cmd, dispatch, failed, edge) => {
         const type = (cmd as { _tag: string })._tag;
