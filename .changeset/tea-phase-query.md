@@ -19,11 +19,10 @@ An argument that may be a string, such as `Doc | "closed"`, is refused too. Some
 
 - **A flat reducer whose State is tagged.** Its answer to a string was right, but `Machine` does not record the update form in its type, so the two forms cannot be told apart. Pass the State, or call `acceptsOf`.
 - **A generic wrapper around a machine whose State is tagged.** An `S` not known to have a `_tag` is refused. Constrain it to `{ _tag: string }` or type it `unknown`.
-- **A generic wrapper around `Machine<S, …>` with `S` still generic.** An `S`, or an `M extends Machine<S, …>` with an `S`, compiles as before. Two other arguments do not:
+- **A generic wrapper whose machine or State is still a type parameter.** An `S` passed to a `Machine<S, …>`, or to an `M extends Machine<S, …>`, compiles as before. So does an `S` or a `string` passed to an `M extends { update: object }`. An argument whose type TypeScript cannot resolve yet can be refused. For example:
   - A `Q extends S`, where `S` is not constrained to have a `_tag`. Write the State out: `acceptedTypes<S>(machine, q)`.
-  - A `string`. Take an `S` instead.
-
-A wrapper over `{ update: object }` takes any argument, as before.
+  - A type computed from the machine, such as `StateOf<M>` for a conditional type of your own that reads the State out of `M`. Write it out: `acceptedTypes<StateOf<M>>(machine, state)`.
+  - A `Partial<S>`, or a `string`, passed to a `Machine<S, …>`. Pass the actual State, an `S`.
 
 Only an inferred argument is checked. A type argument you write is believed, so `acceptedTypes<string>(doc, name)` and `acceptedTypes<{}>(doc, name)` still compile and still answer `[]` for a transitions machine. So does an argument typed `unknown` or `any`.
 

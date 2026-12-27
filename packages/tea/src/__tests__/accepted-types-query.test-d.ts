@@ -305,6 +305,27 @@ declare const docMachine: Plain<Doc>;
 linkedMachine(docMachine, state);
 linkedState(docMachine, state);
 
+// An argument type COMPUTED from an open type parameter is not resolved either.
+type StateOf<M> = M extends {
+  init: (...args: never) => readonly [infer State, unknown];
+}
+  ? State
+  : never;
+export function computedState<M extends { update: object }>(
+  m: M,
+  s: StateOf<M>,
+): void {
+  // @ts-expect-error — `StateOf<M>` is open while `M` is…
+  acceptedTypes(m, s);
+  // …so it is written out.
+  acceptedTypes<StateOf<M>>(m, s);
+}
+export function partialState<S>(m: Plain<S>, s: S, part: Partial<S>): void {
+  // @ts-expect-error — nor is a mapped type over an open `S`.
+  acceptedTypes(m, part);
+  acceptedTypes(m, s);
+}
+
 // ── 11. an inline table may carry other keys, but it must have `update` ─────
 
 acceptedTypes({ update: {}, note: "inline" }, k);
