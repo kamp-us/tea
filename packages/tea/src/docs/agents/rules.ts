@@ -214,7 +214,7 @@ export const rules: readonly Rule[] = [
   },
   {
     id: "lost-draft",
-    when: "Find which recorded Msg lost data",
+    when: "Find which Msg lost data",
     use: "recorder, replayTrace",
     from: "@kampus/tea/persistence",
     page: "docs/how-to/find-a-lost-draft.md",
@@ -222,7 +222,7 @@ export const rules: readonly Rule[] = [
   },
   {
     id: "preview",
-    when: "Preview a Msg, then recheck it on delivery",
+    when: "Recheck edits on delivery",
     use: "acceptedTypes, tryApplyCell",
     from: "@kampus/tea",
     page: "docs/how-to/preview-an-edit.md",

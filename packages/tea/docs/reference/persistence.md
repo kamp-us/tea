@@ -268,7 +268,7 @@ function recorder<
 
 Recommended for:
 
-- [Find which recorded Msg lost data](../README.md#lost-draft)
+- [Find which Msg lost data](../README.md#lost-draft)
 
 <a id="Recorder"></a>
 
@@ -508,7 +508,7 @@ function replayTrace<
 
 Recommended for:
 
-- [Find which recorded Msg lost data](../README.md#lost-draft)
+- [Find which Msg lost data](../README.md#lost-draft)
 
 <a id="RowPort"></a>
 
