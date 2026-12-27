@@ -76,8 +76,11 @@ type Recovery = "anchored" | "full";
  * - What it throws reaches the caller as thrown, or as the `cause` of the engine's error. A
  *   throw before `operation` is called does no storage work.
  * - `operation` may be called again after it fails, to retry a write whose reply was lost.
- *   Check ownership again first: the retry reads the new head and takes the fence. It
- *   refuses once the guard has settled, and the next operation waits for the last call to end.
+ *   The retry recovers its own append, landed or not, and refuses with `StoreConflictError`
+ *   when another writer moved the head. Check ownership again first.
+ * - It refuses a call after it succeeded, and then the whole operation fails: a guard that
+ *   undid the write must throw. It refuses once the guard has settled, and the next
+ *   operation waits for the last call to end.
  * - One store's operations run one at a time, so its guard is never entered twice at once.
  * - Do not call the guarded store from its own guard: it would wait for itself.
  *
@@ -146,20 +149,62 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   let expected: number | undefined;
   let tail: Promise<unknown> = Promise.resolve();
   const { guard } = options;
+  /** The append that failed in this slot, and the head it expected: did it land or not? */
+  let unsettled:
+    | { readonly after: number; readonly batch: readonly string[] }
+    | undefined;
+  /**
+   * Before a guard runs a failed operation again: the journal holds what it held before the
+   * failed append, or that and the append. Any other head is a rival's, and is never adopted.
+   */
+  const recoverOwnAppend = async (): Promise<void> => {
+    if (unsettled === undefined) return;
+    const { after, batch } = unsettled;
+    const { head, entries } = await readOf(key, after);
+    const landed =
+      head === after + batch.length &&
+      batch.every((bytes, i) => entries[i]?.record === bytes);
+    if (head === after || landed) {
+      await read();
+      if (expected === head) {
+        unsettled = undefined;
+        return;
+      }
+      loaded = false;
+    }
+    edge({ _tag: "journal_conflict", expected: after, head });
+  };
   const guarded = async <T>(use: () => Promise<T>): Promise<T> => {
     if (guard === undefined) return use();
+    unsettled = undefined;
     let settled = false;
+    let succeeded = false;
+    let again: Error | undefined;
     let running: Promise<unknown> = Promise.resolve();
     try {
-      return await guard(() => {
+      const result = await guard(() => {
         if (settled)
           return Promise.reject(
             new Error("A log store's guard ran its operation after it settled"),
           );
-        const next = running.then(use);
+        const next = running.then(async () => {
+          if (succeeded) {
+            again = new Error(
+              "A log store's guard ran its operation again after it succeeded",
+            );
+            throw again;
+          }
+          await recoverOwnAppend();
+          const value = await use();
+          succeeded = true;
+          return value;
+        });
         running = next.catch(() => {});
         return next;
       });
+      // It may have undone the first success, so that result is not passed on either.
+      if (again !== undefined) throw again;
+      return result;
     } finally {
       // The slot stays taken until the work the guard started is over, even when it gave up.
       settled = true;
@@ -597,6 +642,8 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       return reply;
     };
     let writeStarted = false;
+    let batch: [string, ...string[]] | undefined;
+    const after = projection.version;
     try {
       let newest = checkpointAt;
       let stamped: StoredAnchor | undefined;
@@ -629,10 +676,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       if (!first) return prepareResponse(null);
       // Refuse an unbuildable response before starting the append.
       prepareResponse(first.row);
-      const batch: [string, ...string[]] = [
-        first.bytes,
-        ...frames.slice(1).map((frame) => frame.bytes),
-      ];
+      batch = [first.bytes, ...frames.slice(1).map((frame) => frame.bytes)];
       writeStarted = true;
       const ack =
         options.fenced === true
@@ -658,6 +702,8 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       }
       return prepareResponse(written);
     } catch (error) {
+      if (guard !== undefined && batch !== undefined)
+        unsettled = { after, batch };
       if (writeStarted) loaded = false;
       throw error;
     }

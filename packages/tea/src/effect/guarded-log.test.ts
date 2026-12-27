@@ -5,7 +5,7 @@
  */
 
 import { Effect, Exit, Scope } from "effect";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   Cmd as CoreCmd,
@@ -323,6 +323,68 @@ describe("what a guard may do with its operation", () => {
     });
   });
 
+  /** A journal a transaction can undo, and a guard that rolls it back before its second call. */
+  const rollsBackThenRunsAgain = (swallow: boolean) => {
+    const at = { armed: false, rows: [] as JournalEntry[], appends: 0 };
+    const again: unknown[] = [];
+    const journal: Journal = {
+      read: async (stream, after) => {
+        const own = stream.includes('"log"') ? at.rows : [];
+        return {
+          _tag: "read",
+          head: own.length,
+          entries: own.filter(({ seq }) => seq > after),
+        };
+      },
+      append: async (_stream, records) => {
+        at.appends += 1;
+        const entries = records.map((record, i) => ({
+          seq: at.rows.length + i + 1,
+          record,
+        }));
+        at.rows = [...at.rows, ...entries];
+        return { _tag: "appended", head: at.rows.length, entries };
+      },
+      close: async () => {},
+    };
+    const store = plain(journal, async (operation) => {
+      if (!at.armed) return operation();
+      const before = at.rows;
+      const first = await operation();
+      at.rows = before;
+      try {
+        return await operation();
+      } catch (error) {
+        again.push(error);
+        if (swallow) return first;
+        throw error;
+      }
+    });
+    return { at, store, again };
+  };
+
+  it.each([
+    false,
+    true,
+  ])("an operation that succeeded is not run again, so a rolled-back message is never called kept (guard swallows the refusal: %s)", async (swallow) => {
+    const { at, store, again } = rollsBackThenRunsAgain(swallow);
+    await store.commitStep(birth);
+    at.armed = true;
+    await expect(store.appendMessage(message("a", 1))).rejects.toThrow(
+      "after it succeeded",
+    );
+    expect(again).toHaveLength(1);
+    expect(at.appends).toBe(2);
+    at.armed = false;
+    // The rows are gone, and the store says so: the message is new.
+    expect(at.rows).toHaveLength(1);
+    expect(await store.appendMessage(message("a", 1))).toMatchObject({
+      version: 2,
+      appended: true,
+    });
+    expect((await store.readLog()).version).toBe(2);
+  });
+
   it("a guard that gives up holds the slot until its operation ends, and cannot start one later", async () => {
     let release = () => {};
     const inner = memoryJournal();
@@ -430,6 +492,147 @@ describe.each(["promise", "effect"] as const)("%s engine", (engine) => {
     expect(passed).toBe(false);
     expect(errors.some((error) => error instanceof LeaseLost)).toBe(true);
     expect(calls.n).toBe(after);
+  });
+
+  it("a repeat during the first append waits for it, and is refused when the lease moved meanwhile", async () => {
+    for (const moves of [false, true]) {
+      let release = () => {};
+      let slow = false;
+      const inner = memoryJournal({ fenced: true });
+      const { journal, calls } = counted({
+        ...inner,
+        appendFenced: async (...args) => {
+          if (slow)
+            await new Promise<void>((resolve) => {
+              release = resolve;
+            });
+          return inner.appendFenced(...args);
+        },
+      });
+      const held = lease();
+      const live = await boot(open(journal, held.guard), async () => 9);
+      slow = true;
+      const first = live.dispatch(step(1), { id: "one" });
+      const repeat = failure(live.dispatch(step(1), { id: "one" }));
+      await vi.waitFor(() => expect(held.at.inside).toBe(true));
+      const before = calls.n;
+      if (moves) held.at.owner = "B";
+      slow = false;
+      release();
+      if (moves) {
+        // The first append was under way; its commit and the repeat come after the move.
+        expect(rootCause(await failure(first))).toBeInstanceOf(LeaseLost);
+        expect(rootCause(await repeat)).toBeInstanceOf(LeaseLost);
+        expect(calls.n).toBe(before);
+      } else {
+        await first;
+        expect(await repeat).toBeUndefined();
+        expect(live.state()).toEqual([1]);
+      }
+      expect(await messages(inner)).toEqual([step(1)]);
+      await failure(live.stop());
+    }
+  });
+
+  it("a refused repeat wrote nothing, so it fails alone and later work of the owner goes on", async () => {
+    const { journal, calls } = counted(memoryJournal({ fenced: true }));
+    const held = lease();
+    const live = await boot(open(journal, held.guard), async () => 9);
+    await live.dispatch(step(1), { id: "one" });
+    held.at.owner = "nobody";
+    const before = calls.n;
+    const refused = await failure(live.dispatch(step(1), { id: "one" }));
+    expect(rootCause(refused)).toBeInstanceOf(LeaseLost);
+    expect(calls.n).toBe(before);
+    held.at.owner = "A";
+    await live.dispatch(step(1), { id: "one" });
+    await live.dispatch(step(2), { id: "two" });
+    expect(live.state()).toEqual([1, 2]);
+    // A refused save of something new is a failed write, and still ends the writes.
+    held.at.owner = "nobody";
+    await failure(live.dispatch(step(3), { id: "three" }));
+    held.at.owner = "A";
+    expect(
+      rootCause(await failure(live.dispatch(step(4), { id: "four" }))),
+    ).toBeInstanceOf(LeaseLost);
+    expect(live.state()).toEqual([1, 2]);
+    await failure(live.stop());
+  });
+
+  it("a cell that catches a refused repeat still finishes its delivery", async () => {
+    const journal = memoryJournal({ fenced: true });
+    const held = lease();
+    const live = await boot(
+      open(journal, held.guard),
+      async (_cmd, answers) => {
+        await answers.save(step(1), 1);
+        held.at.owner = "nobody";
+        expect(
+          rootCause(await failure(answers.save(step(1), 1))),
+        ).toBeInstanceOf(LeaseLost);
+        held.at.owner = "A";
+        await answers.save(step(1), 1);
+        return 9;
+      },
+    );
+    await live.dispatch(go(1));
+    await live.stop();
+    expect(live.state()).toEqual([1, 9]);
+    expect(logLedger(await open(journal).readLog()).surviving()).toEqual([]);
+  });
+
+  it("a repeat of a folded id settles once, beside and inside another running command", async () => {
+    const held = lease();
+    let live: Live | undefined;
+    let release = () => {};
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const settled: string[] = [];
+    const repeat = async (from: string) => {
+      await live?.dispatch(step(1), { id: "one", settle: "once" });
+      settled.push(from);
+    };
+    live = await boot(
+      open(memoryJournal({ fenced: true }), held.guard),
+      async () => {
+        await repeat("inside");
+        await blocked;
+        return 9;
+      },
+    );
+    await live.dispatch(step(1), { id: "one" });
+    const running = live.dispatch(go(1));
+    await vi.waitFor(() => expect(settled).toEqual(["inside"]));
+    await repeat("beside");
+    expect(live.state()).toEqual([1]);
+    release();
+    await running;
+    expect(live.state()).toEqual([1, 9]);
+    await live.stop();
+  });
+
+  it("stop waits for a repeat's check, and the repeat settles", async () => {
+    const held = lease();
+    let slow = false;
+    const live = await boot(
+      open(memoryJournal({ fenced: true }), async (operation) => {
+        if (slow) await new Promise((resolve) => setTimeout(resolve, 20));
+        return held.guard(operation);
+      }),
+      async () => 9,
+    );
+    await live.dispatch(step(1), { id: "one" });
+    slow = true;
+    const repeat = failure(
+      live.dispatch(step(1), { id: "one", settle: "once" }),
+    );
+    // One turn, so the Effect engine's dispatch fiber has started.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const before = held.at.entered;
+    await live.stop();
+    expect(held.at.entered).toBe(before + 1);
+    expect(await repeat).toBeUndefined();
   });
 
   for (const stale of [false, true])

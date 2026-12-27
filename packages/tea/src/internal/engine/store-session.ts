@@ -44,8 +44,22 @@ export function storeSession<S, M, C>(
   };
   const { check } = view;
   return {
-    /** A repeated save on a guarded store, failing as a save the guard refuses does. */
-    repeat: check && (() => write(() => check())),
+    /**
+     * Ask a guarded store's guard about a repeated save, behind every write already queued.
+     * Its refusal has a save's shape but wrote nothing, so it does not poison (ADR 0038).
+     */
+    repeat:
+      check &&
+      (() =>
+        tail.then(async () => {
+          if (failed) throw failed;
+          if (!open()) throw new Error("Durable store session is closed");
+          try {
+            await check();
+          } catch (cause) {
+            throw new LogWriteFailure(cause);
+          }
+        })),
     owes: (id: DeliveryId) =>
       refusing(() => view.owes(id), "durable ledger could not be read"),
     recover: () =>

@@ -85,24 +85,42 @@ It runs once for each operation, whatever answers it:
 - a read of the journal: a boot, `readLog()` and `logState(machine, store)`;
 - a write, and `checkpoint()`;
 - a save the log already keeps: an answer part saved again, or a caller `id` sent again.
-  The owner's repeat shares the first save, and does not wait for it to fold. A host that
-  lost the lease is refused.
+  The owner's repeat shares the first save and writes nothing. A host that lost the lease
+  is refused.
+
+The two kinds of repeat wait for different things. `answers.save(msg, part)` waits until
+the log keeps the answer, and a repeat waits for the guard too; neither waits for the
+answer to fold, so a cell can save a part again while its own Cmd still runs.
+`dispatch(msg, { id })` waits until the message has folded and its Cmds have run, so a
+repeat waits for that first fold. If that is over, a repeat with `settle: "once"` returns
+after the guard's check, whatever other Cmd is running.
 
 `load()` and `save()` always refuse on a log store, so they are not guarded.
 
 An error the guard throws before it calls `operation` does no storage work. A direct
 store call rejects with that same error, and the engine's error carries it as its
 `cause`. A refused write ends the activation's writes, as any failed write does: stop the
-run, and to drive it again open a new store under a new token.
+run, and to drive it again open a new store under a new token. A refused repeat or a
+refused read wrote nothing, so it fails alone: if your check refused because the lease
+service was briefly away, the owner's later writes go on.
 
 One store's operations run one at a time, so a lock that cannot be taken twice is safe.
 Do not call the guarded store from its own guard, not even to read: it would wait for
-itself. The guard may call `operation` again after it fails, to retry a write that landed
-but whose reply was lost; the store reads the log again and does not write the message
-twice. Check the token again before each retry: a `StoreConflictError` can mean another
-host took the run over, and the retry reads the new head and would write past that host.
-Once the guard has settled, `operation` refuses, and an operation still running holds the
-next one back.
+itself.
+
+## Retry inside the guard
+
+The guard may call `operation` again after it fails. Check the token before each retry.
+If the first append landed and only its reply was lost, the store finds it and does not
+write it twice; if it never landed, the store writes it. If another writer has moved the
+log since, the retry is refused with `StoreConflictError` and takes nothing over.
+
+Do not call `operation` again after it succeeds, as a transaction helper does when it
+rolls back and starts over. The store refuses, and the whole operation fails even if your
+guard returns the first result, because that result may describe a write you undid. To
+undo a write, throw: the store then reads the journal again before it answers anything
+from it. Once the guard has settled, `operation` refuses, and an operation still running
+holds the next one back.
 
 ## The slow path: wrapping the store
 
@@ -122,5 +140,11 @@ Measured on `memoryJournal`, one Cmd and one `kept` read per input, by
 
 A wrapper that spreads the store (`{ ...store, appendMessage }`) keeps the view and its
 speed, but reads the view answers from memory call none of the methods it replaced, so
-its checks never run for them. A store you write yourself has no view and always takes
-the slow path; it is correct, and costs a full read each time.
+its checks never run for them.
+
+Both wrappers miss one more. The engine remembers each save it made in this activation and
+answers a repeat from there, so a repeated `answers.save` or caller `id` calls no method of
+either wrapper.
+
+A store you write yourself has no view and always takes the slow path; it is correct, and
+costs a full read each time.

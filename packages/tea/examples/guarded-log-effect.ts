@@ -326,9 +326,15 @@ for (const probe of ["kept", "duplicate", "new"] as const) {
     `reused label: A's stale ${probe} ${reused.passed ? "passes the guard" : "is stopped only by the fence"}`,
   );
 }
-// The gap a wrapper leaves: the view answers from memory and neither guard hears of it.
-assert.equal(
-  (await takeover("spread", "kept", { a: "A-1", b: "B-1" })).passed,
-  true,
-);
-console.log("spread wrapper: A's kept(1) still answers after the takeover");
+// The gaps a wrapper leaves. Spreading keeps the view, which answers `kept` from memory. And
+// whatever the wrapper is, the engine answers a save it already made in this activation from
+// its own memory, so neither wrapper's `appendMessage` is called.
+const tokens = { a: "A-1", b: "B-1" };
+const passes = async (kind: Kind, probe: "kept" | "duplicate") =>
+  (await takeover(kind, probe, tokens)).passed;
+assert.equal(await passes("spread", "kept"), true);
+assert.equal(await passes("spread", "duplicate"), true);
+assert.equal(await passes("method list", "kept"), false);
+assert.equal(await passes("method list", "duplicate"), true);
+console.log("spread wrapper: A's stale kept and duplicate pass its checks");
+console.log("method list: A's stale kept is refused, its duplicate passes");

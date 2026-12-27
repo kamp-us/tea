@@ -1209,7 +1209,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
             ? messageId("answer", id, single ? 0 : ++own.ordinal)
             : answerPartId(id, part);
         const turn = admitLogged(msg, "loop", inputId);
-        own.admissions.push(turn.admitted);
+        // The delivery rests on the first admission. A refused repeat of it kept nothing back.
+        own.admissions.push((turns.get(inputId) ?? turn).admitted);
         turn.folded.catch(reportUndelivered);
         return turn.admitted;
       };
@@ -1361,15 +1362,17 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     const existing = turns.get(inputId);
     if (existing && answerTo === undefined) {
       // The repeat shares the first admission and its fold. A guarded store still asks
-      // its host whether this owner may, and `admitted` waits for that, never for the fold.
+      // its host whether this owner may: `admitted` waits for that alone, and `folded` for
+      // the first fold too. Neither takes a turn on the tail, which another Cmd may hold.
       const repeat = session?.repeat;
       if (repeat === undefined) return existing;
       const admitted = existing.admitted.then(repeat);
-      const folded = enqueueStep(msg, origin, async () => {
-        await admitted;
-        await existing.folded;
-      });
-      admitted.catch(() => {});
+      const folded = admitted.then(() => existing.folded);
+      // `stop()` waits for the check, as it does for a queued save.
+      const checked = admitted
+        .catch(() => {})
+        .finally(() => detachedWork.delete(checked));
+      detachedWork.add(checked);
       return { admitted, folded };
     }
     if (session === undefined)
