@@ -218,6 +218,8 @@ export const rules: readonly Rule[] = [
     use: "defineAgent",
     from: "@kampus/tea/agent",
     page: "docs/how-to/show-a-run-in-progress.md",
+    instead:
+      "driving the kernel loop yourself; pass agent.run(input, { onEvent }). It reports the steps this process takes, each turn once it settles: no tokens, and no replay of steps settled before a resume",
     example: "examples/recommended/agent-progress.ts",
   },
   {
@@ -226,6 +228,8 @@ export const rules: readonly Rule[] = [
     use: "agentSpans",
     from: "@kampus/tea/otel",
     page: "docs/how-to/trace-an-agent-run-in-langfuse.md",
+    instead:
+      "hand-written spans; pass agent.run(input, { onEvent: spans.onEvent }) and call spans.end() in a finally, because a run that throws leaves its spans open",
     example: "examples/recommended/agent-trace.ts",
   },
   {
@@ -234,6 +238,8 @@ export const rules: readonly Rule[] = [
     use: "createJevAsk",
     from: "@kampus/tea/jev",
     page: "docs/how-to/ask-jev-a-typed-question.md",
+    instead:
+      "parsing free-text answers; call ask.attempt in update, list ask.run in cmds and return ask.decode(cmd.input, reply) from its handler. A call has no deadline of its own: the handler must time out a slow request and return ask.rejected(cause)",
     example: "examples/recommended/jev-question.ts",
   },
 ] satisfies readonly Rule[];
