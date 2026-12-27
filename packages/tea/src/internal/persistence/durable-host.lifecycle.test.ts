@@ -88,10 +88,11 @@ test("T4: one birth and ten wakes initialize once, finish birth work once, and r
   let owedDisk = createStorage();
   const ids: (number | undefined)[] = [];
   const interrupted = new Error("activation dropped");
+  const reports: unknown[] = [];
   const boot = (backing: DurableStorage) =>
     run(program, {
       store: durableStore(backing, options),
-      onError: quiet,
+      onError: (error) => void reports.push(error),
       interpret: {
         upload: recover(async (cmd, ctx) => {
           if (cmd.file === "birth") {
@@ -111,7 +112,12 @@ test("T4: one birth and ten wakes initialize once, finish birth work once, and r
   ).rejects.toBe(interrupted);
   for (let wake = 0; wake < 10; wake += 1) {
     disk = copyStorage(owedDisk);
-    await expect(boot(disk).ready).rejects.toBe(interrupted);
+    reports.length = 0;
+    await (await boot(disk).ready).idle();
+    // Its first send rejected the dispatch; a later one is reported, still owed.
+    expect(reports).toMatchObject([
+      { operation: "upload", delivery: 2, cause: interrupted },
+    ]);
   }
   expect(initialized).toHaveBeenCalledTimes(1);
   expect(birthCalls).toBe(1);

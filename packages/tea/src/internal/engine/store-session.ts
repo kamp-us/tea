@@ -75,6 +75,18 @@ export const handlerFailed: unique symbol = Symbol("tea.handlerFailed");
 /** Invocation-local signal of a cell whose detached work ended in `owed()`. */
 export const handlerOwed: unique symbol = Symbol("tea.handlerOwed");
 
+/**
+ * Set on the ctx of a handler called again to read back the receiver's first
+ * outcome (`receipt`). What it gives is evidence about the earlier send, so a cell
+ * that would settle a throw as a failure lets the throw through instead.
+ */
+export const readsReceipt: unique symbol = Symbol("tea.readsReceipt");
+
+/** Whether this call reads a receipt back; see {@link readsReceipt}. */
+export function isReadingReceipt(ctx: unknown): boolean {
+  return typeof ctx === "object" && ctx !== null && readsReceipt in ctx;
+}
+
 /** End this invocation as `owed()` does, for work its cell did not return. */
 export function oweHandler(ctx: unknown): void {
   const owe =

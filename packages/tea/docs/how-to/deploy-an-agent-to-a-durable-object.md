@@ -158,7 +158,8 @@ prompt, the conversation, which the log holds as its messages and each checkpoin
 in the State, and your `agentCmd` schema must accept that Cmd with `payload: null`. A run
 lost inside a model call wakes with that call still owed, and `host.runtime()` issues it
 again, if `modelRecovery` is `repeat`, with the prompt built from the State; a call the State no longer waits on, because
-the run was cancelled or ended meanwhile, is not issued. Nothing in your host appends: do not write the log from
+the run was cancelled or ended meanwhile, is not issued. Nor is one whose policy is `hold`,
+which stays owed and is reported to `onError`. Nothing in your host appends: do not write the log from
 `runtime.observe`, and do not append a message before you dispatch it.
 
 The store is fenced: a run that loads the log takes it. A `reset()` whose
@@ -206,11 +207,23 @@ const agent = defineAgent({
   model. It is `repeat` or `{ _tag: "hold", check }`: your model function is not handed a
   key, so it has none to look a call up by.
 - A handler that sent its request and cannot tell what became of it returns `owed()` from
-  `@kampus/tea`. `ok` and `fail` would both be a guess.
+  `@kampus/tea`. `ok` and `fail` would both be a guess. Throwing is not the same: the first
+  time a call runs, a throw settles it as the tool's `thrown` failure, the model reads it, and
+  the run goes on. So in `note` above, catch an error that can come after the request left
+  and return `owed()`.
+- When a restart calls `note` again to read its receipt, a throw that is not one of the tool's
+  declared errors does not settle the call. The first request may have landed, so the call
+  stays owed under its key. A declared error is the service's answer and settles it. A tool
+  that declares `repeat` throws as it does the first time.
+- A restart calls, asks or holds only for a call the run still waits on, matched by its turn
+  and its `callId`. One that was answered or cancelled is confirmed. A logged call that names
+  no turn, from an old log, is reported and left alone.
 
-A run that waits on a call left owed does not hang: `agent.run` rejects with a
+A run that waits on a call left owed does not hang, and does not sit out `deadlineMs`: once
+nothing else is at work, `agent.run` rejects with a
 `DriveStalledError` whose message names the call, why it is unresolved and what to check,
-and whose `cause` is the `UnresolvedDeliveryNotice`. When you know the outcome of a tool
+and whose `cause` is the `UnresolvedDeliveryNotice`. If the deadline passes first, while
+another call is still at work, the `DriveFailedError` names the call the same way. When you know the outcome of a tool
 call, dispatch what the tool's `ok` or `err` builder makes with `{ answerTo: delivery }`
 and the run goes on.
 

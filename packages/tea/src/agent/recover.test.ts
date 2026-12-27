@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   type Cmd,
   DriveStalledError,
+  defineMachine,
   logLedger,
   Outcome,
   owed,
@@ -15,13 +16,14 @@ import {
 } from "../index";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore } from "../persistence";
-import { recover, run, type UnresolvedDeliveryNotice } from "../promise";
+import { recover, run, UnresolvedDeliveryNotice } from "../promise";
 import {
   type AgentMessage,
   type AgentTurn,
   defineAgent,
   type ModelRecovery,
   tool,
+  toolRouter,
 } from "./index";
 
 const anything = <T>(): Schema<T> => ({
@@ -106,7 +108,9 @@ async function dies(
     dispatch(msg: unknown): Promise<void>;
     stop(): Promise<void>;
   };
-  live.dispatch({ _tag: "agent_start", runId: "r", at: 1 }).catch(() => {});
+  live
+    .dispatch({ _tag: "agent_start", runId: "r", at: Date.now() })
+    .catch(() => {});
   await vi.waitFor(() => expect(out()).toBe(true));
   await live.stop();
 }
@@ -116,10 +120,20 @@ const owes = async (journal: Journal) =>
     .surviving()
     .map(({ id, effect }) => [id, (effect as { _tag: string })._tag]);
 
+/** Put a Msg on the log as a dispatch would, with no process there to fold it. */
+const admit = (journal: Journal, id: string, msg: { _tag: string }) =>
+  storeOf(journal).appendMessage({
+    _tag: "message",
+    id: JSON.stringify(["caller", id]),
+    at: 2,
+    msg,
+  });
+
 /** What `run` on the log ends with: its phase, or the operation it waits on. */
 async function wake(
   agent: { run: unknown },
   journal: Journal,
+  reports: unknown[] = [],
 ): Promise<{
   phase?: string;
   output?: unknown;
@@ -134,7 +148,7 @@ async function wake(
     const { run: ended, output } = await go("go", {
       ctx: {},
       store: storeOf(journal),
-      onError: () => {},
+      onError: (error: unknown) => void reports.push(error),
       runId: "r",
     });
     return { phase: ended.phase, output };
@@ -469,6 +483,423 @@ describe.each([
       { callId: "c1", name: "send" },
     );
     expect(await owes(journal)).toEqual([]);
+  });
+});
+
+describe.each([
+  1, 2,
+])("a tool that reads its receipt back, %i at a time", (toolConcurrency) => {
+  const RECEIPT = { ...HOLD, _tag: "receipt" } as const;
+  const agentOf = (
+    use: Sending,
+    more: { onToolError?: () => void } = {},
+    recovery: Parameters<typeof sendTool>[1] = RECEIPT,
+  ) =>
+    defineAgent({
+      model: asks(call("c1", "a")),
+      modelRecovery: REPEAT,
+      tools: [sendTool(use, recovery)],
+      instructions: "",
+      toolConcurrency,
+      ...more,
+    });
+  /** The document was sent, and the process died before the reply. */
+  async function lost(recovery?: Parameters<typeof sendTool>[1]) {
+    const journal = memoryJournal();
+    let out = false;
+    const agent = agentOf(
+      async () => {
+        out = true;
+        return never();
+      },
+      {},
+      recovery,
+    );
+    await dies(agent, journal, () => out);
+    return journal;
+  }
+  const refused = async (): Promise<never> => {
+    throw new Error("connect ECONNREFUSED");
+  };
+
+  it.each([
+    ["throws", refused, "ECONNREFUSED"],
+    [
+      "gives a value of the wrong type",
+      async () => Outcome.ok(7 as unknown as string),
+      "ok schema",
+    ],
+    [
+      "gives nothing",
+      async () => null as unknown as Outcome<string, { _tag: "refused" }>,
+      "nothing came back",
+    ],
+  ])("a second send that %s is not a failure: the call stays owed by key, and the receipt then finishes the run", async (_name, use, why) => {
+    const journal = await lost();
+    const onToolError = vi.fn();
+    const reports: unknown[] = [];
+    const { waits, message } = await wake(
+      agentOf(use, { onToolError }),
+      journal,
+      reports,
+    );
+    expect(waits).toMatchObject({
+      operation: "send",
+      key: expect.stringMatching(/\/c1$/),
+      why: expect.stringContaining(why),
+      nextCheck: expect.stringContaining("the next restart"),
+    });
+    expect(message).toContain(waits?.key);
+    expect(reports).toEqual([waits]);
+    expect(onToolError).not.toHaveBeenCalled();
+    expect(await owes(journal)).toEqual([[expect.any(Number), "send"]]);
+    expect(
+      await wake(
+        agentOf(async () => Outcome.ok("sent")),
+        journal,
+      ),
+    ).toMatchObject({ phase: "done" });
+    expect(await owes(journal)).toEqual([]);
+  });
+
+  it.each([
+    ["returned", async () => Outcome.err({ _tag: "refused" as const })],
+    [
+      "thrown",
+      async () => {
+        throw { _tag: "refused" };
+      },
+    ],
+  ])("a declared refusal it %s is the receiver's answer, and the run goes on", async (_name, use) => {
+    const journal = await lost();
+    const onToolError = vi.fn();
+    expect(await wake(agentOf(use, { onToolError }), journal)).toMatchObject({
+      phase: "done",
+    });
+    expect(onToolError).toHaveBeenCalledTimes(1);
+    expect(await owes(journal)).toEqual([]);
+  });
+
+  it("the deploy guide's note tool: saved once, and a service that is down at the restart leaves it owed", async () => {
+    const saved = new Map<string, string>();
+    const service = { reply: true, down: false };
+    let out = false;
+    const notes = {
+      async save(key: string, text: string) {
+        if (service.down) throw new Error("connect ECONNREFUSED");
+        if (!saved.has(key)) saved.set(key, text);
+        out = true;
+        return service.reply ? { saved: saved.get(key) as string } : never();
+      },
+    };
+    const note = tool(
+      "note",
+      {
+        description: "Save one note.",
+        input: z.object({ text: z.string() }),
+        ok: z.object({ saved: z.string() }),
+        err: [],
+        recovery: {
+          _tag: "receipt",
+          key: (call) => `${call.id}/${call.callId}`,
+        },
+      },
+      async ({ text }, _ctx, { ok, call }) =>
+        ok(await notes.save(`${call.id}/${call.callId}`, text)),
+    );
+    const agent = defineAgent({
+      model: asks({ callId: "c1", name: "note", args: { text: "a" } } as never),
+      modelRecovery: REPEAT,
+      tools: [note],
+      instructions: "",
+      toolConcurrency,
+    });
+    const journal = memoryJournal();
+    service.reply = false;
+    await dies(agent, journal, () => out);
+    Object.assign(service, { reply: true, down: true });
+    const { waits } = await wake(agent, journal);
+    expect(waits).toMatchObject({
+      operation: "note",
+      key: [...saved.keys()][0],
+      why: expect.stringContaining("ECONNREFUSED"),
+    });
+    service.down = false;
+    expect(await wake(agent, journal)).toMatchObject({ phase: "done" });
+    expect([...saved.values()]).toEqual(["a"]);
+  });
+
+  it("a first send that throws is still the tool's `thrown` failure, and so is a `repeat`", async () => {
+    const onToolError = vi.fn();
+    const first = memoryJournal();
+    expect(await wake(agentOf(refused, { onToolError }), first)).toMatchObject({
+      phase: "done",
+    });
+    const again = await lost(REPEAT);
+    expect(
+      await wake(agentOf(refused, { onToolError }, REPEAT), again),
+    ).toMatchObject({ phase: "done" });
+    expect(onToolError.mock.calls).toMatchObject([
+      [{ _tag: "thrown" }, { callId: "c1" }],
+      [{ _tag: "thrown" }, { callId: "c1" }],
+    ]);
+  });
+
+  it.each([
+    ["receipt", RECEIPT],
+    ["hold", HOLD],
+    ["repeat", REPEAT],
+  ])("a cancel on the log confirms the call, for `%s` too: it is not sent and nothing is reported", async (_name, recovery) => {
+    const journal = await lost(recovery);
+    await admit(journal, "stop", { _tag: "agent_cancel", at: 2 } as never);
+    const use = vi.fn(async () => Outcome.ok("sent"));
+    const reports: unknown[] = [];
+    const agent = agentOf(use, {}, recovery);
+    expect(await wake(agent, journal, reports)).toMatchObject({
+      phase: "cancelled",
+    });
+    expect([use.mock.calls.length, reports]).toEqual([0, []]);
+    expect(await owes(journal)).toEqual([]);
+  });
+});
+
+describe("whose call an owed tool call is", () => {
+  it("the same callId in a later turn is another call: the earlier one is confirmed, the later one is held", async () => {
+    // Turn 1 asks c1 and is answered; turn 2 asks c1 again and dies with it out.
+    const journal = memoryJournal();
+    let sent = 0;
+    const agent = defineAgent({
+      model: async (messages) =>
+        messages.filter((m) => m.role === "tool").length < 2
+          ? { content: "sending", toolCalls: [call("c1", "a")] }
+          : { content: "done", toolCalls: [] },
+      modelRecovery: REPEAT,
+      tools: [
+        sendTool(
+          async () => (++sent === 1 ? Outcome.ok("sent") : never()),
+          HOLD,
+        ),
+      ],
+      instructions: "",
+    });
+    await dies(agent, journal, () => sent === 2);
+    const { waits } = await wake(agent, journal);
+    expect(waits).toMatchObject({ operation: "send" });
+    expect(waits?.key).toMatch(/\/c1$/);
+    expect(sent).toBe(2);
+    expect(await owes(journal)).toHaveLength(1);
+  });
+
+  it("a call that names no turn is neither sent nor retired, whatever the run is doing", async () => {
+    const use = vi.fn(async () => Outcome.ok("sent"));
+    const agent = defineAgent({
+      model: asks(),
+      modelRecovery: REPEAT,
+      tools: [sendTool(use, REPEAT)],
+      instructions: "",
+    });
+    const { machine } = agent.machine("go");
+    const [idle] = machine.init(null, {});
+    const journal = memoryJournal();
+    await storeOf(journal).commitStep({
+      _tag: "birth",
+      at: 1,
+      state: idle as never,
+      cmds: [{ _tag: "send", callId: "c1", args: { doc: "a" } } as never],
+      timers: [],
+    });
+    const reports: unknown[] = [];
+    expect(await wake(agent, journal, reports)).toMatchObject({
+      phase: "done",
+    });
+    expect(use).not.toHaveBeenCalled();
+    expect(
+      reports.filter((r) => r instanceof UnresolvedDeliveryNotice),
+    ).toMatchObject([
+      {
+        operation: "send",
+        delivery: 1,
+        why: expect.stringContaining("names no turn"),
+        nextCheck: expect.stringContaining("confirmEffect(1)"),
+      },
+    ]);
+    expect(await owes(journal)).toEqual([[1, "send"]]);
+  });
+
+  it("a router with no agent sends its call again as declared", async () => {
+    const use = vi.fn(async () => Outcome.ok("sent"));
+    const router = toolRouter([sendTool(use, REPEAT)]);
+    const machine = defineMachine({
+      types: { model: {} as string, msg: {} as { _tag: "never" } },
+      cmds: router.defs as never,
+      init: () => ["", []],
+      update: {
+        never: (s: string) => [s, []],
+        send_ok: () => ["sent", []],
+        send_err: () => ["failed", []],
+        tool_rejected_ok: (s: string) => [s, []],
+        tool_rejected_err: (s: string) => [s, []],
+      } as never,
+    });
+    const journal = memoryJournal();
+    await storeOf(journal).commitStep({
+      _tag: "birth",
+      at: 1,
+      state: "" as never,
+      cmds: [{ _tag: "send", callId: "c1", args: { doc: "a" } } as never],
+      timers: [],
+    });
+    const live = await run(
+      machine as never,
+      {
+        interpret: router.interpret,
+        ctx: {},
+        store: storeOf(journal),
+      } as never,
+    ).ready;
+    await live.idle();
+    expect(live.getState()).toBe("sent");
+    expect(use).toHaveBeenCalledTimes(1);
+    await live.stop();
+    expect(await owes(journal)).toEqual([]);
+  });
+});
+
+describe("a run with a deadline that waits on a call left owed", () => {
+  const agentOf = (use: Sending, deadlineMs: number, toolConcurrency = 1) =>
+    defineAgent({
+      model: asks(call("c1", "a"), call("c2", "b")),
+      modelRecovery: { _tag: "hold", check: "the provider's request log" },
+      tools: [sendTool(use, HOLD)],
+      instructions: "",
+      deadlineMs,
+      toolConcurrency,
+    });
+
+  it.each([
+    80, 60_000,
+  ])("deadlineMs %i: `run` ends on the call, by key and next check, without waiting it out", async (deadlineMs) => {
+    const journal = memoryJournal();
+    const { waits, message } = await wake(
+      agentOf(async () => owed(), deadlineMs),
+      journal,
+    );
+    expect(waits).toMatchObject({
+      operation: "send",
+      key: expect.stringMatching(/\/c1$/),
+      nextCheck: HOLD.check,
+    });
+    expect(message).toContain(waits?.key);
+    expect(await owes(journal)).toHaveLength(1);
+  });
+
+  it("a sibling still at work is waited for, and its answer is kept", async () => {
+    const journal = memoryJournal();
+    let done = false;
+    const { waits } = await wake(
+      agentOf(
+        async ({ callId }) => {
+          if (callId === "c1") return owed();
+          await new Promise((r) => setTimeout(r, 30));
+          done = true;
+          return Outcome.ok("sent");
+        },
+        60_000,
+        2,
+      ),
+      journal,
+    );
+    expect([done, waits?.key]).toEqual([true, expect.stringMatching(/\/c1$/)]);
+    expect(await owes(journal)).toHaveLength(1);
+  });
+
+  it("a sibling that outlasts the deadline: the failed run still names the call it left", async () => {
+    const run = agentOf(
+      ({ callId }) => (callId === "c1" ? Promise.resolve(owed()) : never()),
+      80,
+      2,
+    ).run as unknown as (input: string, opts: unknown) => Promise<unknown>;
+    const failed = await run("go", {
+      ctx: {},
+      store: storeOf(memoryJournal()),
+      onError: () => {},
+      disposeTimeoutMs: 1,
+    }).catch((error: unknown) => error);
+    expect(failed).toMatchObject({
+      _tag: "DriveFailedError",
+      message: expect.stringContaining("/c1"),
+      cause: { operation: "send", nextCheck: HOLD.check },
+    });
+  });
+
+  it.each([
+    ["the turn's call", false, "resilient_run"],
+    ["the summary", true, "compact_run"],
+  ])("a restart later than the deadline: a held %s is named, and the run is not failed for the time it was away", async (_name, summary, operation) => {
+    let hung = false;
+    const agent = defineAgent({
+      model: async (messages) => {
+        const summing =
+          messages[0]?.role === "system" && messages[0].content !== "I";
+        if (summing === summary) {
+          hung = true;
+          return never();
+        }
+        const turns = messages.filter((m) => m.role === "assistant").length;
+        return {
+          content: "sending",
+          toolCalls: [call(`c${turns}`, "a")],
+        };
+      },
+      modelRecovery: { _tag: "hold", check: "the provider's request log" },
+      tools: [sendTool(async () => Outcome.ok("sent"), REPEAT)],
+      instructions: "I",
+      deadlineMs: 200,
+      ...(summary
+        ? { compaction: { compactWhen: ({ turns }) => turns === 2 } }
+        : {}),
+    });
+    const journal = memoryJournal();
+    await dies(agent, journal, () => hung);
+    await new Promise((r) => setTimeout(r, 220));
+    const { waits } = await wake(agent, journal);
+    expect(waits).toMatchObject({
+      operation,
+      nextCheck: "the provider's request log",
+    });
+  });
+
+  it("a restart later than the deadline still gets the answer of a call it sends again", async () => {
+    const journal = memoryJournal();
+    let out = false;
+    const receipt = { ...HOLD, _tag: "receipt" } as const;
+    const agentWith = (use: Sending) =>
+      defineAgent({
+        model: asks(call("c1", "a")),
+        modelRecovery: REPEAT,
+        tools: [sendTool(use, receipt)],
+        instructions: "",
+        deadlineMs: 200,
+        toolConcurrency: 2,
+      });
+    await dies(
+      agentWith(async () => {
+        out = true;
+        return never();
+      }),
+      journal,
+      () => out,
+    );
+    await new Promise((r) => setTimeout(r, 220));
+    expect(
+      await wake(
+        agentWith(async () => {
+          await new Promise((r) => setTimeout(r, 20));
+          return Outcome.ok("sent");
+        }),
+        journal,
+      ),
+    ).toMatchObject({ phase: "done" });
   });
 });
 

@@ -22,6 +22,7 @@ import {
   type LoopHandler,
   type LoopRunner,
   liveWork,
+  onlyGuards,
   type Postable,
   startLoop,
 } from "../internal/engine/loop";
@@ -337,6 +338,11 @@ function isStalled(runtime: object): boolean {
   return live.subs === 0 && live.cmds === 0;
 }
 
+/** The Cmd handlers in flight, or `undefined` when the handle cannot say. */
+function liveCmds(runtime: object): number | undefined {
+  return (runtime as Partial<LiveWorkProbe>)[liveWork]?.().cmds;
+}
+
 /**
  * The outside-in stop, as a PAIR. A signal is only cancellation if something can
  * turn "aborted" into a transition this machine understands, and the kernel has
@@ -411,7 +417,7 @@ export type DriveToDoneOptions<
  *
  * Rejections are typed, never silent:
  *   - `DriveFailedError<S>` when `opts.failed` marks the final State — the State
- *     rides on `error.state`.
+ *     rides on `error.state`. An operation a logged run still owed then is its `cause`.
  *   - `DriveStalledError<S>` when `start`'s follow-up chain quiesces on a State
  *     that is neither terminal nor `failed` and the runtime has no live Sub and
  *     no Cmd in flight — nothing inside it can deliver another transition, so
@@ -493,6 +499,7 @@ export async function driveToDone<
   const settles = (state: S): boolean => isTerminal(state) || failed(state);
   let detach: (() => void) | undefined;
   let unlisten: (() => void) | undefined;
+  let unlook: (() => void) | undefined;
   let watch: DriveWatch | undefined;
   // What the drive rejected with, and what `dispatch(start)` rejected with. A
   // dispatch failure the drive did not reject with has no caller left; once the
@@ -519,7 +526,7 @@ export async function driveToDone<
     // The one exit check every branch below shares: a State the caller's
     // `failed` predicate marks rejects, wherever the drive reached it.
     const outcome = (state: S): S => {
-      if (failed(state)) throw new DriveFailedError(state);
+      if (failed(state)) throw new DriveFailedError(state, watch?.owed(true));
       return state;
     };
     if (settles(booted)) return outcome(booted);
@@ -589,6 +596,13 @@ export async function driveToDone<
       dispatchFailure = { error };
       hearLateDispatchFailure();
     });
+    const nothingComing = (state: S): boolean =>
+      isStalled(runtime) ||
+      (watch?.owed() !== undefined &&
+        liveCmds(runtime) === 0 &&
+        (opts as { [onlyGuards]?: (state: S) => boolean })[onlyGuards]?.(
+          state,
+        ) === true);
     const started = dispatched.then(() => {
       // Quiesced. A settling State already went through the observer, so
       // `terminal` is resolved; otherwise the wait is legitimate only while the
@@ -598,7 +612,7 @@ export async function driveToDone<
       // way: a stall rejects with the first, and anything else sends them all
       // to `onError`.
       const parked = runtime.getState();
-      const stalled = !settles(parked) && isStalled(runtime);
+      const stalled = !settles(parked) && nothingComing(parked);
       const cause = watch?.release(stalled);
       if (stalled) {
         throw cause === undefined
@@ -608,14 +622,20 @@ export async function driveToDone<
       // An operation left owed later leaves nothing coming either, and no failure
       // says so: check again each time.
       const leftOwed = new Promise<never>((_resolve, reject) => {
-        watch?.onOwed(() => {
-          const check = () => {
-            const at = runtime.getState();
-            if (!over && !settles(at) && isStalled(runtime))
-              reject(new DriveStalledError(at, watch?.owed()));
-          };
+        const check = () => {
+          const at = runtime.getState();
+          if (!over && !settles(at) && nothingComing(at))
+            reject(new DriveStalledError(at, watch?.owed()));
+        };
+        const look = () => {
           runtime.idle().then(check, reject);
-        });
+        };
+        watch?.onOwed(look);
+        // What was still live then may end without settling the run.
+        if (!over)
+          unlook = runtime.observe(() => {
+            if (watch?.owed() !== undefined) look();
+          });
       });
       return Promise.race([terminal, leftOwed]);
     });
@@ -630,6 +650,7 @@ export async function driveToDone<
     throw error;
   } finally {
     detach?.();
+    unlook?.();
     // The abort listener outlives this call unless it is removed: a signal a
     // caller reuses across runs would otherwise accumulate one dispatch per run
     // it has already finished.

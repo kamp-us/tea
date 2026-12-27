@@ -5,7 +5,8 @@ Choose the storage seam your database already supports:
 - **It can append a batch atomically and read records in order:** write a
   [`Journal`](../reference/persistence.md#Journal) and pass it to
   [`eventSourcedStore`](../reference/persistence.md#eventSourcedStore). This gives
-  `run` a crash-safe log; owed work survives and is re-delivered on recovery.
+  `run` a crash-safe log; owed work survives a restart, which
+  settles it as each cell [declares](#8-say-what-a-restart-may-do-with-unanswered-work).
   A plain journal requires one active writer per stream. For competing writers,
   supply a `FencedJournal` and `{ fenced: true }` to `eventSourcedStore`.
   On a Durable Object you write none: `doJournal(ctx.storage)` from
@@ -511,6 +512,28 @@ it names a place on this run's log, and the receiver does not know it.
   longer take effect. Only this calls the handler again. "Not found" is not this, because
   a request still in flight is not found either.
 - `{ _tag: "unknown", why }`: anything else.
+
+`withinMs` is a finite number of milliseconds, at most 2,147,483,647. An answer that
+arrives after it is not used.
+
+What a `receipt` cell gives on the second call is read the same way, as evidence about the
+first. The first time a handler runs, a value its schema refuses settles `malformed_result`,
+as it always has. On the second call that value, a throw, or nothing from a `Cmd.define`d
+cell says nothing about the first one, so the work stays owed. A hand-written cell that
+returns nothing or `[]` says there is no result, and is done.
+
+The log may already keep an answer to the work, if the process stopped just after it was
+written. An answer that contradicts it is not folded, and the work stays owed. Where nothing
+can be compared, on `repeat` or `cannot_land`, the work is not sent again over a kept answer.
+
+Some contradictions cannot be seen. A Msg a cell dispatches itself on a second call is not
+compared: the log keeps the first one under each number. Neither is an answer saved under a
+part of your own choosing. And a hand-written cell that dispatches progress before it answers
+needs a receiver that gives the progress back too; otherwise its work stays owed.
+
+A handler that throws on a restart does not end the run or its boot. Its error is the
+notice's `cause`, and new work goes on. The first time a handler runs, a throw does what it
+did before.
 
 Work that stays owed is reported to `onError` as an `UnresolvedDeliveryNotice` with its
 `operation`, `delivery`, `key`, `why` and `nextCheck`. The rest of the run goes on, and a

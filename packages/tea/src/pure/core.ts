@@ -610,10 +610,18 @@ export interface CmdContract {
   /**
    * What a receiver's own record of an earlier send settles as: the same mint as
    * {@link settle}, but a record that breaks the contract or fails the `ok` schema
-   * throws. A handler that returned one did reply, so it settles
-   * `malformed_result`; a record nobody can read says nothing about the send.
+   * throws, and so does nothing at all. A handler that returned one did reply, so
+   * it settles `malformed_result`; a record nobody can read says nothing about the
+   * send. A Cmd no def builds passes through, nothing included.
    */
   readonly recorded: CmdEdge;
+  /**
+   * Which Msgs are this Cmd's outcome, to compare a kept one with a new one.
+   * `undefined` for a Cmd no def builds: any Msg could be its answer.
+   */
+  readonly outcomes: (cmd: {
+    readonly _tag: string;
+  }) => ((msg: { readonly _tag: string }) => boolean) | undefined;
   /**
    * The dispatch half of the ban. A `Cmd.define`d handler may dispatch other
    * Msgs (progress, say), and may dispatch a `<name>_ok` / `<name>_err` that
@@ -702,6 +710,8 @@ export function cmdContractOver(
     },
     settle,
     recorded: (cmd, record) => {
+      if (byType.has(cmd._tag) && (record === undefined || record === null))
+        throw new Error(`nothing came back for the "${cmd._tag}" Cmd`);
       const msg = settle(cmd, record);
       const error = (
         msg as { readonly error?: Partial<MalformedResult> } | undefined
@@ -712,6 +722,12 @@ export function cmdContractOver(
           { cause: error.issues },
         );
       return msg;
+    },
+    outcomes: (cmd) => {
+      const def = byType.get(cmd._tag);
+      return def === undefined
+        ? undefined
+        : ({ _tag }) => _tag === def.okType || _tag === def.errType;
     },
     checkDispatch: (cmd, msg) => {
       const def = byType.get(cmd._tag);

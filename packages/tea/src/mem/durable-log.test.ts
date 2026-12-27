@@ -354,18 +354,23 @@ test("valid delivered payload is identical live and after wake for the same deli
       activation === 0 ? disk : copyStorage(disk),
       typed,
     );
-    await expect(
-      run(program, {
-        store,
-        onError: () => {},
-        interpret: {
-          upload: recover(async (cmd, ctx) => {
-            handouts.push({ id: deliveryIdOf(ctx), cmd });
-            throw interrupted;
-          }, REPEAT),
-        },
-      }).ready,
-    ).rejects.toBe(interrupted);
+    const reports: unknown[] = [];
+    const { ready } = run(program, {
+      store,
+      onError: (error) => void reports.push(error),
+      interpret: {
+        upload: recover(async (cmd, ctx) => {
+          handouts.push({ id: deliveryIdOf(ctx), cmd });
+          throw interrupted;
+        }, REPEAT),
+      },
+    });
+    // The first send's throw ends the boot; a wake's is reported, still owed.
+    if (activation === 0) await expect(ready).rejects.toBe(interrupted);
+    else {
+      await (await ready).idle();
+      expect(reports).toMatchObject([{ delivery: 1, cause: interrupted }]);
+    }
   }
   expect(handouts).toEqual([
     { id: 1, cmd: { _tag: "upload", value: "hello" } },

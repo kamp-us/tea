@@ -100,8 +100,27 @@ export type EndedRun = Extract<
 /** The deadline Msg the safety alarm dispatches when the watchdog fires. */
 export type MonitoredRunTimerMsg = deadline.Exceeded;
 
+const SAFETY = "monitored:safety:";
+
 function safetyTimerId(runId: string, progressSeq: number): string {
-  return `monitored:safety:${runId}:${progressSeq}`;
+  return `${SAFETY}${runId}:${progressSeq}`;
+}
+
+/**
+ * The deadlines with the watchdog given `deadlineMs` from `since` at the least. A
+ * wake is not a wedge: `boot` says so on the Model, and a wake that hands its owed
+ * work out from the log folds no `boot`. PURE.
+ */
+export function watchedSince(
+  list: readonly deadline.Sub[],
+  since: number,
+  deadlineMs: number,
+): readonly deadline.Sub[] {
+  return list.map((d) =>
+    d.id.startsWith(SAFETY)
+      ? { ...d, atMs: Math.max(d.atMs, since + deadlineMs) }
+      : d,
+  );
 }
 
 // ===========================================================================

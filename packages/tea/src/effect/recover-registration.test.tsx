@@ -195,12 +195,13 @@ describe("a missing declaration is refused at start", () => {
 });
 
 describe("a hand-written cell that throws when it is sent again", () => {
-  it("rejects `ready` with that throw, after every other owed delivery has had its turn", async () => {
+  it("is reported with the throw and the next step and stays owed, and the other owed and new work goes on", async () => {
     const journal = memoryJournal();
+    const reports: unknown[] = [];
     const boot = (post: () => Promise<void>) =>
       promise.run(plain, {
         store: plainStore(journal),
-        onError: () => {},
+        onError: (error) => void reports.push(error),
         interpret: { post: promise.recover(post, { _tag: "repeat" }) },
       }).ready;
     const down = async () => {
@@ -213,12 +214,54 @@ describe("a hand-written cell that throws when it is sent again", () => {
     const again = vi.fn(async () => {
       if (again.mock.calls.length === 1) throw new Error("still down");
     });
-    await expect(boot(again)).rejects.toThrow("still down");
-    expect(again).toHaveBeenCalledTimes(2);
+    reports.length = 0;
+    const live = await boot(again);
+    await live.dispatch({ _tag: "go" });
+    expect(again).toHaveBeenCalledTimes(3);
+    expect(reports).toMatchObject([
+      {
+        _tag: "UnresolvedDeliveryNotice",
+        operation: "post",
+        delivery: 1,
+        why: expect.stringContaining("still down"),
+        nextCheck: expect.stringContaining("the next restart"),
+        cause: new Error("still down"),
+      },
+    ]);
+    await live.stop();
     const settled = vi.fn(async () => {});
     await (await boot(settled)).stop();
-    // The second one landed last time, so only the first is still owed.
+    // The others landed last time, so only the first is still owed.
     expect(settled).toHaveBeenCalledTimes(1);
+  });
+
+  it("a log that cannot be written is not one of those: it still ends the boot", async () => {
+    const journal = memoryJournal();
+    const disk = new Error("disk full");
+    const boot = (
+      store: ReturnType<typeof plainStore>,
+      post: (cmd: never, ctx: never, send?: Send) => Promise<void>,
+    ) =>
+      promise.run(plain, {
+        store,
+        onError: () => {},
+        interpret: { post: promise.recover(post, { _tag: "repeat" }) as never },
+      }).ready;
+    type Send = (msg: { _tag: "go" }) => Promise<void>;
+    const first = await boot(plainStore(journal), async () => {
+      throw new Error("receiver down");
+    });
+    await expect(first.dispatch({ _tag: "go" })).rejects.toThrow("down");
+    await first.stop();
+    const broken = {
+      ...plainStore(journal),
+      appendMessage: async () => {
+        throw disk;
+      },
+    };
+    await expect(
+      boot(broken, async (_cmd, _ctx, send) => send?.({ _tag: "go" })),
+    ).rejects.toMatchObject({ cause: disk });
   });
 });
 
@@ -234,6 +277,18 @@ describe("a malformed choice is refused where it is written", () => {
     [{ _tag: "toString" }, /got the choice "toString"/],
     [{ _tag: "receipt" }, /needs `key`, a function/],
     [{ _tag: "query", key, withinMs: 5 }, /needs `ask`, a function/],
+    [
+      { _tag: "query", key, ask: handler, withinMs: Infinity },
+      /more than 0 ms and at most/,
+    ],
+    [
+      { _tag: "query", key, ask: handler, withinMs: Number.NaN },
+      /more than 0 ms and at most/,
+    ],
+    [
+      { _tag: "query", key, ask: handler, withinMs: 2 ** 31 },
+      /more than 0 ms and at most/,
+    ],
     [{ _tag: "query", key, ask: key }, /needs `withinMs`, a number/],
     [{ _tag: "query", key, ask: key, withinMs: 0 }, /must be more than 0/],
     [{ _tag: "query", key, ask: key, withinMs: Number.NaN }, /more than 0/],

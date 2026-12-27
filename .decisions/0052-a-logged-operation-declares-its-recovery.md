@@ -11,9 +11,12 @@ tags: [tea, persistence, agent, recovery]
 **What this decides:** On a store that keeps a log, every `interpret` cell says what a restart
 may do with a Cmd whose reply never came back: `repeat`, `receipt`, `query` or `hold`. The
 declaration rides on the cell itself, put there by `recover(handler, choice)`. A run with a cell
-that declares nothing is refused before anything is loaded or sent. This amends
-[0038](./0038-engine-owned-durable-log.md) in part: an owed delivery is no longer always handed to
-its handler again. A run on any other store is unchanged.
+that declares nothing is refused before anything is loaded or sent. This amends three
+decisions, each in one point. [0038](./0038-engine-owned-durable-log.md): an owed delivery is no longer
+always handed to its handler again. [0040](./0040-running-agents-resume-on-wake.md): `defineAgent`'s `run`
+dispatches no `agent_boot` over a log that still owes work.
+[0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md): a restored Cmd goes to its
+handler on a wake only as declared. A run on any other store is unchanged.
 
 ## Context
 
@@ -35,15 +38,23 @@ it names a place on this run's log, and the receiver has never heard of it.
   holds, with no outside call. Work the final State no longer asks for is confirmed as before. The
   rest is settled by its choice.
 - **Only evidence settles or re-sends.** `settled` carries the receiver's first recorded outcome,
-  read once by the Cmd's own schemas. `cannot_land` alone allows a re-send after a query. "Not
-  found", a throw, a timeout and an answer the schemas refuse all leave the work owed.
+  read once by the Cmd's own schemas. `cannot_land` alone allows a re-send after a query. What a
+  `receipt` cell gives on its second call is evidence of the same kind. "Not found", a throw, a
+  timeout and an answer the schemas refuse all leave the work owed.
+- **The log's own answers count.** An answer the log keeps is compared with the new one whatever form
+  each has. One that contradicts it is not folded, and where nothing can be compared the work is not
+  sent over it. A kept answer alone never confirms a delivery.
+- **A re-send that throws is a report, not the end of the boot.** The notice carries the error, the key
+  and the next step, and independent work goes on. A log that cannot be written still ends the run.
 - **Owed is visible.** Work left owed is reported as an `UnresolvedDeliveryNotice` with its key and
   the next check, and does not hold up the rest of the run. `driveToDone`, and so an agent's `run`,
-  rejects and names it instead of waiting.
+  rejects and names it instead of waiting. An agent's own deadline does not count as something to
+  wait for, because it can only fail the run.
 - **The first delivery does not change.** The choice is read only when a restart finds work owed.
 - **An agent declares it where it is known.** `recovery` on `tool()`; `modelRecovery` on
   `defineAgent` for the model call and the summary. A wrapper given to `.with` declares again
-  unless it returns the same cell.
+  unless it returns the same cell. The agent also says whether its State still waits on a call, by
+  turn and `callId`. A router used without an agent is not asked.
 - **No format change.** The declaration is code. The log's records are as they were.
 
 ## What was refused

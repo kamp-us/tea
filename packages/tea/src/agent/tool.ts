@@ -36,6 +36,7 @@ import {
   type RecoveryChoice,
   type RecoveryDeclared,
 } from "../internal/engine/recovery";
+import { isReadingReceipt } from "../internal/engine/store-session";
 import { rejectAll, unchecked } from "../internal/schema";
 import { MsgType, type MsgTypeValue } from "../protocol";
 import {
@@ -156,7 +157,9 @@ function definedTool<Name extends string, Args, Ok, E extends Tagged, Ctx>(
       ? thrown
       : { _tag: "thrown", message: describeError(thrown) }) as E;
   // A throw is data here, not a contract breach: `thrown` is one of the tool's
-  // declared tags, so the engine mints it into `<name>_err` like any other.
+  // declared tags, so the engine mints it into `<name>_err` like any other. When
+  // the call reads a receipt back, the first send may have landed and an undeclared
+  // throw does not say, so it goes to the engine, which leaves the call owed.
   const interpret = async (
     cmd: CmdValue<Name, ToolInput<Args>, Ok, E>,
     ctx: HandlerCtx<Ctx>,
@@ -164,7 +167,9 @@ function definedTool<Name extends string, Args, Ok, E extends Tagged, Ctx>(
     try {
       return await cell(cmd, ctx);
     } catch (thrown) {
-      return Outcome.err(asDeclared(thrown));
+      const failure = asDeclared(thrown);
+      if (failure !== thrown && isReadingReceipt(ctx)) throw thrown;
+      return Outcome.err(failure);
     }
   };
   return Object.assign(def, {
@@ -372,6 +377,9 @@ export type AnyToolDef = AnyCmdDef & {
  *
  * `recovery` says what a restart may do with a call whose reply never came back; a
  * run on a store that keeps a log needs it on every tool.
+ * The first time a call runs, a throw settles it. A handler that cannot tell what became
+ * of its request returns `owed()`. When a restart calls a `receipt` tool again, only a
+ * declared failure settles it; any other throw leaves the call owed.
  *
  * To hand a job to another agent, call its `run(input)` inside the handler.
  */

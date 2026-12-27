@@ -26,6 +26,7 @@ import {
   SubFailedError,
 } from "../../runtime-types";
 import type { Extension, ExtensionFactory, LoopServices } from "./loop";
+import { type AsksFor, asksFor } from "./recovery";
 
 type AnyExtension<S, M, C> = ExtensionFactory<S, M, C>;
 
@@ -149,6 +150,7 @@ export function devChecks<S, M extends { _tag: string }, C>(): AnyExtension<
 export function cmdDefinitions<S, M extends { _tag: string }, C>(
   defs: readonly AnyCmdDef[],
   clock: () => number,
+  asks?: AsksFor<S>,
 ): AnyExtension<S, M, C> {
   return (loop) => {
     const {
@@ -157,6 +159,7 @@ export function cmdDefinitions<S, M extends { _tag: string }, C>(
       answer,
       logged,
       recorded,
+      outcomes,
     } = cmdContractOver(defs, clock);
     const defined = new Set(defs.map((d) => d.cmdType));
     return {
@@ -164,32 +167,31 @@ export function cmdDefinitions<S, M extends { _tag: string }, C>(
       logged: {
         keep: (cmd) => logged.keep(cmd as { _tag: string }) as C,
         restore: (cmd, state) =>
-          logged.restore(cmd as { _tag: string }, state) as C | null,
+          asks?.(cmd as { _tag: string }, state) === false
+            ? null
+            : (logged.restore(cmd as { _tag: string }, state) as C | null),
         recorded: (cmd, record) => recorded(cmd as { _tag: string }, record),
+        outcomes: (cmd) => outcomes(cmd as { _tag: string }),
       },
-      interpret: (next) => async (cmd, dispatch, failed) => {
+      interpret: (next) => async (cmd, dispatch, failed, edge) => {
         const type = (cmd as { _tag: string })._tag;
         const checked = defined.has(type)
           ? (msg: M, part?: number) => {
               try {
                 check(cmd as { _tag: string }, msg);
               } catch (err) {
-                failed?.();
-                loop.reportHandlerFailure(err, "interpret");
+                if (!failed?.(err)) loop.reportHandlerFailure(err, "interpret");
                 return undefined;
               }
               return dispatch(msg, part);
             }
           : dispatch;
         try {
-          return settle(
-            cmd as { _tag: string },
-            await next(cmd, checked, failed),
-          );
+          const returned = await next(cmd, checked, failed, edge);
+          return (edge ?? settle)(cmd as { _tag: string }, returned);
         } catch (err) {
           if (!defined.has(type)) throw err;
-          failed?.();
-          loop.reportHandlerFailure(err, "interpret");
+          if (!failed?.(err)) loop.reportHandlerFailure(err, "interpret");
           return undefined;
         }
       },
@@ -571,6 +573,7 @@ export function builtinExtensions<
 >(
   machine: CellTable<S, M> & {
     readonly cmds?: readonly AnyCmdDef[];
+    readonly [asksFor]?: AsksFor<S>;
   },
   opts: BuiltinOptions<S, M, E>,
 ): readonly ExtensionFactory<S, M, C>[] {
@@ -579,7 +582,7 @@ export function builtinExtensions<
     supervision(opts.supervision, machine),
     reportIdentityDrop(),
     devChecks(),
-    cmdDefinitions(machine.cmds ?? [], clock),
+    cmdDefinitions(machine.cmds ?? [], clock, machine[asksFor]),
     fencing(),
     ports(),
     observation(),

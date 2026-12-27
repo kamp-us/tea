@@ -332,16 +332,23 @@ export class QuiescenceTimeoutError extends Error {
  * marks as a failure. Carries that final State so the caller reads the failure
  * off the Model the machine owns — never off a message string. A rejection, not
  * a resolve, so a failed run cannot be mistaken for a finished one at the
- * caller boundary (invariant 6).
+ * caller boundary (invariant 6). When a logged run failed with an operation still
+ * owed, the message names it and `cause` is its `UnresolvedDeliveryNotice`.
  */
 export class DriveFailedError<S> extends Error {
   override readonly name = "DriveFailedError";
   readonly _tag = "DriveFailedError" as const;
-  constructor(public readonly state: S) {
+  constructor(
+    public readonly state: S,
+    /** An operation the run still owed when it failed. */
+    owed?: Error,
+  ) {
     super(
       `@kampus/tea: driveToDone ended on a failed State — the run reached a ` +
         `terminal State the \`failed\` predicate marks as a failure. Read ` +
-        `\`error.state\` for the final Model.`,
+        `\`error.state\` for the final Model.` +
+        (owed === undefined ? "" : ` It left this unanswered: ${owed.message}`),
+      owed === undefined ? undefined : { cause: owed },
     );
   }
 }

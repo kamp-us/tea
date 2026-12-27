@@ -41,7 +41,7 @@ One row per ADR, repo-wide. Read the file for the why.
 | [0037](./0037-tea-discriminants-are-keyed-tag.md) | Every discriminant tea owns is keyed `_tag`, never `type` | Accepted | 2026-11-15 |
 | [0038](./0038-engine-owned-durable-log.md) | The engine owns logged admission, atomic steps and birth/wake recovery; this slice ships a memory log | Amended-in-part by [0046](./0046-a-log-store-wakes-from-its-latest-checkpoint-and-holds-only-the-tail.md), [0049](./0049-a-log-store-keeps-messages-and-the-state-only-where-they-cannot-rebuild-it.md), [0052](./0052-a-logged-operation-declares-its-recovery.md) | 2026-11-16 |
 | [0039](./0039-a-request-is-run-with-an-opt-in-restored-boot.md) | A request-scoped activation is `run` with an opt-in restored boot, never a second engine entry | Accepted | 2026-11-19 |
-| [0040](./0040-running-agents-resume-on-wake.md) | A cold wake resumes a running agent, including one lost during compaction | Amended-in-part by [0044](./0044-agent-ended-status-table.md) | 2026-11-19 |
+| [0040](./0040-running-agents-resume-on-wake.md) | A cold wake resumes a running agent, including one lost during compaction | Amended-in-part by [0044](./0044-agent-ended-status-table.md), [0052](./0052-a-logged-operation-declares-its-recovery.md) | 2026-11-19 |
 | [0041](./0041-store-save-receives-the-applied-message.md) | A store's save receives the applied message, as an optional argument | Accepted | 2026-11-20 |
 | [0042](./0042-a-save-abandoned-at-dispose-never-overwrites-a-later-run.md) | A save abandoned at dispose never overwrites a later run, checked once at the store's write point | Accepted | 2026-11-20 |
 | [0043](./0043-an-agent-keeps-its-domain-state-in-the-model-through-a-pure-fold-hook.md) | An agent keeps its domain state in the Model through a pure fold hook | Accepted | 2026-11-23 |
@@ -51,7 +51,7 @@ One row per ADR, repo-wide. Read the file for the why.
 | [0047](./0047-one-concept-one-export.md) | One concept, one export: a concept's verbs are its members and its types ride on it | Superseded by [0048](./0048-tea-is-cut-not-reshaped.md) | 2026-11-29 |
 | [0048](./0048-tea-is-cut-not-reshaped.md) | tea is cut, not reshaped: published patterns are deleted and no codemod moves consumers | Accepted | 2026-12-06 |
 | [0049](./0049-a-log-store-keeps-messages-and-the-state-only-where-they-cannot-rebuild-it.md) | A log store keeps messages, and the State only at birth and at checkpoints | Amended-in-part by [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md) | 2026-12-08 |
-| [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md) | An owed Cmd is written once, and a checkpoint is also due by bytes | Accepted | 2026-12-15 |
+| [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md) | An owed Cmd is written once, and a checkpoint is also due by bytes | Amended-in-part by [0052](./0052-a-logged-operation-declares-its-recovery.md) | 2026-12-15 |
 | [0051](./0051-ticket-workflow.md) | Drive implementation from a ticket and its spec | Accepted | 2026-12-18 |
 | [0052](./0052-a-logged-operation-declares-its-recovery.md) | A logged operation declares what a restart may do with it | Accepted | 2026-12-27 |
 

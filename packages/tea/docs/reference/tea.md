@@ -1047,7 +1047,7 @@ class DrainTimeoutNotice extends RuntimeDiscardNotice {
 
 ```ts
 class DriveFailedError<S> extends Error {
-  constructor(state: S);
+  constructor(state: S, owed?: Error);
   readonly _tag: "DriveFailedError";
   readonly name: "DriveFailedError";
   readonly state: S;

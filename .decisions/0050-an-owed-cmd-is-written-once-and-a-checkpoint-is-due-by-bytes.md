@@ -1,12 +1,17 @@
 ---
 id: 0050
 title: An owed Cmd is written once, and a checkpoint is also due by bytes
-status: accepted
+status: amended-in-part by [0052](0052-a-logged-operation-declares-its-recovery.md)
 date: 2026-12-15
 tags: [tea, persistence, agent, recovery]
 ---
 
 # 0050 — An owed Cmd is written once, and a checkpoint is also due by bytes
+
+**What happens to a restored Cmd on a wake is amended by [0052](./0052-a-logged-operation-declares-its-recovery.md):**
+the engine still restores each owed Cmd against the State and confirms the ones it no longer asks
+for, but hands the rest to a handler only as the cell declares. An agent answers the same question for
+its tool calls and its summary, which are logged whole. The kept form and the checkpoints stand.
 
 **What this decides:** A log store writes an owed Cmd without what the run's State already
 holds, and the run builds that part again from the State when it hands the Cmd out. A Cmd def

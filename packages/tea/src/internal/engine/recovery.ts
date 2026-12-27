@@ -66,8 +66,9 @@ export type RecoveryAnswer<A> =
  *   - `repeat`: sending it again is harmless.
  *   - `receipt`: the receiver takes `key`, the canonical input and its first
  *     outcome in one atomic write, returns that outcome for the same input and
- *     refuses another input. The handler is called again.
- *   - `query`: `ask` the receiver, for at most `withinMs`. The handler is called
+ *     refuses another input. The handler is called again, and what it gives is read
+ *     as that outcome: a throw, or a value the Cmd's schemas refuse, leaves it owed.
+ *   - `query`: `ask` the receiver, for at most `withinMs`, a finite limit. The handler is called
  *     again only on `cannot_land`.
  *   - `hold`: never send again. `check` tells a person what to look at.
  */
@@ -195,6 +196,22 @@ export class UnresolvedDeliveryNotice extends RuntimeDiscardNotice {
   }
 }
 
+/**
+ * A machine's own reading of whether its State still waits on this owed Cmd, for
+ * Cmds with no `loggedCmd` of their own. `false` confirms the delivery. It throws
+ * for a Cmd it cannot match to anything, which is then left owed and never sent.
+ */
+export type AsksFor<S> = (cmd: { readonly _tag: string }, state: S) => boolean;
+
+/**
+ * Where a machine keeps its {@link AsksFor}. Not enumerable, so a machine built
+ * around this one, whose State is another, does not carry it.
+ */
+export const asksFor: unique symbol = Symbol("tea.asksFor");
+
+// A timer set for longer fires at once.
+const LONGEST_WAIT_MS = 2 ** 31 - 1;
+
 /** Refuse a malformed choice where it is written: a JavaScript caller has no other check. */
 function assertChoice(choice: unknown): void {
   const given = (choice ?? {}) as Record<string, unknown>;
@@ -222,9 +239,10 @@ function assertChoice(choice: unknown): void {
       throw new TypeError(
         `@kampus/tea: recover(handler, { _tag: "${tag}" }) needs \`${field}\`, a ${type}. Pass ${HOW}.`,
       );
-  if (tag === "query" && !((given.withinMs as number) > 0))
+  const withinMs = given.withinMs as number;
+  if (tag === "query" && !(withinMs > 0 && withinMs <= LONGEST_WAIT_MS))
     throw new TypeError(
-      "@kampus/tea: recover's `withinMs` must be more than 0 ms: a restart never waits on a receiver without a limit.",
+      `@kampus/tea: recover's \`withinMs\` must be more than 0 ms and at most ${LONGEST_WAIT_MS} ms: a restart never waits on a receiver without a limit.`,
     );
 }
 
@@ -326,4 +344,51 @@ export function sameAnswer(
     clocked ? { ...(kept as object), at: 0 } : kept,
     clocked ? { ...(read as object), at: 0 } : read,
   );
+}
+
+/** The answers the log already keeps for one delivery. */
+export interface KeptAnswers<M> {
+  /** What its handler returned as one Msg. */
+  readonly returned: M | undefined;
+  /** What it dispatched itself or returned in a list, in order. */
+  readonly sent: readonly M[];
+}
+
+/**
+ * The Msgs of the receiver's `read` that the log does not keep yet, each with its
+ * number; throws when the log keeps something `read` contradicts. The two can have
+ * different forms: a handler can return its Msg, return a list, or dispatch it.
+ *
+ * `outcomes` picks a `Cmd.define`d Cmd's one outcome out of what the log keeps, and
+ * the rest is progress. A hand-written Cmd has no such mark, so everything kept has
+ * to be in `read`.
+ */
+export function unkept<M>(
+  kept: KeptAnswers<M>,
+  read: readonly M[],
+  single: boolean,
+  outcomes: ((msg: M) => boolean) | undefined,
+): readonly (readonly [number, M])[] {
+  const numbered = read.map((msg, i) => [single ? 0 : i + 1, msg] as const);
+  const all =
+    kept.returned === undefined ? kept.sent : [...kept.sent, kept.returned];
+  // A returned Msg is a handler's whole answer; what it sent before is progress.
+  const settled =
+    outcomes === undefined
+      ? kept.returned === undefined
+        ? kept.sent
+        : [kept.returned]
+      : all.filter(outcomes);
+  const agrees =
+    outcomes === undefined
+      ? kept.returned === undefined || read.length === 1
+        ? settled.every(
+            (msg, i) => i in read && sameAnswer(msg, read[i], false),
+          )
+        : false
+      : settled.every((msg) => sameAnswer(msg, read[0], true));
+  if (!agrees) throw new Error("the log already keeps another answer for it");
+  return settled.length === 0 || outcomes === undefined
+    ? numbered.slice(settled.length)
+    : [];
 }

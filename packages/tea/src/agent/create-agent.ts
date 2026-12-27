@@ -88,6 +88,7 @@ import {
   settleErr,
   settleOk,
 } from "../internal/call-slice";
+import { type AsksFor, asksFor } from "../internal/engine/recovery";
 import {
   type deadline,
   deadlinesSub,
@@ -1560,6 +1561,33 @@ export function createAgent<T extends AnyToolDef, D = never>(
     }
   }
 
+  /**
+   * Whether this Model still waits on an owed Cmd of the agent's own: a tool call by
+   * its turn and its `callId`, a summary by its attempt. The brain's Cmd answers for
+   * itself (`brainRun`). A Cmd that carries no id is addressed to no turn, and its
+   * answer would be dropped, so nothing here can say it is done or send it again. PURE.
+   */
+  function asksForCmd(
+    cmd: {
+      readonly _tag: string;
+      readonly id?: string;
+      readonly callId?: string;
+    },
+    s: State,
+  ): boolean {
+    const summary = cmd._tag === MsgType.CompactRun;
+    if (!summary && !config.tools.defs.some((d) => d.cmdType === cmd._tag))
+      return true;
+    if (cmd.id === undefined)
+      throw new Error(
+        `"${cmd._tag}"${cmd.callId === undefined ? "" : ` for call "${cmd.callId}"`} names no turn, so no State can say whether it is still wanted. It was not sent`,
+      );
+    if (awaitedId(s) !== cmd.id) return false;
+    return (
+      summary || s.tools.running.some(({ callId }) => callId === cmd.callId)
+    );
+  }
+
   // === Subs ================================================================
 
   /**
@@ -1777,7 +1805,9 @@ export function createAgent<T extends AnyToolDef, D = never>(
     // cannot relate the two mapped types, so the checked table is handed over
     // unrelated here.
     return {
-      machine: defineMachine(machine),
+      machine: Object.defineProperty(defineMachine(machine), asksFor, {
+        value: asksForCmd satisfies AsksFor<State>,
+      }),
       interpret: interpret as never,
       subscribe: { deadline: subscribeDeadline },
       // One projector per machine: it keeps the set of outboxes it has already

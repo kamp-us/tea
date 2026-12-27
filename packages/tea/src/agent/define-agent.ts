@@ -10,8 +10,10 @@
  */
 
 import { type Machine, owed, type Subscribe } from "../index";
+import { deadlines } from "../internal/call-slice";
 import {
   alreadyHandedOut,
+  onlyGuards,
   type WokeOwingProbe,
   wokeOwing,
 } from "../internal/engine/loop";
@@ -52,7 +54,7 @@ import {
   agentCancelMsg,
 } from "./machine";
 import type { ModelRecovery, PlainModel } from "./model";
-import type { EndedRun } from "./run";
+import { type EndedRun, watchedSince } from "./run";
 import { isMidRun, isSettled } from "./status-table";
 import {
   type AnyToolDef,
@@ -845,15 +847,25 @@ function definedAgent<T extends AnyToolDef, D = never>(
     // TS defers `run`'s conditional `InterpretArg` and cannot relate the two, so
     // the options are read at `run`'s own parameter type.
     const signal = opts.signal;
+    const logged = opts.store !== undefined && isLoggedStore(opts.store);
+    const { deadlineMs } = config;
+    const openedAt = clock();
+    const arm: typeof wired.subscribe.deadline =
+      logged && deadlineMs !== undefined
+        ? (sub, ...rest) =>
+            wired.subscribe.deadline(
+              { ...sub, deps: watchedSince(sub.deps, openedAt, deadlineMs) },
+              ...rest,
+            )
+        : wired.subscribe.deadline;
     const handle = run(wired.machine, {
       ...opts,
       cancellation:
-        signal === undefined ||
-        (opts.store !== undefined && isLoggedStore(opts.store))
+        signal === undefined || logged
           ? undefined
           : { signal, cancel: () => agentCancelMsg(clock()) },
       interpret: wired.interpret,
-      subscribe: wired.subscribe,
+      subscribe: { deadline: arm },
       terminal: isSettled,
       events: onEvent === undefined ? undefined : wired.events,
     } as unknown as RunOptionsOf<T, D>);
@@ -868,16 +880,24 @@ function definedAgent<T extends AnyToolDef, D = never>(
           : agentBootMsg(at);
       return startMsg(opts.runId ?? crypto.randomUUID(), at);
     };
+    // The run's own deadline can only fail it. A retry's timer calls the model.
+    const waits = {
+      [onlyGuards]: (s: DefinedAgentState<T, D>) =>
+        deadlines(s.resilience).length + deadlines(s.compaction).length === 0,
+    };
     // Written as two calls rather than one with a conditional spread: the
     // cancellation option is a PAIR, and a conditional spread widens it back to
     // two independent optionals — the signal-with-no-cancel the union exists to
     // refuse.
     if (signal === undefined) {
-      return ended(driveToDone(handle, begin, isSettled, { failed: isFailed }));
+      return ended(
+        driveToDone(handle, begin, isSettled, { failed: isFailed, ...waits }),
+      );
     }
     return ended(
       driveToDone(handle, begin, isSettled, {
         failed: isFailed,
+        ...waits,
         signal,
         cancel: () => agentCancelMsg(clock()),
       }),

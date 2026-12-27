@@ -20,6 +20,7 @@ import {
   deskStore,
   type Refused,
   type StartBuild,
+  startBuild,
 } from "../__fixtures__/build-desk";
 import { defineMachine, logLedger, Outcome } from "../index";
 import type { Journal } from "../internal/journal";
@@ -49,6 +50,12 @@ interface Plan {
 }
 interface Live {
   readonly dispatch: (msg: DeskMsg) => Promise<void>;
+  /** Dispatch the build a person found for delivery `id`. */
+  readonly answer: (
+    id: number,
+    cmd: BuildInput,
+    build: string,
+  ) => Promise<void>;
   readonly getState: () => Desk;
   readonly idle: () => Promise<void>;
   readonly stop: () => Promise<void>;
@@ -90,6 +97,8 @@ const bootPromise: Boot = async (journal, plan, retries) => {
   }).ready;
   return {
     dispatch: (msg) => live.dispatchOnce(msg),
+    answer: (id, cmd, build) =>
+      live.dispatchOnce(found(cmd, build), { answerTo: id }),
     getState: live.getState,
     idle: live.idle,
     stop: live.stop,
@@ -143,6 +152,8 @@ const bootEffect: Boot = async (journal, plan, retries) => {
   );
   return {
     dispatch: (msg) => Effect.runPromise(live.dispatchOnce(msg)),
+    answer: (id, cmd, build) =>
+      Effect.runPromise(live.dispatchOnce(found(cmd, build), { answerTo: id })),
     getState: live.getState,
     idle: () => Effect.runPromise(live.idle()),
     stop: () => Effect.runPromise(live.stop()),
@@ -150,6 +161,12 @@ const bootEffect: Boot = async (journal, plan, retries) => {
   };
 };
 
+const found = (cmd: BuildInput, build: string) => ({
+  _tag: "start_build_ok" as const,
+  cmd: startBuild(cmd),
+  value: { build },
+  at: 5,
+});
 const never = () => new Promise<never>(() => {});
 const A = { request: "A", commit: "C" };
 const B = { request: "B", commit: "C" };
@@ -296,6 +313,133 @@ for (const [engine, boot] of [
           { operation: "start_build", delivery: 1, key: "build:A" },
         ]);
         expect(String(live.reports[0])).toContain("ECONNREFUSED");
+        await live.stop();
+        expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+      });
+    });
+
+    describe("receipt: what a second send gives back is evidence about the first", () => {
+      const replies = [
+        ["a value of the wrong type", Outcome.ok({ build: 7 })],
+        ["a value with no build", Outcome.ok({})],
+        ["a refusal the Cmd does not declare", Outcome.err({ _tag: "nope" })],
+        ["the settled Msg itself", { _tag: "start_build_ok" }],
+        ["nothing", null],
+      ] as const;
+      it.each(
+        replies,
+      )("%s leaves X owed by key, Y builds, and a real receipt then settles X", async (_name, reply) => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "after", { _tag: "ask", ...A });
+        const live = await boot(
+          journal,
+          receipt(async (cmd) =>
+            cmd.request === "A"
+              ? (reply as unknown as BuildOutcome)
+              : service.start(buildKey(cmd), cmd),
+          ),
+        );
+        await live.dispatch({ _tag: "ask", ...B });
+        await live.idle();
+        expect(live.getState().requests).toMatchObject({
+          A: { status: "waiting", reported: 0 },
+          B: { status: "built b2" },
+        });
+        expect(live.reports).toHaveLength(1);
+        expect(notices(live)).toMatchObject([
+          {
+            operation: "start_build",
+            delivery: 1,
+            key: "build:A",
+            nextCheck: expect.stringContaining("the next restart"),
+          },
+        ]);
+        await live.stop();
+        expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+        const next = await boot(journal, receipt(send(service)));
+        await next.idle();
+        expect(next.getState().requests.A?.status).toBe("built b1");
+        await next.stop();
+        expect(await surviving(journal)).toEqual([]);
+        expect(service.writes).toEqual(["A/C", "B/C"]);
+      });
+
+      it("a first send that replies with a wrong value did reply: it settles malformed_result", async () => {
+        const journal = memoryJournal();
+        const wrong = Outcome.ok({ build: 7 }) as unknown as BuildOutcome;
+        const live = await boot(
+          journal,
+          receipt(async () => wrong),
+        );
+        await live.dispatch({ _tag: "ask", ...A });
+        await live.idle();
+        expect(live.getState().requests.A?.status).toBe("malformed_result");
+        expect(live.reports).toEqual([]);
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
+      });
+    });
+
+    describe("a failure the log already keeps, which the State asks about again", () => {
+      /** Delivery 1 was answered `busy`, and the process died before confirming it. */
+      async function busyKept() {
+        const journal = memoryJournal();
+        const service = new BuildService();
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        await deskStore(journal).appendMessage({
+          _tag: "message",
+          id: JSON.stringify(["answer", 1, 0]),
+          at: 1,
+          msg: {
+            _tag: "start_build_err",
+            cmd: startBuild(A),
+            error: { _tag: "busy" },
+            at: 1,
+          },
+        });
+        return { journal, service };
+      }
+      it.each([
+        ["cannot_land", "query"],
+        ["repeat", "repeat"],
+      ] as const)("%s does not send it over that answer: only the retry is sent", async (_name, tag) => {
+        const { journal, service } = await busyKept();
+        const plan: Plan = {
+          send: send(service),
+          recovery:
+            tag === "repeat"
+              ? { _tag: "repeat" }
+              : {
+                  _tag: "query",
+                  ask: async () => ({ _tag: "cannot_land" }) as const,
+                },
+        };
+        const live = await boot(journal, plan, 1);
+        await live.idle();
+        expect(service.attempts).toBe(1);
+        expect(live.getState().requests.A).toMatchObject({
+          reported: 1,
+          status: "built b1",
+        });
+        await live.stop();
+      });
+
+      it("a receipt that says something else than the kept answer leaves it owed", async () => {
+        const { journal, service } = await busyKept();
+        const live = await boot(journal, receipt(send(service)), 1);
+        await live.idle();
+        expect(notices(live)).toMatchObject([
+          {
+            delivery: 1,
+            key: "build:A",
+            why: expect.stringContaining("already keeps another answer"),
+          },
+        ]);
+        expect(live.getState()).toMatchObject({
+          applied: 2,
+          requests: { A: { status: "built b1", reported: 1 } },
+        });
         await live.stop();
         expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
       });
@@ -553,6 +697,26 @@ for (const [engine, boot] of [
         expect(notices(live)).toMatchObject([{ key: "build:A" }]);
       });
 
+      it.each([
+        "an answer dispatched",
+        "a cancel folded",
+      ] as const)("%s while the question is out: its timeout reports nothing owed", async (what) => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "after", { _tag: "ask", ...A });
+        const live = await boot(journal, asking(service, never, 30));
+        if (what === "a cancel folded")
+          await live.dispatch({ _tag: "cancel", request: "A" });
+        else await live.answer(1, A, "b1");
+        await live.idle();
+        expect(live.reports).toEqual([]);
+        expect(live.getState().requests.A?.status).toBe(
+          what === "a cancel folded" ? "cancelled" : "built b1",
+        );
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
+      });
+
       it("a cancel that folds while the question is out confirms the delivery, and sends nothing", async () => {
         const service = new BuildService();
         const journal = memoryJournal();
@@ -711,7 +875,7 @@ describe.each([
     });
 
   /** A log that owes "n1", and perhaps already keeps an answer to it. */
-  async function owing(kept?: Msg) {
+  async function owing(kept?: Msg, number = 0) {
     const journal = memoryJournal();
     const lost = await promise.run(machine, {
       store: storeOf(journal),
@@ -730,7 +894,7 @@ describe.each([
     if (kept !== undefined)
       await storeOf(journal).appendMessage({
         _tag: "message",
-        id: JSON.stringify(["answer", 1, 0]),
+        id: JSON.stringify(["answer", 1, number]),
         at: 1,
         msg: kept,
       });
@@ -738,15 +902,22 @@ describe.each([
   }
 
   /** Wake once with the receiver saying `record`, then send "go" again. */
-  async function wake(journal: Journal, record: unknown) {
+  async function wake(
+    journal: Journal,
+    record: unknown,
+    tag: "query" | "receipt" = "query",
+  ) {
     const reports: unknown[] = [];
-    const handler = vi.fn(async (): Promise<void> => {});
-    const choice = <Ask>(ask: Ask) => ({
-      _tag: "query" as const,
-      key: (cmd: Post) => cmd.note,
-      withinMs: 1_000,
-      ask,
+    // A receipt is what the first call here, the second send, gives back.
+    const handler = vi.fn(async (): Promise<void> => {
+      if (tag === "receipt" && handler.mock.calls.length === 1)
+        return record as undefined;
     });
+    const key = (cmd: Post) => cmd.note;
+    const choice = <Ask>(ask: Ask) =>
+      tag === "receipt"
+        ? { _tag: tag, key }
+        : { _tag: tag, key, withinMs: 1_000, ask };
     const answer = { _tag: "settled", answer: record } as never;
     const onError = (error: unknown) => void reports.push(error);
     const store = storeOf(journal);
@@ -811,14 +982,18 @@ describe.each([
     expect(await owes(journal)).toEqual([]);
   });
 
-  it.each([
-    ["a Msg the log's schema refuses", { _tag: "sent", at: 7 }],
-    ["a Msg this machine has none of", { _tag: "gone" }],
-    ["no Msg", "ok"],
-  ])("%s leaves it owed, and the run goes on", async (_name, record) => {
+  it.each(
+    (["query", "receipt"] as const).flatMap((tag) => [
+      [tag, "a Msg the log's schema refuses", { _tag: "sent", at: 7 }] as const,
+      [tag, "a Msg this machine has none of", { _tag: "gone" }] as const,
+      [tag, "no Msg", "ok"] as const,
+    ]),
+  )("%s: %s leaves it owed, and the run goes on", async (tag, _name, record) => {
     const journal = await owing();
-    const woken = await wake(journal, record);
-    expect(woken).toMatchObject({ at: [], calls: 1 });
+    const woken = await wake(journal, record, tag);
+    // A receipt is read by calling the handler; the other call is the new work.
+    expect(woken).toMatchObject({ at: [], calls: tag === "query" ? 1 : 2 });
+    expect(woken.reports).toHaveLength(1);
     expect(woken.reports).toMatchObject([{ operation: "post", key: "n1" }]);
     expect(await owes(journal)).toEqual([1]);
   });
@@ -840,6 +1015,60 @@ describe.each([
       { key: "n1", why: expect.stringContaining("already keeps another") },
     ]);
     expect(await owes(other)).toEqual([1]);
+  });
+
+  describe.each(["query", "receipt"] as const)("%s", (tag) => {
+    const noon: Msg = { _tag: "sent", at: "noon" };
+    const one: Msg = { _tag: "sent", at: "one" };
+    it.each([
+      ["returned", 0, "a list with another", [one]],
+      ["returned", 0, "a list with more", [noon, one]],
+      ["returned", 0, "no result", []],
+      ["numbered", 1, "one other Msg", one],
+      ["numbered", 1, "a list that starts with another", [one, noon]],
+      ["numbered", 1, "no result", []],
+    ])("a %s answer kept as %i against %s: nothing is folded over it and it stays owed", async (_kept, number, _name, record) => {
+      const journal = await owing(noon, number);
+      const woken = await wake(journal, record, tag);
+      expect(woken.at).toEqual(["noon"]);
+      expect(woken.reports).toMatchObject([
+        { key: "n1", why: expect.stringContaining("already keeps another") },
+      ]);
+      expect(await owes(journal)).toEqual([1]);
+    });
+
+    it.each([
+      ["returned", 0, "a list of the same one", [noon], ["noon"]],
+      ["numbered", 1, "the same one alone", noon, ["noon"]],
+      ["numbered", 1, "a list that goes on", [noon, one], ["noon", "one"]],
+    ])("a %s answer kept as %i and %s agree: each Msg is folded once", async (_kept, number, _name, record, at) => {
+      const journal = await owing(noon, number);
+      expect(await wake(journal, record, tag)).toMatchObject({
+        at,
+        reports: [],
+      });
+      expect(await owes(journal)).toEqual([]);
+    });
+
+    it.each([
+      ["no result", []],
+      ["one Msg", noon],
+      ["a list", [noon, one]],
+    ])("with nothing kept, %s settles it", async (_name, record) => {
+      const journal = await owing();
+      const { at, reports } = await wake(journal, record, tag);
+      expect([at.length, reports]).toEqual([[record].flat().length, []]);
+      expect(await owes(journal)).toEqual([]);
+    });
+  });
+
+  it("receipt: a cell that returns nothing is done", async () => {
+    const journal = await owing();
+    expect(await wake(journal, undefined, "receipt")).toMatchObject({
+      at: [],
+      reports: [],
+    });
+    expect(await owes(journal)).toEqual([]);
   });
 });
 
