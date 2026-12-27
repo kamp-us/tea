@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { describe, expect, it } from "vitest";
 import { defineMachine, type RuntimeErrorPhase } from "../index";
-import { run, tell } from "./index";
+import { run } from "./index";
 
 type State = { readonly n: number };
 type Msg =
@@ -23,7 +23,7 @@ const machine = defineMachine({
 });
 
 describe("a reducer throw on the Effect engine reaches the sink once", () => {
-  it.each(["tell", "Cmd reply"] as const)("through %s", async (source) => {
+  it.each(["send", "Cmd reply"] as const)("through %s", async (source) => {
     const phases: RuntimeErrorPhase[] = [];
     await Effect.runPromise(
       Effect.scoped(
@@ -36,10 +36,8 @@ describe("a reducer throw on the Effect engine reaches the sink once", () => {
             onError: (_error, context) => phases.push(context.phase),
           })).ready;
 
-          if (source === "tell") {
-            expect(yield* tell(machine, runtime, { _tag: "boom" })).toBe(
-              "queued",
-            );
+          if (source === "send") {
+            expect(yield* runtime.send({ _tag: "boom" })).toBe("queued");
           } else {
             yield* runtime.dispatch({ _tag: "kick" });
           }

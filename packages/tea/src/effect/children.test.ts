@@ -1,6 +1,6 @@
 /**
- * `spawn`, `stop` and `tell`: the helpers a host runs child machines under a
- * parent with (#556, #567).
+ * `spawn` and `stop`: the helpers a host runs child machines under a parent with
+ * (#556, #567), and the parent run's `send`, which a child's notice is.
  *
  * The host here keeps a table of children, hands `spawn` its four steps and
  * stops a child with `stop`. It holds no `Effect.uninterruptible`, no
@@ -27,7 +27,6 @@ import {
   spawn,
   stop,
   type TellAnswer,
-  tell,
 } from "./index";
 
 // === The host ===
@@ -139,16 +138,16 @@ const boss = defineMachine({
   },
 });
 
-// === tell ===
+// === send ===
 
-describe("tell", () => {
+describe("send to a parent", () => {
   it("answers `no_cell` and sends nothing when the State has no cell for the Msg", async () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const { parentScope, parentRun, reports, seen } = yield* openParent();
         yield* parentRun.dispatch({ _tag: "close" });
 
-        const answer = yield* tell(parent, parentRun, stopped("a"));
+        const answer = yield* parentRun.send(stopped("a"));
 
         expect(answer).toBe("no_cell");
         expect(seen).toEqual(["close"]);
@@ -163,7 +162,7 @@ describe("tell", () => {
     await Effect.runPromise(
       Effect.gen(function* () {
         const { parentScope, parentRun } = yield* openParent();
-        const answer = yield* tell(parent, parentRun, stopped("a"));
+        const answer = yield* parentRun.send(stopped("a"));
         expect(answer).toBe("queued");
         yield* parentRun.idle();
         expect(parentRun.getState()).toEqual({ _tag: "open", stopped: ["a"] });
@@ -181,7 +180,7 @@ describe("tell", () => {
           parentRun.dispatch({ _tag: "close" }),
           { startImmediately: true },
         );
-        expect(yield* tell(parent, parentRun, stopped("a"))).toBe("queued");
+        expect(yield* parentRun.send(stopped("a"))).toBe("queued");
         yield* Fiber.await(closing);
         yield* parentRun.idle();
         expect(parentRun.getState()).toEqual({ _tag: "closed", stopped: [] });
@@ -199,7 +198,7 @@ describe("tell", () => {
         const refused = yield* Effect.flip(parentRun.dispatch(stopped("a")));
         expect(refused._tag).toBe("Stopped");
 
-        expect(yield* tell(parent, parentRun, stopped("a"))).toBe("stopped");
+        expect(yield* parentRun.send(stopped("a"))).toBe("stopped");
       }),
     );
   });
@@ -336,7 +335,7 @@ describe("stop", () => {
         const parentScope = yield* Scope.make();
         // The notice names the boss's run, which is booted after the host.
         const host = hostOf(parentScope, (id) =>
-          tell(boss, bossRun, { _tag: "child_stopped", id }),
+          bossRun.send({ _tag: "child_stopped", id }),
         );
         const bossRun = yield* (yield* run(boss, {
           interpret: { close_child: (cmd) => host.stopById(cmd.id) },
@@ -386,7 +385,7 @@ describe("stop", () => {
       Effect.gen(function* () {
         const { parentScope, parentRun } = yield* openParent();
         const { table, notices, start } = hostOf(parentScope, (id) =>
-          tell(parent, parentRun, stopped(id)),
+          parentRun.send(stopped(id)),
         );
         const a = yield* start("a");
         yield* start("b");
@@ -427,7 +426,7 @@ describe("a parent told by three children it stops", () => {
       Effect.gen(function* () {
         const { parentScope, parentRun, reports } = yield* openParent();
         const { notices, start, stopById } = hostOf(parentScope, (id) =>
-          tell(parent, handle(parentRun), stopped(id)),
+          handle(parentRun).send(stopped(id)),
         );
         const ids = ["a", "b", "c"];
         for (const id of ids) yield* start(id);
@@ -452,7 +451,7 @@ describe("a parent and six children on the helpers", () => {
       Effect.gen(function* () {
         const { parentScope, parentRun, reports } = yield* openParent();
         const { table, notices, start, stopById } = hostOf(parentScope, (id) =>
-          tell(parent, parentRun, stopped(id)),
+          parentRun.send(stopped(id)),
         );
         const ids = ["a", "b", "c", "d", "e", "f"];
         for (const id of ids) yield* start(id);
@@ -509,9 +508,9 @@ describe("a parent and six children on the helpers", () => {
               Effect.map(run(worker, {}), (run): Child => ({ run, scope })),
             enrol: (child) => Effect.sync(() => table.set(id, child)),
             remove: Effect.sync(() => table.delete(id)),
-            notify: tell(parent, parentRun, stopped(id)).pipe(
-              Effect.map((answer) => answers.push(answer)),
-            ),
+            notify: parentRun
+              .send(stopped(id))
+              .pipe(Effect.map((answer) => answers.push(answer))),
           });
         }
         const all = new Map(table);
@@ -542,7 +541,7 @@ describe("a parent and six children on the helpers", () => {
           const { parentScope, parentRun, reports, seen } = yield* openParent();
           const { table, notices, start, stopById } = hostOf(
             parentScope,
-            (id) => tell(parent, parentRun, stopped(id)),
+            (id) => parentRun.send(stopped(id)),
           );
           yield* start("a");
           yield* start("b");

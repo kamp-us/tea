@@ -1,6 +1,6 @@
 # @kampus/tea/effect
 
-> the Effect engine: `run` boots a machine with Effect handlers and sub runners, the caller's Layers and interruption on stop, and yields an Effect handle: the Promise engine's member names, with Effects that fail with `Stopped`, `StoreFailed` or a cell's declared failure where the Promise engine returns Promises. `spawn`, `stop` and `tell` are for a host that runs child machines under a parent: it keeps its own table of children, and they run the steps that race.
+> the Effect engine: `run` boots a machine with Effect handlers and sub runners, the caller's Layers and interruption on stop, and yields an Effect handle: the Promise engine's member names, with Effects that fail with `Stopped`, `StoreFailed` or a cell's declared failure where the Promise engine returns Promises. The run `ready` gives has `send`, which puts a Msg on its line without waiting for it. `spawn` and `stop` are for a host that runs child machines under a parent: it keeps its own table of children, and they run the steps that race.
 
 Tier: `stable`
 
@@ -8,7 +8,7 @@ Tier: `stable`
 import { … } from "@kampus/tea/effect";
 ```
 
-## Exports (30)
+## Exports (29)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ import { … } from "@kampus/tea/effect";
 | [`EffectHandlerTables`](#EffectHandlerTables) | Type | stable | The `interpret` and `subscribe` options of `run`, for a runtime providing `R`. |
 | [`EffectInterpret`](#EffectInterpret) | Type | stable | The Effect engine's `interpret` map: one cell per Cmd variant, each reading services within `R`. |
 | [`EffectInterpretCell`](#EffectInterpretCell) | Type | stable | One Effect `interpret` cell. |
-| [`EffectRun`](#EffectRun) | Interface | stable | What an EffectBootingRun's `ready` succeeds with: a booted EffectRuntime that also carries the run's line, which is what `tell` asks for. |
+| [`EffectRun`](#EffectRun) | Interface | stable | What an EffectBootingRun's `ready` succeeds with: a booted EffectRuntime with `send`, which puts a Msg on this run's line without waiting for it. |
 | [`EffectRunner`](#EffectRunner) | Type | stable | One Effect sub runner: the Sub in, a `Stream` of Msgs out. |
 | [`EffectRunOptions`](#EffectRunOptions) | Type | stable | The options of the Effect engine's `run`. |
 | [`EffectRuntime`](#EffectRuntime) | Interface | stable | The Effect engine's booted handle. |
@@ -40,8 +40,7 @@ import { … } from "@kampus/tea/effect";
 | [`StoreFailed`](#StoreFailed) | Class | stable | The run's store failed. |
 | [`SubFailed`](#SubFailed) | Class | stable | A Sub failed with an error it did not map to a Msg, and that stopped the run before it reached a terminal State. |
 | [`SubscribeServices`](#SubscribeServices) | Type | stable | The services every runner of a `subscribe` map reads. |
-| [`tell`](#tell) | Function | stable | Put `msg` on a run's line and answer at once. |
-| [`TellAnswer`](#TellAnswer) | Type | stable | What `tell` answers, at once, about the Msg it was handed. |
+| [`TellAnswer`](#TellAnswer) | Type | stable | What a ready run's `send` answers, at once, about the Msg it was handed, the same on both engines. |
 
 ## Declarations
 
@@ -340,6 +339,45 @@ interface EffectRun<S, M extends { _tag: string }, E extends { _tag: string } = 
    * failure when a boot Cmd fails with one.
    */
   readonly ready: Effect<EffectRun<S, M, E, Err>, StoreFailed | Err>;
+  /**
+   * An Effect that puts `msg` on this run's line and succeeds at once. The
+   * answer means queued, not handled: this run's step has not started, and any
+   * result comes back later as its own Msg. So two machines can send to each
+   * other from their Cmd handlers and neither stops.
+   *
+   * Nothing is checked or queued until the Effect runs, and running it twice
+   * sends twice. One made before a `stop()` and run after it answers `"stopped"`.
+   *
+   * The answer is `"stopped"` for a run that is stopping or has stopped, else
+   * `"no_cell"` when its current State has no cell for the Msg, else `"queued"`.
+   * Msgs already in line have not folded yet, so a Msg that only a queued one
+   * makes acceptable answers `"no_cell"`. It never fails.
+   *
+   * It is bound to its run: `const { send } = worker` and a spread of the handle
+   * both keep working. It checks the State and not the shape of `msg`, so a host
+   * validates a Msg that came from outside the program before sending it.
+   *
+   * What happens after `"queued"` is this run's. Two sends from one sender fold
+   * in the order they ran. A failed save or a cell's failure goes to this run's
+   * `onError`, never back to the sender. A `stop()` that gives up drops what is
+   * still in line and counts it, per Msg type, in its `DrainTimeoutNotice`.
+   *
+   * A Msg whose cell is gone by its turn changes no State. Without a logged store
+   * it is dropped without a word. A logged store has it on record already, so it
+   * records the refusal too, and this run's `onError` gets the `NoCellError`
+   * under `"follow-up"`.
+   *
+   * `dispatch` waits for the step and its handlers. Two hand-written waiting
+   * `runtime.dispatch(...)` calls into each other, one from each machine's Cmd
+   * handler, stop both machines, and tea has no lock-up detector. Use `send`
+   * there.
+   *
+   * ```ts
+   * const worker = yield* (yield* run(machine, handlers)).ready;
+   * const answer = yield* worker.send({ _tag: "job", id });
+   * ```
+   */
+  readonly send: (msg: M) => Effect<TellAnswer>;
 }
 ```
 
@@ -527,16 +565,15 @@ interface SpawnSteps<A, E = never, R = never> {
   /** Add the started child to the host's table. */
   readonly enrol: (child: A) => Effect<unknown>;
   /**
-   * Say the child stopped, usually a tell to the parent. It runs
+   * Say the child stopped, usually the parent run's `send`. It runs
    * after `remove`, on a fiber of its own that the closing scope never waits
    * for, so even a step that does wait cannot hold the close.
    *
    * It cannot fail: nothing reads that fiber, so the step itself handles what
-   * its notice can fail with. A `tell` has nothing to handle. Its argument is the
-   * handle the parent's `ready` gave: a parent handle built by hand, or one straight
-   * from `run`, does not compile. A defect in this step, such as a `tell` on a
-   * hand-built object cast past that type, is not observed by `spawn` and ends the
-   * fiber unseen.
+   * its notice can fail with. A `send` has nothing to handle, and it checks the
+   * parent when this step runs, not when it is made. Only the handle the parent's
+   * `ready` gave has one. A defect in this step is not observed by `spawn` and ends
+   * the fiber unseen.
    */
   readonly notify: Effect<unknown>;
   /**
@@ -606,26 +643,6 @@ class SubFailed extends YieldableError<this> & {} & Readonly<{ readonly cause: u
 
 ```ts
 type SubscribeServices<B> = { [K in keyof B]-?: ServicesOfRunner<NonNullable<B[K]>> }[keyof B]
-```
-
-<a id="tell"></a>
-
-### `tell`
-
-```ts
-function tell<
-  S,
-  M extends { _tag: string },
-  C extends Cmd,
-  U extends Sub,
-  Ctx,
-  E extends { _tag: string } = never,
-  Err = never,
->(
-  machine: Machine<S, M, C, U, Ctx>,
-  runtime: EffectRun<S, M, E, Err>,
-  msg: NoInfer<M>,
-): Effect<TellAnswer>
 ```
 
 <a id="TellAnswer"></a>
