@@ -334,16 +334,17 @@ You do not guard any of these in host code.
 - **`tell` promises queued, not handled.** It puts the Msg on the receiver's
   line and answers at once, before the receiver's step has run. A result comes
   back later as its own Msg. So a child can tell its parent from a Cmd handler,
-  the parent can answer from its own, and neither stops. The Promise engine has
-  the same `tell`, in `@kampus/tea/promise`.
+  the parent can answer from its own, and neither stops. On the Promise engine the
+  booted run has
+  [`send`](./run-on-the-promise-engine.md#4-send-to-another-machine-without-waiting),
+  which gives the same three answers.
 - **`tell` says where the Msg stands, in three words.** `"queued"` means it is
   on the line. `"stopped"` means the receiver is stopping or has stopped, so it
   is not. `"no_cell"` means the receiver's current State has no cell for it, so
   it is not. Tuval sent a notice the parent no longer took and logged an error
   per spawn ([phoenix #8927](https://github.com/kamp-us/phoenix/issues/8927)).
 - **`tell` takes only the handle `ready` gives.** That is an `EffectRun`, or a
-  spread of one (`Run` on the Promise engine). It carries the run's line, and the
-  type asks for it. An `EffectRuntime` built by hand does not compile as `tell`'s
+  spread of one. It carries the run's line, and the type asks for it. An `EffectRuntime` built by hand does not compile as `tell`'s
   argument, so a `notify` cannot lose its notice to one. The handle straight from
   `run` does not compile either, with a store or without one. Wait for `ready`.
 - **Two `tell`s from one sender fold in the order they were sent.**
@@ -355,9 +356,8 @@ You do not guard any of these in host code.
 Four things stay yours:
 
 - **A cast past `tell`'s type can lose the notice.** A hand-built object cast
-  past it has no line. On it, `tell` throws on the Promise engine and dies with a
-  defect on the Effect engine. This is the one way `tell` fails. In `notify`, that
-  defect ends the fiber unseen, so the parent is never told.
+  past it has no line. On it, `tell` dies with a defect. This is the one way
+  `tell` fails. In `notify`, that defect ends the fiber unseen, so the parent is never told.
 - **`"no_cell"` reads the State as it is now.** Msgs already on the line have
   not folded yet. A Msg that only a queued one makes acceptable answers
   `"no_cell"`, so wait for the first one's result before sending the second.

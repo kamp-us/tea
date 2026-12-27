@@ -19,7 +19,7 @@ import {
   type Sub,
 } from "../index";
 import { memoryStore } from "../mem";
-import { run as runPromise, tell as tellPromise } from "../promise";
+import { run as runPromise } from "../promise";
 import { run as runEffect, Stopped, tell as tellEffect } from "./index";
 
 const SECRET = "a-host-secret";
@@ -157,7 +157,7 @@ const start: Record<
       work,
       release: held.release,
       dispatch: (msg) => outcome(runtime.dispatchOnce(msg)),
-      tell: (msg) => tellPromise(machine, runtime, msg),
+      tell: (msg) => runtime.send(msg),
       stop: () => runtime.stop(),
       state: () => runtime.getState(),
       close: () => runtime.stop(),
@@ -275,7 +275,7 @@ describe.each(
     await run.close();
   });
 
-  it("counts Msgs handed over with `tell`, which holds no promise", async () => {
+  it("counts Msgs handed over with `send` or `tell`, which holds no promise", async () => {
     const run = await startStuck(engine, "never");
     for (const msg of twentyItems()) expect(run.tell(msg)).toBe("queued");
 
@@ -286,7 +286,7 @@ describe.each(
     await run.close();
   });
 
-  it("counts `dispatch` and `tell` together, and each of three runs stopped at once counts only its own", async () => {
+  it("counts `dispatch` and `send` or `tell` together, and each of three runs stopped at once counts only its own", async () => {
     const lines: Record<ItemType, number>[] = [
       { alpha: 1000, beta: 1, gamma: 40 },
       { alpha: 3, beta: 500, gamma: 2 },

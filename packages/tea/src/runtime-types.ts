@@ -137,8 +137,8 @@ export function __resetPortRegistry(): void {
  * throw-isolated so one bad consumer never strands its siblings, and the
  * isolated throw routes to the `OnError` sink rather than a bare `console.error`.
  *
- * - `"follow-up"` — a Msg sent with `tell`, by a Sub, or by a Cmd rejected with
- *   no caller to receive the rejection. A reducer's thrown object is already
+ * - `"follow-up"` — a Msg sent with `send` or `tell`, by a Sub, or by a Cmd
+ *   rejected with no caller to receive the rejection. A reducer's thrown object is already
  *   reported under `"reduce"`, and a Sub runner's throw as it starts under
  *   `"sub"`; neither is reported again here. Primitive throws
  *   cannot be tracked by identity and still reach both phases.
@@ -495,7 +495,7 @@ export class DisposeTimeoutNotice extends RuntimeDiscardNotice {
  *
  * `droppedMsgs` is how a host learns what it lost. It counts the Msgs queued
  * behind the stuck work when `stop()` gave up, per Msg type: Msgs handed to
- * `dispatch` or `tell`, and those a handler or a Sub sent. It carries types and
+ * `dispatch`, `send` or `tell`, and those a handler or a Sub sent. It carries types and
  * counts only, never a payload, so a sink can log it. It is read once and does
  * not change. A Msg it counts is not reported again: if the handler returns
  * late, a `dispatch` caller's promise rejects with a `DispatchDiscardedError`,

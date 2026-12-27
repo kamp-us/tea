@@ -41,7 +41,7 @@ import { … } from "@kampus/tea/effect";
 | [`SubFailed`](#SubFailed) | Class | stable | A Sub failed with an error it did not map to a Msg, and that stopped the run before it reached a terminal State. |
 | [`SubscribeServices`](#SubscribeServices) | Type | stable | The services every runner of a `subscribe` map reads. |
 | [`tell`](#tell) | Function | stable | Put `msg` on a run's line and answer at once. |
-| [`TellAnswer`](#TellAnswer) | Type | stable | What `tell` answers, at once, about the Msg it was handed. |
+| [`TellAnswer`](#TellAnswer) | Type | stable | What `send` on the Promise engine and `tell` on the Effect engine answer, at once, about the Msg they were handed. |
 
 ## Declarations
 
