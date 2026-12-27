@@ -38,7 +38,7 @@ project that has `@kampus/tea` installed:
 ```sh
 version=$(node -p "require('./node_modules/@kampus/tea/package.json').version")
 cd "$(mktemp -d)" && npm init -y
-npm install "@kampus/tea@$version" effect@4.2.0 zod@4.5.4
+npm install "@kampus/tea@$version" effect@4.2.0 zod@4.6.6
 tea=node_modules/@kampus/tea
 cp "$tea/examples/import-once-with-a-saved-answer.ts" import-once.mts
 node import-once.mts
