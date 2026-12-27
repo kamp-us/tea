@@ -983,7 +983,9 @@ export type UpdateForm = "reducer" | "transitions";
  * `reducer`.
  */
 export function detectUpdateForm(update: object): UpdateForm {
-  const firstKey = Object.keys(update)[0];
+  // An enumerable entry decides when there is one; a table whose every entry is
+  // hidden is read by its first hidden one.
+  const firstKey = Object.keys(update)[0] ?? entryKeysOf(update)[0];
   if (firstKey === undefined) return "reducer";
   const firstValue = (update as Record<string, unknown>)[firstKey];
   return typeof firstValue === "function" ? "reducer" : "transitions";
@@ -1005,22 +1007,36 @@ export function formOf(machine: {
   return machine.__form ?? detectUpdateForm(machine.update);
 }
 
-// === cellsFor / ownCell: THE decision of what a table declares ===
+// === cellsFor / ownCell / entryKeysOf: THE decision of what a table declares ===
 //
 // Dispatch, the refusal and every inspection helper read these, so they cannot
 // disagree about which cells exist. Only a table's OWN entries count: a name it
 // inherits (`toString` from `Object.prototype`, a cell from a prototype row) is
 // not a handler its author declared here, while an own cell named `toString`
-// is. Own names are read rather than enumerable ones, so a class's static
-// handler is listed as well as dispatched.
+// is. Rows and cells alike are read by own name, enumerable or not, so a hidden
+// entry is listed as well as dispatched.
 type OwnCells = Readonly<Record<string, unknown>>;
 
 function ownRow(update: object, stateType: string): OwnCells | undefined {
   if (!Object.hasOwn(update, stateType)) return undefined;
+  // A class used as a table owns `prototype`, which the language put there.
+  if (typeof update === "function" && stateType === "prototype")
+    return undefined;
   const row = (update as OwnCells)[stateType];
   return (typeof row === "object" && row !== null) || typeof row === "function"
     ? (row as OwnCells)
     : undefined;
+}
+
+// An `update` record's entries, in declaration order: every enumerable key, and
+// each hidden one that holds a row or a cell. A function's own `length` and
+// `name` hold neither.
+function entryKeysOf(update: object): readonly string[] {
+  return Object.getOwnPropertyNames(update).filter(
+    (key) =>
+      Object.prototype.propertyIsEnumerable.call(update, key) ||
+      ownRow(update, key) !== undefined,
+  );
 }
 
 function ownCell(cells: object | undefined, msgType: string): unknown {
@@ -1394,7 +1410,7 @@ export function msgKeysOf(machine: {
 }): readonly string[] {
   if (formOf(machine) === "reducer") return cellKeysOf(machine.update);
   const union = new Set<string>();
-  for (const stateType of Object.keys(machine.update)) {
+  for (const stateType of entryKeysOf(machine.update)) {
     for (const msgType of cellKeysOf(ownRow(machine.update, stateType))) {
       union.add(msgType);
     }
@@ -1461,7 +1477,7 @@ export function describeMachine(machine: {
 }): MachineShape {
   const msgs = msgKeysOf(machine);
   if (formOf(machine) === "reducer") return { form: "reducer", msgs };
-  const states = Object.keys(machine.update);
+  const states = entryKeysOf(machine.update);
   // `fromEntries` defines each key, so no state name can reach a prototype.
   const accepts = Object.fromEntries(
     states.map((name) => [name, cellKeysOf(ownRow(machine.update, name))]),

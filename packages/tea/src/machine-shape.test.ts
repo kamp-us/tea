@@ -87,6 +87,31 @@ describe("describeMachine — transitions form", () => {
   });
 });
 
+describe("describeMachine — a hidden row", () => {
+  const cell = (s: unknown) => [s, []] as const;
+  const late = { value: { toString: cell }, enumerable: false };
+
+  it("is listed with its cells, in declaration order", () => {
+    const update = Object.defineProperty({ idle: {} }, "late", late);
+    expect(describeMachine({ update })).toEqual({
+      form: "transitions",
+      msgs: ["toString"],
+      states: ["idle", "late"],
+      accepts: { idle: [], late: ["toString"] },
+    });
+  });
+
+  it("is enough on its own to make a transitions table", () => {
+    const update = Object.defineProperty({}, "late", late);
+    expect(describeMachine({ update })).toEqual({
+      form: "transitions",
+      msgs: ["toString"],
+      states: ["late"],
+      accepts: { late: ["toString"] },
+    });
+  });
+});
+
 describe("describeMachine — reducer form", () => {
   it("carries the Msg set and NO per-state accepts (they do not exist)", () => {
     const shape = describeMachine(counterMachine());

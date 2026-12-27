@@ -305,7 +305,15 @@ async function answers(update: object, stateTag: string, tag: string) {
       return error;
     }
   };
+  const shape = describeMachine(machine);
   return {
+    msgKeysOf: msgKeysOf(machine).includes(tag),
+    describeMachine:
+      shape.form === "reducer"
+        ? shape.msgs.includes(tag)
+        : shape.states.includes(stateTag) &&
+          shape.msgs.includes(tag) &&
+          shape.accepts[stateTag]?.includes(tag) === true,
     acceptedTypes: acceptedTypes(machine, state).includes(tag),
     acceptsOf: acceptsOf(machine, stateTag).includes(tag),
     applyCell: await took(() => applyCell(machine, state, msg)),
@@ -339,6 +347,8 @@ async function answers(update: object, stateTag: string, tag: string) {
 }
 
 const everywhere = (answer: boolean) => ({
+  msgKeysOf: answer,
+  describeMachine: answer,
   acceptedTypes: answer,
   acceptsOf: answer,
   applyCell: answer,
@@ -359,6 +369,10 @@ const callableRow = Object.defineProperty(
   "hidden",
   { value: bump, enumerable: false },
 );
+
+/** `table` with `value` declared under `key` as a non-enumerable own property. */
+const hiding = (table: object, key: string, value: unknown): object =>
+  Object.defineProperty(table, key, { value, enumerable: false });
 
 describe("only a table's own callable cells count, on every surface", () => {
   it.each([
@@ -454,6 +468,83 @@ describe("only a table's own callable cells count, on every surface", () => {
       { idle: {}, late: callableRow },
       "late",
       "call",
+      false,
+    ],
+    [
+      "flat: hidden cell beside a visible one",
+      hiding({ go: bump }, "stop", bump),
+      "idle",
+      "stop",
+      true,
+    ],
+    [
+      "flat: every cell hidden",
+      hiding({}, "toString", bump),
+      "idle",
+      "toString",
+      true,
+    ],
+    [
+      "phased: hidden cell in a visible row",
+      { idle: hiding({}, "stop", bump) },
+      "idle",
+      "stop",
+      true,
+    ],
+    [
+      "phased: hidden row beside a visible one",
+      hiding({ idle: {} }, "late", { toString: bump }),
+      "late",
+      "toString",
+      true,
+    ],
+    [
+      "phased: every row hidden",
+      hiding({}, "late", { toString: bump }),
+      "late",
+      "toString",
+      true,
+    ],
+    [
+      "phased: hidden cell in a hidden row",
+      hiding({}, "late", hiding({}, "stop", bump)),
+      "late",
+      "stop",
+      true,
+    ],
+    [
+      "phased: inherited toString in a hidden row",
+      hiding({}, "late", { go: bump }),
+      "late",
+      "toString",
+      false,
+    ],
+    [
+      "phased: hidden row on a prototype",
+      inheriting(hiding({}, "late", { go: bump }), { idle: {} }),
+      "late",
+      "go",
+      false,
+    ],
+    [
+      "phased: hidden value that is no row",
+      hiding({ idle: {} }, "late", 1),
+      "late",
+      "go",
+      false,
+    ],
+    [
+      "phased: hidden row on a callable table",
+      hiding(Object.assign(class {}, { idle: {} }), "late", { go: bump }),
+      "late",
+      "go",
+      true,
+    ],
+    [
+      "phased: a callable table's own prototype",
+      Object.assign(class {}, { idle: { go: bump } }),
+      "prototype",
+      "constructor",
       false,
     ],
   ] as const)("%s", async (_name, update, state, tag, taken) => {
