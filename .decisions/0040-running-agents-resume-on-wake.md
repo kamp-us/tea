@@ -21,7 +21,7 @@ whose log owes a model call with no call id is not booted. The engine refuses th
 
 [ADR 0004](./0004-agent-context-compaction.md) says a `compacting` run reports `running` from `status()`, with "no new resumable case — resumability stays exactly 'awaiting tools'". That held while `agentIsResumable` was `status(s).kind === "suspended"`, and it left two cases restored and never re-entered. An activation lost while the model call was in flight, or while the compaction was in flight, persists a `running` run with that call still owed. `createAgentHost.runtime()` booted it, dispatched nothing, and the run stayed `running` with nothing in flight until a configured deadline failed it. The boot verb already reissues both calls, and `defineAgent`'s `agent.run` already boots a `running` run through its own copy of this rule.
 
-This amends ADR 0004 only where it ties resumability to awaiting tools. Compaction still reports `running`, adds no status kind, keeps its own Cmd, retry slice and turn count, and still does not count toward `maxTurns`. [ADR 0028](./0028-restored-init-may-resume.md), [ADR 0038](./0038-engine-owned-durable-log.md) and [ADR 0039](./0039-a-request-is-run-with-an-opt-in-restored-boot.md) keep restored initialization and engine-owned recovery. The agent's `init` returns the loaded State and no Cmds, so `agent_boot` stays the one first move.
+This amends ADR 0004 only where it ties resumability to awaiting tools. Compaction still reports `running`, adds no status kind, keeps its own Cmd, retry slice and turn count, and still does not count toward `maxTurns`. [ADR 0028](./0028-restored-init-may-resume.md), [ADR 0038](./0038-engine-owned-durable-log.md) and [ADR 0039](./0039-a-request-is-run-with-an-opt-in-restored-boot.md) keep restored initialization and engine-owned recovery. The agent's `init` returns the loaded State, with one exception for an `idle` one since **2026-12-27** ([Amendments](#amendments)), and no Cmds, so `agent_boot` stays the one first move.
 
 ## Decision
 
@@ -47,6 +47,10 @@ One table, keyed by every `AgentStatus` kind and checked with `satisfies Record<
 - A host that dispatched `agent_boot` by hand beside `createAgentHost` to cover a `running` run now boots it twice. Delete that dispatch.
 - A caller that read a finished run right after `await host.runtime()` now reads the run as it stands and waits with `subscribe` or `status()`.
 - The two copies of the rule collapse into one table, so a new status kind is a compile error there.
+
+## Amendments
+
+- **2026-12-27 — `init` gives an `idle` State the waking host's `input`.** A State loaded from a store with no log, whose run has not begun, takes the request the host makes now, because nothing has been asked for the saved one. Every other loaded State is returned as it is, and `init` still returns no Cmds. A log never comes this way: it is replayed from its birth, and the first `agent_start` answers the birth's request. A later start, for another `runId` or after a cancel from before any start, answers the request the host makes when that start is applied or replayed.
 
 ## Records
 

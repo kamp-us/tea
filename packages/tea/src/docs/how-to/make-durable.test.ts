@@ -249,7 +249,11 @@ type AgentLog = LogRead<
     readonly id?: string;
     readonly cmd?: { readonly id?: string };
   },
-  { readonly _tag: string; readonly id?: string }
+  {
+    readonly _tag: string;
+    readonly id?: string;
+    readonly input?: { readonly payload?: unknown };
+  }
 >;
 type WakeDecision =
   | { readonly wake: true; readonly input: string }
@@ -313,9 +317,25 @@ function decideWake(
   const unnamed = owed.find(({ effect }) => effect.id === undefined);
   if (unnamed) return hold(`it owes "${unnamed.effect._tag}" with no call id`);
   // An answer can wait to be applied after its call is confirmed, so look at each one too.
+  // 0.41 and 0.42 kept each model call's request, so compare it with its own run's.
+  let runId: string | undefined;
+  const runOf = new Map<string, string | undefined>(); // by the message a step applied
   for (const { seq, record } of log.records) {
-    if (seq <= covered || record._tag !== "message") continue;
+    if (record._tag === "applied")
+      for (const { effect } of record.owed) {
+        if (effect._tag !== "resilient_run") continue;
+        const prompt = effect.input?.payload as { input?: unknown } | null;
+        const sent = prompt?.input;
+        if (sent === undefined) continue; // logged without its prompt
+        const asker = runOf.get(record.sourceId);
+        if (asker === undefined || sent !== requests.get(asker))
+          return hold(`a call of ${asker} asked ${JSON.stringify(sent)}`);
+      }
+    if (record._tag !== "message") continue;
     const { msg } = record;
+    if (msg._tag === "agent_start") runId = msg.runId;
+    runOf.set(record.id, runId);
+    if (seq <= covered) continue;
     const isSummary = msg._tag === "compact_ok" || msg._tag === "compact_err";
     const call = isSummary ? msg : msg.cmd; // a summary's answer has the id itself
     if (call && call.id === undefined)
@@ -689,8 +709,61 @@ describe("the check before a wake of an old agent log", () => {
       asked: [],
     });
     expect(await copy.bytes()).toBe(before);
-    // The host's own record says "X" too, so the wake is right.
+    // 0.44 kept no prompt, so nothing on the log contradicts a record that says "X".
     expect((await guarded(copy, { "run-1": "X" })).asked).toEqual(["X"]);
+  });
+
+  describe("a model call 0.42 logged with its request", () => {
+    // Born for "X", and started for "Y" by a restarted host.
+    const rewired = "0.42.0/rewired/long-tail-active";
+    // Born for "X" as far as the log says, with every call asking for BORN.
+    const reborn = async (frames: number) => {
+      const copy = await copyOf("0.42.0/long-tail-active", frames);
+      const [birth = "", ...rest] = (await copy.bytes()).split("\n");
+      expect(birth).toContain(BORN);
+      const changed = [birth.replace(BORN, "X"), ...rest].join("\n");
+      await writeFile(copy.file, changed);
+      return copy;
+    };
+
+    it.each([
+      { name: "the run's first call", copy: () => copyOf(rewired), sent: "Y" },
+      ...[3, 6, 8, 15].map((frames) => ({
+        name: `${frames} frames of a longer run`,
+        copy: () => reborn(frames),
+        sent: BORN,
+      })),
+    ])("holds $name when the host's record says otherwise", async ({
+      copy: open,
+      sent,
+    }) => {
+      const copy = await open();
+      const before = await copy.bytes();
+      expect(await guarded(copy, { "run-1": "X" })).toEqual({
+        decision: { wake: false, why: `a call of run-1 asked "${sent}"` },
+        asked: [],
+      });
+      expect(await copy.bytes()).toBe(before);
+      // The birth contradicts the right record too, and no input repairs that.
+      expect(await guarded(copy, { "run-1": sent })).toMatchObject({
+        decision: { wake: false },
+        asked: [],
+      });
+      expect(await copy.bytes()).toBe(before);
+    });
+
+    it("is asked for the other request by an unchecked wake", async () => {
+      expect(await wake(await copyOf(rewired), "X")).toEqual(["Y"]);
+      expect(await wake(await reborn(8), "X")).toEqual(["read 1", BORN]);
+    });
+
+    it("wakes from a checkpoint that agrees with it", async () => {
+      const copy = await copyOf("0.42.0/rewired/every-step-active");
+      expect(await guarded(copy, { "run-1": "Y" })).toEqual({
+        decision: { wake: true, input: "Y" },
+        asked: ["Y"],
+      });
+    });
   });
 
   it("wakes a run whose birth holds the recorded request", async () => {
@@ -881,6 +954,48 @@ describe("the check before a wake of an old agent log", () => {
     expect(decideWake(three, asks({ b: "B", c: "B" }))).toEqual({
       wake: true,
       input: "B",
+    });
+    // `b` is admitted before the step that starts `a` is applied. Each call is its own run's.
+    const both = holding(starting("a"), starting("b"));
+    const calling = (
+      sourceId: string,
+      id: string,
+      input: string,
+      seq: number,
+    ) => ({
+      seq,
+      record: {
+        _tag: "applied" as const,
+        sourceId,
+        owed: [
+          {
+            _tag: "effect_owed" as const,
+            id: seq,
+            effect: {
+              _tag: "resilient_run",
+              id,
+              input: { payload: { input } },
+            },
+          },
+        ],
+        timers: [],
+      },
+    });
+    const called = (b: string) => ({
+      ...both,
+      records: [
+        ...both.records,
+        calling("m0", "a:0:act:0", BORN, 4),
+        calling("m1", "b:0:act:0", b, 5),
+      ],
+    });
+    expect(decideWake(called("B"), asks({ b: "B" }))).toEqual({
+      wake: true,
+      input: "B",
+    });
+    expect(decideWake(called(BORN), asks({ b: "B" }))).toEqual({
+      wake: false,
+      why: `a call of b asked "${BORN}"`,
     });
     const answered = holding(starting("a"), { _tag: "read_ok", cmd: {} });
     expect(decideWake(answered, asks({}))).toEqual({

@@ -364,13 +364,20 @@ wrote, with `run` or `agent.run`, check it in your host:
 4. If a checkpoint covers the newest start, compare that input with the one its State saved:
    `input`, or before 0.41 the input of the run's one stage. The checkpoint of a run that
    finished before 0.41 saved neither, so hold it, and read it with `logState`, which wakes
-   nothing.
+   nothing. Then compare each model call logged with its prompt, by 0.41 or 0.42, with the
+   input of the run that made it, answered calls too. If one asked for something else, hold.
 5. Hold the log if it owes any call with no `id`, a tool's too, or if an answer after the
    newest checkpoint is to such a call. An answer can be admitted, with its call confirmed,
    and not yet applied, so the log then owes nothing. A `compact_ok` or `compact_err` has the
    id itself, not in a `cmd`. Do not add the id yourself.
 6. If a record is missing or disagrees with the log, or a run you asked for is not on it, hold
    the log: do not open it with `run`, keep its original bytes, and reconcile it first.
+
+The log cannot always show that your record is wrong. Since 0.43 a model call is logged
+without its prompt, and no version puts the request in a summary's. If such a run was born
+for `"X"` and started for `"Y"`, with no checkpoint since, a record that says `"X"` agrees
+with everything on the log, and the wake asks `"X"`. Only a record made when the run was
+started tells you otherwise.
 
 A log on hold, or refused with `StoreRefusedError` for a call with no id, may hold work that
 was already done. Reconcile it before you try again, on this log or in a new run.
@@ -394,7 +401,11 @@ type AgentLog = LogRead<
     readonly id?: string;
     readonly cmd?: { readonly id?: string };
   },
-  { readonly _tag: string; readonly id?: string }
+  {
+    readonly _tag: string;
+    readonly id?: string;
+    readonly input?: { readonly payload?: unknown };
+  }
 >;
 type WakeDecision =
   | { readonly wake: true; readonly input: string }
@@ -458,9 +469,25 @@ function decideWake(
   const unnamed = owed.find(({ effect }) => effect.id === undefined);
   if (unnamed) return hold(`it owes "${unnamed.effect._tag}" with no call id`);
   // An answer can wait to be applied after its call is confirmed, so look at each one too.
+  // 0.41 and 0.42 kept each model call's request, so compare it with its own run's.
+  let runId: string | undefined;
+  const runOf = new Map<string, string | undefined>(); // by the message a step applied
   for (const { seq, record } of log.records) {
-    if (seq <= covered || record._tag !== "message") continue;
+    if (record._tag === "applied")
+      for (const { effect } of record.owed) {
+        if (effect._tag !== "resilient_run") continue;
+        const prompt = effect.input?.payload as { input?: unknown } | null;
+        const sent = prompt?.input;
+        if (sent === undefined) continue; // logged without its prompt
+        const asker = runOf.get(record.sourceId);
+        if (asker === undefined || sent !== requests.get(asker))
+          return hold(`a call of ${asker} asked ${JSON.stringify(sent)}`);
+      }
+    if (record._tag !== "message") continue;
     const { msg } = record;
+    if (msg._tag === "agent_start") runId = msg.runId;
+    runOf.set(record.id, runId);
+    if (seq <= covered) continue;
     const isSummary = msg._tag === "compact_ok" || msg._tag === "compact_err";
     const call = isSummary ? msg : msg.cmd; // a summary's answer has the id itself
     if (call && call.id === undefined)

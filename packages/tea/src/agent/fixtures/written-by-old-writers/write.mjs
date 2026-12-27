@@ -21,6 +21,7 @@
  *   node write.mjs tea-0.40.1 <this directory>/0.40.1/summary summary
  *   node write.mjs tea-0.42.0 <this directory>/0.42.0/summary summary
  *   node write.mjs tea-0.44.0 <this directory>/0.44.0/summary summary
+ *   node write.mjs tea-0.42.0 <this directory>/0.42.0/rewired rewired
  *   node write.mjs tea-0.44.0 <this directory>/0.44.0/rewired rewired
  *   node write.mjs tea-0.40.1 <this directory>/0.40.1/queued queued
  *   node write.mjs tea-0.44.0 <this directory>/0.44.0/queued queued
