@@ -1,0 +1,268 @@
+// Follow every recommendation from an installed copy of the package, the way a
+// reader does: the row in docs/README.md, its import, its links, and the program
+// it says runs. Reads only what the tarball ships. `verify-optional-peer-install.mjs`
+// calls it last, with the clean consumer it has already installed tea into.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const TSC = [
+  "--noEmit",
+  "--strict",
+  "--target",
+  "ES2022",
+  "--lib",
+  "ES2022,DOM,DOM.Iterable",
+  "--module",
+  "NodeNext",
+  "--moduleResolution",
+  "NodeNext",
+  "--verbatimModuleSyntax",
+  "--skipLibCheck",
+];
+
+// A how-to page is held to what its program does, not to all it prints, so a
+// page can gain a log line (ADR 0007). These run after the page's own steps. A
+// reference example is held to its `// Prints:` lines exactly.
+const PAGE_CHECKS = {
+  "docs/how-to/turn-a-lifecycle-into-a-machine.md": `
+check.deepEqual(decided._tag === "Err" && decided.error.acceptedTypes, []);`,
+  "docs/how-to/ignore-a-late-answer.md": `
+check.deepEqual([broken, fixed, manual].map((s) => s.results[0]), ["result 1", "result 3", "result 3"]);
+check.equal(matchesIdentity(definedSearch.identity, latestState, oldReply), false);
+check.equal(matchesIdentity(definedSearch.identity, latestState, newReply), true);`,
+};
+const CHECKED = "every page check passed";
+const withCheck = (code, check) =>
+  `import check from "node:assert/strict";\n${code}\n${check}\nconsole.log("${CHECKED}");\n`;
+
+// make-durable.md, steps 1 to 4, is the restart a reader can follow in Node.
+// The page's own flow is held to its shape: B resumes what A stopped at. Then
+// its machine and store run on a second file with the inputs below, the process
+// is killed mid-download, and the next process loads that exact checkpoint.
+const RESTART_PAGE = "docs/how-to/make-durable.md";
+const BEFORE_KILL = `
+check.notEqual(resumed._tag as string, "idle");
+check.deepEqual(resumed, a.getState());
+check.equal(takenOver, true);
+const own = await run(downloader, {
+  store: fileStore(process.env.RESTART_FILE ?? "", parse, { fenced: true }),
+  onError,
+}).ready;
+await own.dispatch({ _tag: "start", total: 3 });
+await own.dispatch({ _tag: "chunk", size: 1 });
+process.kill(process.pid, "SIGKILL");`;
+const AFTER_RESTART = `
+import { fileStore } from "@kampus/tea/node";
+import { run } from "@kampus/tea/promise";
+const again = await run(downloader, {
+  store: fileStore(process.env.RESTART_FILE ?? "", parse, { fenced: true }),
+  onError: (error) => { throw error; },
+}).ready;
+check.deepEqual(again.getState(), { _tag: "downloading", received: 1, total: 3 });
+await again.dispatch({ _tag: "chunk", size: 2 });
+check.deepEqual(again.getState(), { _tag: "done", total: 3 });
+await again.stop();`;
+
+const slug = (heading) =>
+  heading
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}_\- ]/gu, "")
+    .replace(/ /g, "-");
+
+/** The text of an anchor's section, or `undefined` when the page has no such anchor. */
+function sectionAt(text, anchor) {
+  const id = `<a id="${anchor}"></a>`;
+  if (text.includes(id)) return text.split(id)[1].split('<a id="')[0];
+  return [...text.matchAll(/^#{1,6} (.+)$/gm)].some(
+    (m) => slug(m[1]) === anchor,
+  )
+    ? text
+    : undefined;
+}
+
+/**
+ * The program a how-to page shows from its top through numbered step `steps`:
+ * those sections' `ts` blocks, in order. A step the page has lost is an error.
+ */
+export function pageProgram(text, steps) {
+  const [top, ...sections] = text.split(/^(?=## )/m);
+  const named = Array.from({ length: steps }, (_, i) => {
+    const section = sections.find((s) => s.startsWith(`## ${i + 1}. `));
+    assert.ok(section, `the page has no step ${i + 1}`);
+    return section;
+  });
+  return [top, ...named]
+    .flatMap((s) => [...s.matchAll(/^```ts\n([\s\S]*?)^```/gm)])
+    .map((block) => block[1])
+    .join("\n");
+}
+
+export function verifyDiscovery(project) {
+  const installed = join(project, "node_modules/@kampus/tea");
+  const read = (path) => readFileSync(join(installed, path), "utf8");
+  const write = (name, text) => writeFileSync(join(project, name), text);
+  const env = {
+    ...process.env,
+    DOWNLOAD_FILE: join(project, "page-download.json"),
+    RESTART_FILE: join(project, "restart-download.json"),
+  };
+  const exec = (...args) =>
+    spawnSync(process.execPath, args, { cwd: project, encoding: "utf8", env });
+  const runTs = (name) => exec("--experimental-strip-types", name);
+  const tsc = (...files) =>
+    exec("node_modules/typescript/bin/tsc", ...TSC, ...files);
+
+  const rows = [
+    ...read("docs/README.md").matchAll(
+      /^\| <a id="([^"]+)"><\/a>(.+?) \| (.+?) \| `(import .+?;)` \| (.+?) \| (.+) \|$/gm,
+    ),
+  ].map(([, id, when, use, statement, tier, answer]) => ({
+    id,
+    when,
+    use,
+    statement,
+    tier,
+    answer,
+  }));
+  assert.ok(rows.length >= 14, `only ${rows.length} recommendations found`);
+
+  const agents = read("AGENTS.md").split("\n");
+  const programs = new Map();
+  for (const { id, when, use, tier, answer } of rows) {
+    const agentRow = agents.find((line) =>
+      line.startsWith(`| ${when} | ${use} | `),
+    );
+    assert.ok(agentRow?.includes(` | ${tier} | `), `${id}: the indexes differ`);
+    for (const [, label, target, anchor, steps] of answer.matchAll(
+      /\[([^\]]+)\]\(\.\/([^)#]+)(?:#([^)]+))?\)(?: \(steps 1–(\d+)\))?/g,
+    )) {
+      const page = `docs/${target}`;
+      assert.ok(existsSync(join(installed, page)), `${id}: no ${page}`);
+      const text = anchor ? sectionAt(read(page), anchor) : read(page);
+      assert.ok(text !== undefined, `${id}: no ${page}#${anchor}`);
+      if (!label.endsWith("run")) continue;
+      if (page.startsWith("docs/reference/")) {
+        const code = text.match(
+          /Complete example:\n\n```ts\n([\s\S]*?)```/,
+        )?.[1];
+        assert.ok(code, `${id}: ${page}#${anchor} prints no complete example`);
+        const printed = code.split("// Prints:\n")[1];
+        assert.ok(printed, `${id}: the example documents no result`);
+        programs.set(anchor, [code, printed.replace(/^\/\/ /gm, "")]);
+      } else {
+        const probe = PAGE_CHECKS[page];
+        assert.ok(probe, `${id}: ${page} has no check in PAGE_CHECKS`);
+        assert.ok(steps, `${id}: ${page} runs, but the index names no steps`);
+        const code = pageProgram(read(page), Number(steps));
+        programs.set(target.replace(/\W+/g, "-"), [withCheck(code, probe)]);
+      }
+    }
+  }
+
+  rows.forEach(({ statement }, i) => {
+    write(`import-${i}.ts`, `${statement}\n`);
+  });
+  // A deliberate type error belongs in the negative case below, never in a
+  // program a reader copies.
+  for (const [name, [code]] of programs)
+    assert.doesNotMatch(code, /@ts-(expect-error|ignore|nocheck)/, name);
+  for (const [name, [code]] of programs) write(`run-${name}.ts`, code);
+  const restart = read(RESTART_PAGE);
+  write("restart-1.ts", withCheck(pageProgram(restart, 4), BEFORE_KILL));
+  write("restart-2.ts", withCheck(pageProgram(restart, 1), AFTER_RESTART));
+  const checked = tsc(
+    "restart-1.ts",
+    "restart-2.ts",
+    ...rows.map((_, i) => `import-${i}.ts`),
+    ...[...programs.keys()].map((name) => `run-${name}.ts`),
+  );
+  assert.equal(checked.status, 0, checked.stdout);
+  for (const [name, [, printed]] of programs) {
+    const ran = runTs(`run-${name}.ts`);
+    assert.equal(ran.status, 0, `${name}: ${ran.stderr}`);
+    if (printed === undefined) assert.ok(ran.stdout.includes(CHECKED), name);
+    else assert.equal(ran.stdout, printed, `${name} printed something else`);
+  }
+  for (const file of [env.DOWNLOAD_FILE, env.RESTART_FILE])
+    rmSync(file, { force: true });
+  const killed = runTs("restart-1.ts");
+  assert.equal(killed.signal, "SIGKILL", killed.stderr);
+  const restarted = runTs("restart-2.ts");
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.ok(restarted.stdout.includes(CHECKED), "the restart did not finish");
+
+  // The mistake the rowStore example warns about, and an editor's view of it.
+  const [rowStore] = programs.get("rowStore");
+  write("mistake.ts", rowStore.replace("  fenced: true,\n", ""));
+  const refused = tsc("mistake.ts");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stdout, /Property 'fenced' is missing in type/);
+  const editor = editorView(project, "run-rowStore.ts", rowStore);
+  assert.ok(editor.completions.includes("rowStore"), "no rowStore completion");
+  for (const [where, tags] of Object.entries(editor.tags))
+    assert.ok(
+      tags.includes("experimental"),
+      `${where} hides the tier: ${tags}`,
+    );
+
+  console.log(
+    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file, rowStore reads experimental in the editor`,
+  );
+}
+
+/** What TypeScript's language service offers for `rowStore`: completion, its details, hover. */
+function editorView(project, file, text) {
+  const ts = createRequire(pathToFileURL(join(project, "x.js")))("typescript");
+  const path = join(project, file);
+  // The import's own braces, with the name not yet typed.
+  const edited = text.replace("type RowPort, rowStore }", "type RowPort,  }");
+  let current = text;
+  const service = ts.createLanguageService({
+    getScriptFileNames: () => [path],
+    getScriptVersion: () => String(current.length),
+    getScriptSnapshot: (name) => {
+      const read = name === path ? current : ts.sys.readFile(name);
+      return read === undefined
+        ? undefined
+        : ts.ScriptSnapshot.fromString(read);
+    },
+    getCurrentDirectory: () => project,
+    getCompilationSettings: () => ({
+      strict: true,
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    }),
+    getDefaultLibFileName: ts.getDefaultLibFilePath,
+    fileExists: ts.sys.fileExists,
+    readFile: ts.sys.readFile,
+    readDirectory: ts.sys.readDirectory,
+    directoryExists: ts.sys.directoryExists,
+    getDirectories: ts.sys.getDirectories,
+  });
+  const names = (info) => (info?.tags ?? []).map((tag) => tag.name);
+  const hover = service.getQuickInfoAtPosition(
+    path,
+    text.indexOf("rowStore }"),
+  );
+  current = edited;
+  const at = edited.indexOf("type RowPort, ") + "type RowPort, ".length;
+  const completions = service.getCompletionsAtPosition(path, at, {});
+  const details = service.getCompletionEntryDetails(
+    path,
+    at,
+    "rowStore",
+    {},
+    undefined,
+    {},
+    undefined,
+  );
+  return {
+    completions: (completions?.entries ?? []).map((entry) => entry.name),
+    tags: { hover: names(hover), completion: names(details) },
+  };
+}
