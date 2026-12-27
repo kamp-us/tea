@@ -277,20 +277,21 @@ const askedIn = (log: Log) =>
 /**
  * The older log's own State to carry over, without the unsupported id. It only
  * reads, and fails while a logged Msg was never applied, until its id is in
- * `decided`: you have chosen what that Msg does to the State.
+ * `decided`: you have chosen what that Msg does to the State. The older host
+ * must stay stopped, so that an id you decided on cannot come back.
  */
 const carriedFrom = (log: Log, decided: ReadonlySet<string> = new Set()) =>
   Effect.gen(function* () {
     const { records } = yield* historyOf(log);
-    const done = new Set(decided);
+    // In log order: an id can come back after its first message was settled.
+    const pending = new Map<string, Msg>();
     for (const { record } of records)
-      if (record._tag === "applied" || record._tag === "receipt")
-        done.add(record.sourceId);
-    const waiting = records.flatMap(({ record }) =>
-      record._tag === "message" && !done.has(record.id)
-        ? [{ id: record.id, msg: record.msg }]
-        : [],
-    );
+      if (record._tag === "message") pending.set(record.id, record.msg);
+      else if (record._tag === "applied" || record._tag === "receipt")
+        pending.delete(record.sourceId);
+    const waiting = [...pending]
+      .filter(([id]) => !decided.has(id))
+      .map(([id, msg]) => ({ id, msg }));
     if (waiting.length > 0)
       return yield* Effect.fail({
         _tag: "Unapplied",

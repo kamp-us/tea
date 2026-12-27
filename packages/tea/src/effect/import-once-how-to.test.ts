@@ -613,6 +613,50 @@ describe.each(
   });
 });
 
+it.each([
+  // The store takes an id again once its settlement has left the window.
+  ["an id the log settled long ago", "edit"],
+  ["an id the log never held", "fresh"],
+])("carriedFrom holds for an unapplied edit under %s", async (_, id) => {
+  const stub = stubNotebook(drafts);
+  const old = folder();
+  const options = { snapshotEvery: 2, logOf: olderLog };
+  const append = async (messageId: string, title: string) => {
+    const file = fileJournal(old);
+    const { appended } = await olderLog(file, 2).appendMessage({
+      _tag: "message",
+      id: messageId,
+      at: Date.now(),
+      msg: { _tag: "titled", title },
+    });
+    await file.close();
+    expect(appended).toBe(true);
+  };
+  await opened(old, stub, [], options);
+  await append("edit", "old");
+  const newer = Array.from(
+    { length: 10 },
+    (_, i): Msg => ({ _tag: "titled", title: `${i}` }),
+  );
+  await opened(old, stub, newer, options);
+  expect(await carry(old)).toMatchObject({ success: { title: "9" } });
+
+  await append(id, "new");
+  const was = bytes(old);
+  expect(await carry(old)).toMatchObject({
+    failure: {
+      _tag: "Unapplied",
+      waiting: [{ id, msg: { _tag: "titled", title: "new" } }],
+    },
+  });
+  // Once decided, the State is still without it.
+  expect(await carry(old, new Set([id]))).toMatchObject({
+    success: { title: "9" },
+  });
+  expect(bytes(old)).toEqual(was);
+  expect(stub.calls).toBe(0);
+});
+
 describe("startFresh writes nothing until everything is settled", () => {
   const stub = stubNotebook(drafts);
   const asked = new Set(["other", unsupportedId]);
