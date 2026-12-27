@@ -485,7 +485,7 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
   },
   {
     page: "docs/how-to/upgrade-a-logged-effect-host.md",
-    shows: regions("examples/saved-answers-effect.ts", "cell"),
+    shows: regions("examples/saved-answers-effect.ts", "identity", "cell"),
   },
   {
     page: "docs/how-to/wrap-one-tool-cell.md",

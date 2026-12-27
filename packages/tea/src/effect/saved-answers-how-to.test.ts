@@ -9,8 +9,11 @@
  * entry may do.
  */
 
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { Cause, Effect, Exit, Scope } from "effect";
 import { describe, expect, expectTypeOf, it } from "vitest";
+import { z } from "zod";
 import {
   buy,
   type HostOptions,
@@ -26,7 +29,12 @@ import {
   runProgram,
   schemas,
 } from "../../examples/saved-answers-effect";
-import { logState, logUpdates, type Store } from "../index";
+import {
+  cacheDir,
+  PKG_ROOT,
+  programDiagnostics,
+} from "../docs/in-memory-program";
+import { logLedger, logState, logUpdates, type Store } from "../index";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore, type Journal } from "../persistence";
 import { Cmd, run, type Stopped, type StoreFailed } from "./index";
@@ -87,7 +95,7 @@ function forgetful() {
   return { outside, acts };
 }
 
-const exitOf = <A, E>(effect: Effect.Effect<A, E>) =>
+const exitOf = <A, E>(effect: Effect.Effect<A, E>): Promise<Exit.Exit<A, E>> =>
   Effect.runPromise(Effect.exit(effect));
 const defectOf = <A, E>(exit: Exit.Exit<A, E>) => {
   if (Exit.isSuccess(exit)) throw new Error("expected a failure");
@@ -104,8 +112,18 @@ const historyOf = async (journal: Journal) =>
     ({ event, state }) => ({ event, state }),
   );
 
+/** The deliveries the log still owes. */
+const owedOn = async (journal: Journal) =>
+  logLedger(await eventSourcedStore(journal, schemas).readLog())
+    .surviving()
+    .map(({ effect }) => effect);
+const theDelivery = { _tag: "run_program", run: 1 };
+const asked = { sku: "tea", cents: 900 };
+
 const cadences = [
   { snapshotEvery: 1, log: "a checkpoint on every message" },
+  { snapshotEvery: 2, log: "a checkpoint on the first answer" },
+  { snapshotEvery: 3, log: "a checkpoint on the second answer" },
   { snapshotEvery: 100, log: "a long tail" },
 ];
 type AnyProgram = Program<unknown, unknown, unknown>;
@@ -212,42 +230,194 @@ describe.each(cadences)("saved answers over $log", ({ snapshotEvery }) => {
     });
   });
 
-  it("a changed tool at a saved position is refused before anything acts", async () => {
-    const { journal } = await stopped(part(1));
-    const changed: typeof buy = {
-      ...buy,
+  // Programs named "buy" that no longer ask for what the log holds.
+  const changed: { what: string; steps: typeof buy.steps; says: string }[] = [
+    {
+      what: "another tool at a saved position",
       steps: ({ sku, cents }, call) =>
         Effect.gen(function* () {
           const { receipt } = yield* call("charge", { cents });
           const { hold } = yield* call("reserve", { sku });
           return { hold, receipt };
         }),
-    };
-    const input = { sku: "tea", cents: 900 };
+      says: 'part 1 was reserve {"sku":"tea"}, not charge {"cents":900}',
+    },
+    {
+      what: "another input at a saved position",
+      steps: ({ cents }, call) =>
+        Effect.gen(function* () {
+          const { hold } = yield* call("reserve", { sku: "coffee" });
+          const { receipt } = yield* call("charge", { cents });
+          return { hold, receipt };
+        }),
+      says: 'part 1 was reserve {"sku":"tea"}, not reserve {"sku":"coffee"}',
+    },
+    {
+      what: "a success that skips the saved part",
+      steps: () => Effect.succeed({ hold: "skipped", receipt: "none" }),
+      says: "the program ended after 0 of 1 saved parts",
+    },
+    {
+      what: "a typed failure that skips the saved part",
+      steps: () => Effect.fail({ _tag: "declined" }),
+      says: "the program ended after 0 of 1 saved parts",
+    },
+  ];
+  it.each(changed)("refuses $what, and still owes the work", async ({
+    steps,
+    says,
+  }) => {
+    const { journal, tape } = await stopped(part(1));
+    const { outside, acts } = forgetful();
+    const before = structuredClone(tape);
+    const attempt = () =>
+      exitOf(runProgram({ ...buy, steps }, asked, at(journal, outside)));
+
+    expect(defectOf(await attempt())).toContain(says);
+    // tea applies the saved answer as it opens. No byte already there changes,
+    // and nothing answers or confirms the delivery.
+    expect(tape.slice(0, before.length)).toEqual(before);
+    const added = tape.slice(before.length).flatMap(({ records }) => records);
+    expect(added.map((r) => JSON.parse(r).record._tag)).toEqual(["applied"]);
+    expect(await owedOn(journal)).toEqual([theDelivery]);
+
+    // From here a refusal writes nothing at all.
+    const settled = structuredClone(tape);
+    expect(defectOf(await attempt())).toContain(says);
+    expect(tape).toEqual(settled);
+    expect(acts).toEqual([]);
+
+    // The program that wrote the log can still finish it.
+    expect(await exitOf(runProgram(buy, asked, at(journal, outside)))).toEqual(
+      Exit.succeed({ hold: "hold-tea", receipt: "paid-900" }),
+    );
+    expect(acts).toEqual(["charge"]);
+    expect(await owedOn(journal)).toEqual([]);
+  });
+
+  it.each([
+    { stop: "with part 1 saved", text: part(1), owed: [theDelivery] },
+    { stop: "with both parts saved", text: part(2), owed: [theDelivery] },
+    { stop: "completed", text: "effect_confirmed", owed: [] },
+  ])("a log $stop refuses another request and is not touched", async ({
+    text,
+    owed,
+  }) => {
+    const { journal, tape } = await stopped(text);
+    const before = structuredClone(tape);
+    const { outside, acts } = forgetful();
+    const options = at(journal, outside);
+    const plan = { plan: { id: "pro" }, months: 2 };
+    const others: Effect.Effect<unknown, unknown>[] = [
+      runProgram(buy, { ...asked, sku: "coffee" }, options),
+      runProgram(renew, plan, options),
+      runProgram(buy, asked, { ...options, runId: "another" }),
+    ];
+    for (const other of others)
+      expect(defectOf(await exitOf(other))).toContain("the log holds");
+    expect(tape).toEqual(before);
+    expect(acts).toEqual([]);
+    expect(await owedOn(journal)).toEqual(owed);
+
+    // The same request, its keys in another order and with a stray one.
+    const same = { cents: 900, extra: 1, sku: "tea" };
+    expect(await exitOf(runProgram(buy, same, options))).toEqual(
+      Exit.succeed({ hold: "hold-tea", receipt: "paid-900" }),
+    );
+  });
+
+  it("another request is refused when the start was logged and never applied", async () => {
+    const { journal } = await stopped('"_tag":"start"');
     const { outside, acts } = forgetful();
     const refused = await exitOf(
-      runProgram(changed, input, at(journal, outside)),
+      runProgram(buy, { ...asked, sku: "coffee" }, at(journal, outside)),
     );
-    expect(defectOf(refused)).toContain('part 1 was "reserve", not "charge"');
+    expect(defectOf(refused)).toContain("the log holds");
     expect(acts).toEqual([]);
-    // The delivery is still owed: the program that wrote it can finish.
-    await Effect.runPromise(runProgram(buy, input, at(journal, outside)));
+    expect(await owedOn(journal)).toEqual([theDelivery]);
+  });
+
+  /** The log as a host that kept less than today's identity wrote it. */
+  const aged = async (text: string, without: "request" | "input") => {
+    const { tape } = await stopped(text);
+    const older = (_key: string, value: unknown) => {
+      if (typeof value !== "object" || value === null) return value;
+      const { [without]: dropped, ...rest } = value as Record<string, unknown>;
+      return dropped === undefined || (without === "input" && !("part" in rest))
+        ? value
+        : rest;
+    };
+    return cut(
+      tape.map(({ stream, records }) => ({
+        stream,
+        records: records.map((r) =>
+          JSON.stringify(JSON.parse(r, older)),
+        ) as unknown as Batch,
+      })),
+      tape.length,
+    );
+  };
+
+  it.each([
+    "request",
+    "input",
+  ] as const)("a log that never recorded the %s is refused untouched, and says what to do", async (without) => {
+    for (const text of [part(1), part(2), "effect_confirmed"]) {
+      const { journal, tape } = await aged(text, without);
+      const before = structuredClone(tape);
+      const { outside, acts } = forgetful();
+      const refused = await exitOf(
+        runProgram(buy, asked, at(journal, outside)),
+      );
+      expect(defectOf(refused)).toContain(
+        `does not prove what it ran. Reconcile "r" with the receiver's records`,
+      );
+      expect(tape).toEqual(before);
+      expect(acts).toEqual([]);
+    }
+  });
+
+  it("the receiver's record of each key lets an older log carry on", async () => {
+    const { journal } = await aged(part(1), "input");
+    // Read from the receiver under "r/1/1", not from today's program.
+    const evidence: Record<number, unknown> = { 1: { sku: "tea" } };
+    type Old = { part: number; input?: unknown };
+    const proven = (a: Old) => ({ ...a, input: a.input ?? evidence[a.part] });
+    const store = eventSourcedStore(journal, {
+      ...schemas,
+      snapshotEvery,
+      message: z.preprocess(
+        (raw) => ((raw as Msg)._tag === "answered" ? proven(raw as Old) : raw),
+        schemas.message,
+      ),
+      state: z.preprocess((raw) => {
+        const s = raw as { answers?: Old[] };
+        return s.answers ? { ...s, answers: s.answers.map(proven) } : s;
+      }, schemas.state),
+    });
+    const { outside, acts } = forgetful();
+    const request = { runId: "r", program: "buy", input: asked };
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const live = yield* (yield* run(host, {
+          store,
+          interpret: { run_program: programCell(buy, store, outside, request) },
+        })).ready;
+        yield* live.idle();
+        expect(live.getState()).toMatchObject({
+          _tag: "done",
+          exit: { value: { hold: "hold-tea", receipt: "paid-900" } },
+        });
+      }).pipe(Effect.scoped),
+    );
     expect(acts).toEqual(["charge"]);
   });
 
-  it("another program's log is refused", async () => {
-    const { journal } = await stopped(part(1));
-    const { outside, acts } = forgetful();
-    const input = { plan: { id: "pro" }, months: 2 };
-    const refused = await exitOf(
-      runProgram(renew, input, at(journal, outside)),
-    );
-    expect(defectOf(refused)).toContain('the log holds "buy"');
-    expect(acts).toEqual([]);
-  });
-
   /** A log whose first attempt answered `parts` in that order and then died. */
-  const answered = async (parts: readonly number[]) => {
+  const answered = async (
+    parts: readonly number[],
+    tool: "reserve" | "charge" = "reserve",
+  ) => {
     const log = taped();
     const scope = Scope.makeUnsafe();
     let reached = () => {};
@@ -258,7 +428,8 @@ describe.each(cadences)("saved answers over $log", ({ snapshotEvery }) => {
       (n): Msg => ({
         _tag: "answered",
         part: n,
-        tool: "reserve",
+        tool,
+        input: { sku: "tea" },
         exit: { _tag: "ok", value: { hold: "h" } },
       }),
     );
@@ -277,8 +448,7 @@ describe.each(cadences)("saved answers over $log", ({ snapshotEvery }) => {
         });
         yield* live.dispatch({
           _tag: "start",
-          program: "buy",
-          input: { sku: "tea", cents: 900 },
+          request: { runId: "r", program: "buy", input: asked },
         });
         yield* Effect.promise(() => applied);
       }).pipe(Scope.provide(scope)),
@@ -307,6 +477,16 @@ describe.each(cadences)("saved answers over $log", ({ snapshotEvery }) => {
     expect(acts).toEqual([]);
   });
 
+  it("the same input saved for another tool is refused", async () => {
+    const { journal } = await answered([1], "charge");
+    const { outside, acts } = forgetful();
+    const refused = await exitOf(runProgram(buy, asked, at(journal, outside)));
+    expect(defectOf(refused)).toContain(
+      'part 1 was charge {"sku":"tea"}, not reserve {"sku":"tea"}',
+    );
+    expect(acts).toEqual([]);
+  });
+
   it("a second delivery's part 1 is not the first one's", async () => {
     const keys: string[] = [];
     const { outside, count } = receiver();
@@ -320,17 +500,16 @@ describe.each(cadences)("saved answers over $log", ({ snapshotEvery }) => {
         return outside.charge(input, key);
       },
     };
-    const start = {
-      _tag: "start",
-      program: "buy",
-      input: { sku: "tea", cents: 900 },
-    } as const;
     await Effect.runPromise(
       Effect.gen(function* () {
-        const { live } = yield* openHost(buy, at(memoryJournal(), noted));
-        yield* live.dispatch(start);
+        const { live, start } = yield* openHost(
+          buy,
+          asked,
+          at(memoryJournal(), noted),
+        );
+        yield* start;
         yield* live.idle();
-        yield* live.dispatch(start);
+        yield* start;
         yield* live.idle();
         expect(live.getState()).toMatchObject({
           run: 2,
@@ -396,8 +575,9 @@ describe.each(cadences)("saved answers over $log", ({ snapshotEvery }) => {
         yield* live.idle();
       }).pipe(Effect.scoped),
     );
-    // The Model has both either way. `kept` drops part 1 behind a checkpoint.
-    const checkpointed = snapshotEvery === 1;
+    // The Model has both either way. `kept` drops part 1 when a checkpoint
+    // lands on the second answer: messages 1, 2 and 3 are start and the two.
+    const checkpointed = 3 % snapshotEvery === 0;
     expect(seen).toEqual([
       [1, 2],
       checkpointed ? undefined : "answered",
@@ -409,9 +589,10 @@ describe.each(cadences)("saved answers over $log", ({ snapshotEvery }) => {
 
 describe("what the host refuses with no log or a bad value", () => {
   const cell = (outside: Outside) =>
-    programCell(buy, eventSourcedStore(memoryJournal(), schemas), {
+    programCell(buy, eventSourcedStore(memoryJournal(), schemas), outside, {
       runId: "r",
-      outside,
+      program: "buy",
+      input: asked,
     });
 
   it("a run with no log is refused before anything acts", async () => {
@@ -424,8 +605,7 @@ describe("what the host refuses with no log or a bad value", () => {
         })).ready;
         yield* live.dispatch({
           _tag: "start",
-          program: "buy",
-          input: { sku: "tea", cents: 900 },
+          request: { runId: "r", program: "buy", input: asked },
         });
       }).pipe(Effect.scoped),
     );
@@ -461,6 +641,48 @@ describe("what the host refuses with no log or a bad value", () => {
     expect((await historyOf(journal)).map(({ event }) => event._tag)).toEqual([
       "start",
     ]);
+  });
+});
+
+describe("the copy a reader makes", { timeout: 60_000 }, () => {
+  it("compiles under its `.mts` name, whose syntax is stricter than `.ts`", async () => {
+    const source = await readFile(
+      join(PKG_ROOT, "examples/saved-answers-effect.ts"),
+      "utf8",
+    );
+    const compile = (text: string) =>
+      programDiagnostics(
+        cacheDir("saved-answers-mts"),
+        new Map([["saved-answers.mts", text]]),
+      );
+    expect(compile(source)).toEqual([]);
+    expect(
+      compile(
+        `${source}\nexport const same = <T>(value: T) => value;\n`,
+      ).join(),
+    ).toContain("reserved in files with the .mts");
+  });
+});
+
+describe("the receiver", () => {
+  it("repeats its reply for the same key, and refuses the key for anything else", async () => {
+    const { outside, count } = receiver();
+    const first = await exitOf(outside.reserve({ sku: "tea" }, "k"));
+    expect(await exitOf(outside.reserve({ sku: "tea" }, "k"))).toEqual(first);
+    const others: Effect.Effect<unknown, unknown>[] = [
+      outside.reserve({ sku: "coffee" }, "k"),
+      outside.charge({ cents: 900 }, "k"),
+    ];
+    for (const other of others)
+      expect(defectOf(await exitOf(other))).toContain("key k was used for");
+    expect(count).toEqual({ reserve: 1, charge: 0 });
+
+    const declined = await exitOf(outside.charge({ cents: 9_000 }, "d"));
+    expect(declined).toEqual(Exit.fail({ _tag: "declined" }));
+    expect(await exitOf(outside.charge({ cents: 9_000 }, "d"))).toEqual(
+      declined,
+    );
+    expect(count).toEqual({ reserve: 1, charge: 1 });
   });
 });
 

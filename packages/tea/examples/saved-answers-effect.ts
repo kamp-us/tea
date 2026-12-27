@@ -3,6 +3,7 @@
 // The guide is docs/how-to/upgrade-a-logged-effect-host.md.
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { defineMachine, type LoggedStore, logState } from "@kampus/tea";
 import { Cmd, run } from "@kampus/tea/effect";
 import { memoryJournal } from "@kampus/tea/mem";
@@ -100,14 +101,21 @@ const exit = z.discriminatedUnion("_tag", [
   z.object({ _tag: z.literal("err"), error: z.unknown() }),
 ]);
 type Exit = z.infer<typeof exit>;
-// `tool` is the host's own note. tea keeps it and never reads it.
+// What was asked, kept beside each answer. tea stores it and never reads it.
 const answer = z.object({
   part: z.int().positive(),
   tool: z.enum(["reserve", "charge"]),
+  input: z.json(),
   exit,
 });
-const request = z.object({ program: z.string(), input: z.unknown() });
-// Which program of this log it is: 1, 2, … The host counts them in its Model.
+/** Which run this log is for. A log answers one request and no other. */
+const request = z.object({
+  runId: z.string(),
+  program: z.string(),
+  input: z.json(),
+});
+type Request = z.infer<typeof request>;
+// Which run of that request it is: 1, 2, … The host counts them in its Model.
 const runNumber = z.int().positive();
 
 export const schemas = {
@@ -116,16 +124,17 @@ export const schemas = {
     z.object({
       _tag: z.literal("working"),
       run: runNumber,
+      request,
       answers: z.array(answer),
     }),
-    z.object({ _tag: z.literal("done"), run: runNumber, exit }),
+    z.object({ _tag: z.literal("done"), run: runNumber, request, exit }),
   ]),
   message: z.discriminatedUnion("_tag", [
-    request.extend({ _tag: z.literal("start") }),
+    z.object({ _tag: z.literal("start"), request }),
     answer.extend({ _tag: z.literal("answered") }),
     z.object({ _tag: z.literal("finished"), exit }),
   ]),
-  command: request.extend({ _tag: z.literal("run_program"), run: runNumber }),
+  command: z.object({ _tag: z.literal("run_program"), run: runNumber }),
 };
 export type Model = z.infer<typeof schemas.state>;
 export type Msg = z.infer<typeof schemas.message>;
@@ -133,12 +142,12 @@ export type RunProgram = z.infer<typeof schemas.command>;
 
 const start = (
   s: Model,
-  { program, input }: Extract<Msg, { _tag: "start" }>,
+  { request }: Extract<Msg, { _tag: "start" }>,
 ): [Model, RunProgram[]] => {
   const run = s._tag === "idle" ? 1 : s.run + 1;
   return [
-    { _tag: "working", run, answers: [] },
-    [{ _tag: "run_program", run, program, input }],
+    { _tag: "working", run, request, answers: [] },
+    [{ _tag: "run_program", run }],
   ];
 };
 
@@ -148,11 +157,14 @@ export const host = defineMachine({
   update: {
     idle: { start },
     working: {
-      answered: (s, { part, tool, exit }) => [
-        { ...s, answers: [...s.answers, { part, tool, exit }] },
+      answered: (s, { part, tool, input, exit }) => [
+        { ...s, answers: [...s.answers, { part, tool, input, exit }] },
         [],
       ],
-      finished: ({ run }, { exit }) => [{ _tag: "done", run, exit }, []],
+      finished: ({ run, request }, { exit }) => [
+        { _tag: "done", run, request, exit },
+        [],
+      ],
     },
     done: { start },
   },
@@ -175,44 +187,70 @@ export interface HostOptions {
 
 const refuse = (why: string) => Effect.die(new Error(`refused: ${why}`));
 
+/** `input` as its schema reads it, in the JSON form the log keeps. */
+function canonical(schema: z.ZodType, input: unknown) {
+  return z.json().parse(schema.parse(input));
+}
+
+// #region identity
+/** The Model on the log, once it is shown to belong to `wanted`. Writes nothing. */
+const modelOf = (store: LoggedStore<Model, Msg, RunProgram>, wanted: Request) =>
+  Effect.gen(function* () {
+    const model = yield* Effect.promise(() =>
+      logState(host, store).catch((cause) => {
+        throw new Error(
+          `refused: the log does not prove what it ran. Reconcile "${wanted.runId}" with the receiver's records before you open it`,
+          { cause },
+        );
+      }),
+    );
+    if (model === null || model._tag === "idle") return null;
+    if (!isDeepStrictEqual(model.request, wanted))
+      return yield* refuse(
+        `the log holds ${JSON.stringify(model.request)}, not ${JSON.stringify(wanted)}`,
+      );
+    return model;
+  });
+// #endregion identity
+
 // #region cell
 /** The host's one handler: run `program`, saving each answer as it comes. */
 export const programCell =
   <In, Out, Err>(
     program: Program<In, Out, Err>,
     store: LoggedStore<Model, Msg, RunProgram>,
-    { runId, outside }: Pick<HostOptions, "runId" | "outside">,
+    outside: Outside,
+    request: Request,
   ) =>
   (cmd: RunProgram, ctx: unknown) =>
     Effect.gen(function* () {
       const answers = Cmd.answers<Msg>(ctx);
       if (answers === undefined)
         return yield* refuse("run_program needs a logged run");
-      if (cmd.program !== program.name)
-        return yield* refuse(`the log holds "${cmd.program}"`);
 
-      // The Model as the log has it now: every answer an earlier attempt saved
-      // is applied before a delivery is handed out again.
-      const model = yield* Effect.promise(() => logState(host, store));
+      // Every answer an earlier attempt saved is applied before a delivery is
+      // handed out again, so this Model has them all.
+      const model = yield* modelOf(store, request);
       // `finished` is applied and only its confirmation was lost.
       if (model?._tag !== "working" || model.run !== cmd.run) return;
       if (model.answers.some(({ part }, i) => part !== i + 1))
         return yield* refuse("the Model has a missing or repeated part");
 
       let parts = 0;
-      const call: Call = (tool, input) =>
+      const call: Call = (tool, raw) =>
         Effect.gen(function* () {
           const part = ++parts;
           const contract = contracts[tool];
+          const input = canonical(contract.input, raw);
           // `kept` can lose an answer a checkpoint has covered, so its
           // `undefined` is no proof the work is undone. Ask the Model too.
           const kept = yield* answers.kept(part);
           const saved =
             kept?._tag === "answered" ? kept : model.answers[part - 1];
           if (saved !== undefined) {
-            if (saved.tool !== tool)
+            if (saved.tool !== tool || !isDeepStrictEqual(saved.input, input))
               return yield* refuse(
-                `part ${part} was "${saved.tool}", not "${tool}"`,
+                `part ${part} was ${saved.tool} ${JSON.stringify(saved.input)}, not ${tool} ${JSON.stringify(input)}`,
               );
             return saved.exit._tag === "ok"
               ? contract.ok.parse(saved.exit.value)
@@ -220,10 +258,10 @@ export const programCell =
           }
           const act = outside[tool](
             contract.input.parse(input),
-            `${runId}/${cmd.run}/${part}`,
+            `${request.runId}/${cmd.run}/${part}`,
           );
           const save = (exit: Exit) =>
-            answers.save({ _tag: "answered", part, tool, exit }, part);
+            answers.save({ _tag: "answered", part, tool, input, exit }, part);
           return yield* act.pipe(
             Effect.map((value) => contract.ok.parse(value)),
             Effect.tap((value) => save({ _tag: "ok", value })),
@@ -232,37 +270,52 @@ export const programCell =
         });
 
       const finished = (exit: Exit): Msg => ({ _tag: "finished", exit });
-      return yield* program.steps(program.input.parse(cmd.input), call).pipe(
-        Effect.match({
-          onSuccess: (value) => finished({ _tag: "ok", value }),
-          onFailure: (error) => finished({ _tag: "err", error }),
-        }),
-      );
+      const end = yield* program
+        .steps(program.input.parse(request.input), call)
+        .pipe(
+          Effect.match({
+            onSuccess: (value) => finished({ _tag: "ok", value }),
+            onFailure: (error) => finished({ _tag: "err", error }),
+          }),
+        );
+      if (parts < model.answers.length)
+        return yield* refuse(
+          `the program ended after ${parts} of ${model.answers.length} saved parts`,
+        );
+      return end;
     });
 // #endregion cell
 
-/** Open the log and carry on with whatever delivery it still owes. */
+/** Open the log for one request, and carry on with a delivery it still owes. */
 export const openHost = <In, Out, Err>(
   program: Program<In, Out, Err>,
-  options: HostOptions,
+  input: In,
+  { runId, journal, outside, snapshotEvery }: HostOptions,
 ) =>
   Effect.gen(function* () {
+    const request: Request = {
+      runId,
+      program: program.name,
+      input: canonical(program.input, input),
+    };
     // Leave the type inferred: annotated as `Store<Model>` it is no log.
-    const store = eventSourcedStore(options.journal, {
-      ...schemas,
-      snapshotEvery: options.snapshotEvery,
-    });
+    const store = eventSourcedStore(journal, { ...schemas, snapshotEvery });
+    // Before `run`, which carries on with owed work as soon as it opens.
+    yield* modelOf(store, request);
     const handle = yield* run(host, {
       store,
       onError: () => {}, // `ready` and `dispatch` fail with it as well
-      interpret: { run_program: programCell(program, store, options) },
+      interpret: {
+        run_program: programCell(program, store, outside, request),
+      },
     });
-    return { live: yield* handle.ready, store };
+    const live = yield* handle.ready;
+    return { live, start: live.dispatch({ _tag: "start", request }) };
   });
 
 /**
- * Run `program` once per log. A log that already holds a run carries on with
- * the input it was started with, and a finished one gives its saved result.
+ * Run `program` once per log. The same request carries on where it stopped, or
+ * gives its saved result. Any other request is refused.
  */
 export const runProgram = <In, Out, Err>(
   program: Program<In, Out, Err>,
@@ -270,9 +323,8 @@ export const runProgram = <In, Out, Err>(
   options: HostOptions,
 ) =>
   Effect.gen(function* () {
-    const { live } = yield* openHost(program, options);
-    if (live.getState()._tag === "idle")
-      yield* live.dispatch({ _tag: "start", program: program.name, input });
+    const { live, start } = yield* openHost(program, input, options);
+    if (live.getState()._tag === "idle") yield* start;
     yield* live.idle();
     const model = live.getState();
     if (model._tag !== "done") return yield* refuse("the program did not end");
@@ -281,23 +333,37 @@ export const runProgram = <In, Out, Err>(
       : yield* Effect.fail(program.err.parse(model.exit.error));
   }).pipe(Effect.scoped);
 
-/** A receiver that records each key, so a repeated request does not act twice. */
+/**
+ * A receiver that records each key with what was asked and its reply, so a
+ * repeat does not act twice and a key cannot be reused for something else.
+ */
 export function receiver() {
   const count = { reserve: 0, charge: 0 };
-  const records = new Map<string, Effect.Effect<unknown, unknown>>();
-  const once = <A, E>(key: string, act: () => Effect.Effect<A, E>) =>
+  const records = new Map<
+    string,
+    { asked: unknown; reply: Effect.Effect<unknown, unknown> }
+  >();
+  const once = <A, E>(
+    key: string,
+    asked: { tool: Tool; input: unknown },
+    act: () => Effect.Effect<A, E>,
+  ) =>
     Effect.suspend(() => {
-      const reply = (records.get(key) as Effect.Effect<A, E>) ?? act();
-      records.set(key, reply);
-      return reply;
+      const record = records.get(key) ?? { asked, reply: act() };
+      records.set(key, record);
+      return isDeepStrictEqual(record.asked, asked)
+        ? (record.reply as Effect.Effect<A, E>)
+        : refuse(`key ${key} was used for ${JSON.stringify(record.asked)}`);
     });
   const outside: Outside = {
-    reserve: ({ sku }, key) =>
-      once(key, () => Effect.succeed({ hold: `${sku}#${++count.reserve}` })),
-    charge: ({ cents }, key) =>
-      once(key, () => {
-        const receipt = `r${++count.charge}:${cents}`;
-        return cents > 5_000
+    reserve: (input, key) =>
+      once(key, { tool: "reserve", input }, () =>
+        Effect.succeed({ hold: `${input.sku}#${++count.reserve}` }),
+      ),
+    charge: (input, key) =>
+      once(key, { tool: "charge", input }, () => {
+        const receipt = `r${++count.charge}:${input.cents}`;
+        return input.cents > 5_000
           ? Effect.fail({ _tag: "declined" as const })
           : Effect.succeed({ receipt });
       }),
