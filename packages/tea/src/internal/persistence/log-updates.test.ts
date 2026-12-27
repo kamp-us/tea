@@ -485,6 +485,82 @@ describe("logSteps: a checkpoint whose State the schema no longer accepts", () =
       );
   });
 
+  /** An older release decorated some States, and today's strict schema knows no decoration. */
+  type Decorated = Counted & { readonly decoration?: string };
+  const strict = z.strictObject({ n: z.number(), version: z.string() });
+  const decoratedAt = async (steps: readonly number[]) => {
+    const journal = memoryJournal();
+    const rt = await run(
+      defineMachine({
+        types: {
+          model: {} as Decorated,
+          msg: {} as { readonly _tag: "increment" },
+        },
+        init: (loaded) => [loaded ?? { n: 0, version: "new" }, []],
+        update: {
+          increment: (s) => {
+            const n = s.n + 1;
+            const decoration = steps.includes(n) ? { decoration: "old" } : {};
+            return [{ n, version: "new", ...decoration }, []];
+          },
+        },
+      }),
+      {
+        store: open(
+          journal,
+          strict.extend({ decoration: z.string().optional() }),
+        ),
+      },
+    ).ready;
+    for (let n = 0; n < 400; n++) await rt.dispatch({ _tag: "increment" });
+    await rt.stop();
+    return journal;
+  };
+
+  describe.each([
+    { obsolete: [], from205: 201 },
+    { obsolete: [200], from205: 101 },
+    { obsolete: [100, 200], from205: 1 },
+    { obsolete: [100, 200, 300, 400], from205: 1 },
+  ])("obsolete checkpoints at steps $obsolete", ({ obsolete, from205 }) => {
+    it.each([
+      { fromSeq: 95, toSeq: 115 },
+      { fromSeq: 190, toSeq: 210 },
+      { fromSeq: 205, toSeq: 225 },
+      { fromSeq: 301, toSeq: 321 },
+      { fromSeq: 395, toSeq: 400 },
+    ])("gives $fromSeq to $toSeq as the full fold does", async (range) => {
+      const { journal, seen } = metered(await decoratedAt(obsolete));
+      const store = open(journal, strict);
+      const whole = await store.readLog();
+      expect(whole.checkpoints).toHaveLength(4 - obsolete.length);
+      const expected = logUpdates(today, whole, range);
+      expect(expected).toHaveLength(range.toSeq - range.fromSeq + 1);
+      seen.entries = 0;
+      expect(bare(await collected(logSteps(today, store, range)))).toEqual(
+        expected,
+      );
+      // It starts at the newest usable checkpoint: two frames for each step it folds, the
+      // page it stops in, and the few it read to find the way.
+      if (range.fromSeq === 205)
+        expect(seen.entries).toBeLessThanOrEqual(2 * (226 - from205) + 20);
+    });
+
+    it("is not how a damaged checkpoint reads", async () => {
+      const store = open(
+        damaged(await decoratedAt(obsolete), (frame) => ({
+          ...frame,
+          snapshot: { protocol: 9 },
+        })),
+        strict,
+      );
+      await expect(store.readLog()).rejects.toThrow();
+      await expect(
+        collected(logSteps(today, store, { fromSeq: 190, toSeq: 210 })),
+      ).rejects.toThrow("checkpoint at frame 401");
+    });
+  });
+
   it("reports a journal that cannot be read there, and does not start earlier instead", async () => {
     const inner = await older();
     const store = open({
