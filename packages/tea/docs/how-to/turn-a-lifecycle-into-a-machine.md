@@ -122,6 +122,38 @@ the literals it returns widen (`"ended"` to `string`) and the call is refused.
 Naming the parameter, or passing every type argument
 (`defineMachine<Job, JobMsg>(…)`), avoids that.
 
+You can also type the table on its own, as `Transitions<State, Msg, Cmds>`. The
+table then names every type, so `types` goes away and `init` needs no annotation.
+Leave `Cmds` out when the table emits none. An `init` that starts no Cmd returns
+the State alone; one that does returns `[state, cmds]`:
+
+```ts
+import type { Machine, Sub, Transitions } from "@kampus/tea";
+
+type Door = { readonly _tag: "open" } | { readonly _tag: "shut" };
+type DoorMsg = { readonly _tag: "push" };
+
+const update: Transitions<Door, DoorMsg> = {
+  open: { push: () => [{ _tag: "shut" }, []] },
+  shut: {},
+};
+
+const door = defineMachine({ init: () => ({ _tag: "open" }), update });
+```
+
+Reading `door.init` always gives `[state, cmds]`. Two starts need the longer form:
+
+- **A State that is itself an array.** Return `[state, []]`. An array is read as
+  the pair, so the State alone does not compile.
+- **A call assigned to an annotated `Machine<…>`.** Annotate what `init` returns,
+  and write the annotation's Sub as `Sub<never>`, not `never`. Or drop the
+  annotation, as above, and neither is needed:
+
+```ts
+const annotated: Machine<Door, DoorMsg, never, Sub<never>, unknown> =
+  defineMachine({ init: (): Door => ({ _tag: "open" }), update });
+```
+
 Every row is required, so a new state you add later does not compile until you
 say what it accepts. To force a decision on every (state, Msg) pair while you
 review the port, annotate the table with `ExhaustiveTransitions` for that review

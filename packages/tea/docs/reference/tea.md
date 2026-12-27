@@ -803,15 +803,19 @@ function defineMachine<
   S,
   M extends { _tag: string },
   C extends Cmd,
+  const I,
   U extends Sub,
   Ctx,
-  _Sixth,
+  Subs,
 >(
   m: [S] extends [{ _tag: string }] ? Omit<Machine<NoInfer<S>, NoInfer<M>, NoInfer<C>, U, Ctx>, "init" | "update"> & {
-    init: (loaded: NoInfer<S> | null, ctx: Ctx) => NoInfer<readonly [S, readonly C[]]>;
+    init: (loaded: NoInfer<S> | null, ctx: Ctx) => I;
     update: Transitions<S, M, C>;
-  } & { readonly types?: undefined } : never,
-): Machine<S, M, C, U, Ctx>
+  } & {
+    readonly subs?: Subs;
+    readonly types?: undefined;
+  } : never,
+): Machine<S, M, C, TableSub<I, Subs, U>, Ctx>
 function defineMachine<
   S,
   M extends { _tag: string },
@@ -865,9 +869,10 @@ function defineMachine<
   TS,
   TM extends { _tag: string },
   TC extends Cmd,
+  const TI,
 >(
   m: [TS] extends [{ _tag: string }] ? Omit<Machine<NoInfer<TS>, NoInfer<TM>, NoInfer<TC>, U, Ctx>, "init" | "update"> & {
-    init: (loaded: NoInfer<TS> | null, ctx: Ctx) => NoInfer<readonly [TS, readonly TC[]]>;
+    init: (loaded: NoInfer<TS> | null, ctx: Ctx) => TI;
     update: Transitions<S, M, C>;
   } & { readonly types?: undefined } : Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
 ): Machine<S, M, C, U, Ctx>
@@ -3153,7 +3158,7 @@ type TimerSub<M> = Sub<"timer", TimerDeps<M>>
 ### `Transitions`
 
 ```ts
-type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
+type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd = never> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
 ```
 
 <a id="Transport"></a>

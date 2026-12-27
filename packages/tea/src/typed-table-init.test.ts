@@ -19,6 +19,7 @@ import {
   type Sub,
   type Transitions,
 } from "./index";
+import { run } from "./promise";
 
 type Doc =
   | { readonly _tag: "viewing"; readonly text: string }
@@ -153,6 +154,145 @@ describe("a typed table and a plain init", () => {
       "editing",
       "closed",
     ]);
+  });
+});
+
+describe("an init that returns the State alone", () => {
+  const free: Transitions<Doc, DocMsg> = {
+    viewing: { removed_remotely: () => [{ _tag: "closed" }, []] },
+    editing: {},
+    closed: {},
+  };
+  const doc = defineMachine({
+    init: () => ({ _tag: "viewing", text: "hello" }),
+    update: free,
+  });
+  const removed: DocMsg = { _tag: "removed_remotely" };
+
+  it("infers a machine with no Cmd and no Sub", () => {
+    expectTypeOf(doc).toEqualTypeOf<
+      Machine<Doc, DocMsg, never, Sub<never>, unknown>
+    >();
+  });
+
+  it("runs with nothing to hand over, and replays", async () => {
+    expect(doc.init(null, {})).toEqual([
+      { _tag: "viewing", text: "hello" },
+      [],
+    ]);
+    expect(replay(doc, { ctx: {}, msgs: [removed] }).state).toEqual({
+      _tag: "closed",
+    });
+    const running = await run(doc, {}).ready;
+    await running.dispatch(removed);
+    expect(running.getState()).toEqual({ _tag: "closed" });
+    await running.stop();
+  });
+
+  it("takes a loaded state, a ctx, and a table that emits Cmds", () => {
+    const restored = defineMachine({
+      init: (loaded) => loaded ?? { _tag: "closed" },
+      update: loading,
+    });
+    expectTypeOf(restored).toEqualTypeOf<
+      Machine<Doc, DocMsg, Load, Sub<never>, unknown>
+    >();
+    const seeded = defineMachine({
+      init: (_loaded, ctx: { readonly text: string }) => ({
+        _tag: "viewing",
+        text: ctx.text,
+      }),
+      update: free,
+    });
+    expect(seeded.init(null, { text: "a" })[0]).toEqual({
+      _tag: "viewing",
+      text: "a",
+    });
+  });
+
+  it("still asks for a handler when the machine has a Sub", () => {
+    type Tick = Sub<"tick", { readonly ms: number }>;
+    const subs: NonNullable<
+      Machine<Doc, DocMsg, never, Tick, unknown>["subs"]
+    > = [{ _tag: "tick", deps: () => ({ ms: 1 }) }];
+    const ticking = defineMachine({
+      init: () => ({ _tag: "closed" }),
+      update: free,
+      subs,
+    });
+    // @ts-expect-error — `subscribe` is missing.
+    const start = () => run(ticking, {});
+    void start;
+    expect(ticking.subs).toBe(subs);
+  });
+
+  it("wraps init once, and does not call it", () => {
+    const init = vi.fn((): Doc => ({ _tag: "closed" }));
+    const once = defineMachine({ init, update: free });
+    const paired = once.init;
+    expect(init).not.toHaveBeenCalled();
+    expect(defineMachine({ ...once, update: free }).init).toBe(paired);
+    expect(defineMachine(Object.freeze(once) as never)).toBe(once);
+    expect(once.init).toBe(paired);
+    paired(null, {});
+    expect(init).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands back the author's own pair, and a flat machine's own init", () => {
+    const pair: readonly [Doc, readonly never[]] = [{ _tag: "closed" }, []];
+    const paired = defineMachine({ init: () => pair, update: free });
+    expect(paired.init(null, {})).toBe(pair);
+    const init = (): readonly [{ n: number }, readonly never[]] => [
+      { n: 0 },
+      [],
+    ];
+    const flat: Reducer<{ n: number }, DocMsg, never> = {
+      edit: (s) => [s, []],
+      removed_remotely: (s) => [s, []],
+    };
+    expect(defineMachine({ init, update: flat }).init).toBe(init);
+  });
+
+  it.each([
+    undefined,
+    null,
+    5,
+    {},
+    Promise.resolve({ _tag: "closed" }),
+  ])("does not pass %s off as a State", (bad) => {
+    const m = defineMachine({ init: () => bad, update: free } as never) as {
+      init: (loaded: null, ctx: object) => unknown;
+    };
+    expect(m.init(null, {})).toBe(bad);
+  });
+
+  it("takes a State that is an array only as the pair", () => {
+    type Row = readonly number[] & { readonly _tag: "row" };
+    const row: Row = Object.assign([1, 2], { _tag: "row" as const });
+    const rows: Transitions<Row, DocMsg> = { row: {} };
+    const m = defineMachine({ init: () => [row, []], update: rows });
+    expect(m.init(null, {})[0]).toBe(row);
+    const alone = () =>
+      // @ts-expect-error — an array is read as the pair.
+      defineMachine({ init: () => row, update: rows });
+    void alone;
+  });
+
+  it("fits an annotated Machine as the docs say", () => {
+    const annotated: Machine<
+      Doc,
+      DocMsg,
+      Cmd<never>,
+      Sub<never>,
+      unknown
+    > = defineMachine({ init: (): Doc => ({ _tag: "closed" }), update: free });
+    const later: Machine<Doc, DocMsg, never, Sub<never>, unknown> = doc;
+    // The pair still fits an annotation whose Sub is `never`.
+    const pair: Machine<Doc, DocMsg, never, never, unknown> = defineMachine({
+      init: () => [{ _tag: "closed" }, []],
+      update: free,
+    });
+    for (const m of [annotated, later, pair]) expect(m.update).toBe(free);
   });
 });
 
@@ -348,6 +488,25 @@ describe("a wrong init is refused at the wrong value", () => {
     }
   });
 
+  it.each([
+    ["a phase", `{ _tag: "viewng", text: "" }`, `_tag: "viewng"`],
+    ["a field", `{ _tag: "viewing", text: 5 }`, `text: 5`],
+  ])("%s of a State returned alone, at the wrong value", (_name, state, at) => {
+    const [first] = refusals(call(`(${state})`));
+    expect(first?.at.startsWith(at)).toBe(true);
+  });
+
+  it.each([
+    "<Doc, DocMsg, Load>",
+    "<Doc, DocMsg, Load, never>",
+    "<Doc, DocMsg, Load, never, unknown>",
+  ])("reads defineMachine%s as it always has", (args) => {
+    const found = refusals(
+      `export const m = defineMachine${args}({ init: () => ({ _tag: "closed" }), update });`,
+    );
+    expect(found).not.toEqual([]);
+  });
+
   it("leaves the table's own refusals on the table", () => {
     const table = (rows: string): string =>
       `export const t: Transitions<Doc, DocMsg, Load> = ${rows};`;
@@ -482,6 +641,14 @@ describe("in an editor", () => {
         `${made}\nconst [s] = m.init(null, {}); if (s._tag === "editing") ‸s;`,
       ),
     ).toBe(`const s: { readonly _tag: "editing"; readonly draft: string; }`);
+  });
+
+  it("offers the starting phases for a State returned alone", () => {
+    expect(offered(call(`({ _tag: "‸" })`))).toEqual([
+      "viewing",
+      "editing",
+      "closed",
+    ]);
   });
 
   // A call that does not compile yet takes its completions from the first
