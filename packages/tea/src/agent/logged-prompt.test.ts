@@ -12,7 +12,7 @@
  *     the State after the step is applied to it, so the model is asked what it was asked;
  *   - the log's size grows with the turns, not with their square;
  *   - a log written before this change, with its prompts in it, still wakes and runs its call;
- *   - a call the State no longer waits on is not made again.
+ *   - a call the State no longer waits on is not made again, whichever released writer logged it.
  */
 import { cpSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +26,11 @@ import { fileJournal } from "../node";
 import { eventSourcedStore } from "../persistence";
 import { run } from "../promise";
 import { type AnyCmdDef, cmdContractOver } from "../pure/core";
+import {
+  expectOwedCallKept,
+  releasedLogs,
+  wiredFor,
+} from "./fixtures/released-writer-wake";
 import {
   type AgentMessage,
   type AgentTurn,
@@ -63,6 +68,7 @@ type Running = {
   idle(): Promise<unknown>;
   stop(): Promise<unknown>;
 };
+type Brain = (...args: unknown[]) => unknown;
 type Wiring = { readonly machine: { readonly cmds?: readonly AnyCmdDef[] } };
 
 /** Run a wired agent, over `store` when it has one. */
@@ -367,5 +373,32 @@ describe("a call the State no longer waits on", () => {
     await woken.stop();
     expect(asked).toBe(0);
     expect(logLedger(await store.readLog()).surviving()).toEqual([]);
+  });
+});
+
+// The same cases on the Effect engine are in `src/effect/logged-prompt.test.ts`.
+describe("a call owed by a released writer's log, on the Promise engine", () => {
+  it.each(
+    releasedLogs,
+  )("$writer ($prompt prompt), $tail, $stand", async (log) => {
+    await expectOwedCallKept(log, async ({ store, onError, handed }) => {
+      const wired = wiredFor();
+      const rt = await start(
+        {
+          ...wired,
+          interpret: {
+            ...wired.interpret,
+            resilient_run: (...args: Parameters<Brain>) => {
+              handed.push(args[0]);
+              return (wired.interpret.resilient_run as Brain)(...args);
+            },
+          },
+        } as Wiring,
+        store,
+        onError,
+      );
+      await rt.idle();
+      await rt.stop();
+    });
   });
 });

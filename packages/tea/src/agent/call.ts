@@ -159,6 +159,14 @@ function withoutPayload<C extends { readonly input: LlmCall<string> }>(
   return { ...cmd, input: { ...cmd.input, payload: null } };
 }
 
+/** How a run reads an owed call's request back from the State it holds. */
+interface RequestSource<P extends string> {
+  /** Whether the State is waiting on the call `id`. */
+  readonly awaits: (state: unknown, id: string) => boolean;
+  /** The request the State builds for the call it is waiting on. */
+  readonly requestOf: (state: unknown) => LlmCall<P>;
+}
+
 /**
  * The run Cmd's definition: "run the model call for `key` with `input`". It is
  * `Cmd.define`d, so the handler returns an outcome and the engine mints
@@ -166,20 +174,18 @@ function withoutPayload<C extends { readonly input: LlmCall<string> }>(
  * drops the prompt from the Cmd the settle Msg carries: the request is already
  * built from the State, and a log holds it once (#354).
  *
- * `requestOf` makes the log hold the owed Cmd the same way (ADR 0050): the log
+ * `source` makes the log hold the owed Cmd the same way (ADR 0050): the log
  * keeps the Cmd without its prompt, and a run hands the handler the Cmd with the
- * request `requestOf` builds from the State, or no Cmd at all when `requestOf`
- * answers `null` because the State is no longer waiting on that call. A Cmd
- * written with its prompt (an older log) is handed out as written. Without
- * `requestOf` the log keeps the Cmd whole.
+ * request `source.requestOf` builds from the State, or no Cmd at all when the
+ * State is no longer waiting on that call (`source.awaits`). A Cmd written with
+ * its prompt (an older log) passes the same check and is then handed out exactly
+ * as written, never rebuilt. Without `source` the log keeps the Cmd whole.
  *
  * `id` is the call's {@link callIdOf}. The agent always sets it and the settle
  * keeps it. The machine drops a settle whose Cmd lacks an id, which can occur
  * in hand-built Msgs or older logs.
  */
-function runCmdDef<P extends string, R>(
-  requestOf?: (state: unknown, id: string | undefined) => LlmCall<P> | null,
-) {
+function runCmdDef<P extends string, R>(source?: RequestSource<P>) {
   return Cmd.define(MsgType.ResilientRun, {
     input: unchecked<{
       readonly key: string;
@@ -190,11 +196,14 @@ function runCmdDef<P extends string, R>(
     err: ["port_rejected", "deadline_exceeded"],
     settledCmd: (cmd) => withoutPayload(cmd),
     loggedCmd: {
-      keep: (cmd) => (requestOf === undefined ? cmd : withoutPayload(cmd)),
+      keep: (cmd) => (source === undefined ? cmd : withoutPayload(cmd)),
       restore: (kept, state) => {
-        if (requestOf === undefined || kept.input.payload !== null) return kept;
-        const input = requestOf(state, kept.id);
-        return input === null ? null : { ...kept, input };
+        if (source === undefined) return kept;
+        const whole = kept.input.payload !== null;
+        // A log older than call ids: there is no identity to check it by.
+        if (kept.id === undefined) return whole ? kept : null;
+        if (!source.awaits(state, kept.id)) return null;
+        return whole ? kept : { ...kept, input: source.requestOf(state) };
       },
     },
   });
@@ -235,14 +244,12 @@ export const brainRun = runCmdDef<"act", LlmOk<"act", BrainOutputs>>();
 
 /**
  * {@link brainRun} for an agent whose State holds what the prompt is built from:
- * a durable log keeps its owed brain Cmds without the prompt, and `requestOf`
- * builds the request again from the State when the run hands the Cmd out.
- * `requestOf(state, id)` answers `null` unless the State is waiting on the call
- * `id`.
+ * a durable log keeps its owed brain Cmds without the prompt, and `source` says
+ * whether the State still waits on an owed call and builds its request again
+ * when the run hands the Cmd out.
  */
-export const brainRunFrom = (
-  requestOf: (state: unknown, id: string | undefined) => LlmCall<"act"> | null,
-) => runCmdDef<"act", LlmOk<"act", BrainOutputs>>(requestOf);
+export const brainRunFrom = (source: RequestSource<"act">) =>
+  runCmdDef<"act", LlmOk<"act", BrainOutputs>>(source);
 
 /**
  * Read a settled failure as the typed {@link LlmErr}: the call's key and purpose

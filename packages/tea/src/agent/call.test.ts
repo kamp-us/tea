@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { cmdContractOver } from "../pure/core";
-import { brainRun, errOf, type LlmCall, type LlmFailMsg } from "./call";
+import {
+  brainRun,
+  brainRunFrom,
+  errOf,
+  type LlmCall,
+  type LlmFailMsg,
+} from "./call";
 
 // ---------------------------------------------------------------------------
 // The brain call's typed failure and its run Cmd. The slice that tracks the call
@@ -87,5 +93,22 @@ describe("the run Cmd", () => {
         cmd: { ...issued, input: { ...issued.input, payload: null } },
       }),
     ).toThrow("Answer Cmd mismatch");
+  });
+
+  it("hands a logged full prompt out as written, without rebuilding it, only while its call is awaited", () => {
+    const { logged } = cmdContractOver(
+      [
+        brainRunFrom({
+          awaits: (state, id) => state === id,
+          requestOf: () => {
+            throw new Error("a prompt that was logged is not rebuilt");
+          },
+        }),
+      ],
+      () => 0,
+    );
+    const full = { _tag: "resilient_run", key: "act", id: "a", input: call };
+    expect(logged.restore(full, "a")).toBe(full);
+    expect(logged.restore(full, "b")).toBeNull();
   });
 });
