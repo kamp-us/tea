@@ -306,8 +306,12 @@ then confirms the delivery without running it; right after the step that issued 
 `null` means `restore` is not the inverse of `keep`, and the run reports a failed delivery
 (the dispatch rejects, the delivery stays owed) instead of dropping the work. In development
 each step checks that `restore(keep(cmd), State)` is `cmd` and refuses it before it is
-logged. A Cmd an older log wrote whole is handed out
-as it was written. `defineAgent` uses it for the model call, whose prompt is the
+logged. A Cmd an older log wrote whole is handed out as its `restore` says. `defineAgent`
+hands a model call logged with its whole prompt out as it was written, only while the run
+still awaits it. One logged without a call id, as 0.40.1 did, refuses the wake with
+`StoreRefusedError`: the log is unchanged and the call stays owed
+([ADR 0050](https://github.com/kamp-us/tea/blob/main/.decisions/0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md#amendments)).
+`defineAgent` uses `loggedCmd` for the model call, whose prompt is the
 conversation: the log holds the conversation as its messages, and in each checkpoint, not in
 every call. Your `command` schema must accept the kept form, which for the model call has
 `payload: null`. `readLog()` and `logLedger()` return Cmds as the log holds them, kept;
