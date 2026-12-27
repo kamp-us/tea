@@ -528,6 +528,73 @@ describe("a machine's type says what it uses", () => {
     expect(refused).toHaveLength(2);
   });
 
+  it("reads a conditional start as the phases it is written with", async () => {
+    // TypeScript adds `text?: undefined` to the closed branch of each of these.
+    const paired = defineMachine({
+      init: (loaded) => [
+        loaded ? { _tag: "viewing", text: "again" } : { _tag: "closed" },
+        [{ _tag: "load", id: "D", from: "cache" }],
+      ],
+      update: loading,
+    });
+    const quietPair = defineMachine({
+      init: (loaded) => [
+        loaded ? { _tag: "viewing", text: "again" } : { _tag: "closed" },
+        [],
+      ],
+      update: loading,
+    });
+    const alone = defineMachine({
+      init: (loaded) =>
+        loaded ? { _tag: "viewing", text: "again" } : { _tag: "closed" },
+      update: loading,
+    });
+    for (const m of [paired, quietPair, alone]) {
+      expectTypeOf(m).toEqualTypeOf<
+        Machine<Doc, DocMsg, Load, Sub<never>, unknown>
+      >();
+      const running = await run(m, { interpret }).ready;
+      expect(running.getState()).toEqual({ _tag: "closed" });
+      await running.stop();
+    }
+    const listening = defineMachine({
+      init: (loaded) => [
+        loaded ? { _tag: "viewing", text: "again" } : { _tag: "closed" },
+        [],
+      ],
+      update: loading,
+      subs: [{ _tag: "tick", deps: () => ({ ms: 1 }) }],
+    });
+    // @ts-expect-error — it lists a Sub, so `subscribe` is missing.
+    const start = () => run(listening, { interpret });
+    void start;
+  });
+
+  it("wants a table and an annotated init to say no Cmd the same way", () => {
+    const marked = (): readonly [Doc, readonly Cmd<never>[]] => [
+      { _tag: "closed" },
+      [],
+    ];
+    const none = (): readonly [Doc, readonly never[]] => [
+      { _tag: "closed" },
+      [],
+    ];
+    const markedTable: Transitions<Doc, DocMsg, Cmd<never>> = {
+      viewing: {},
+      editing: {},
+      closed: {},
+    };
+    // @ts-expect-error — `never` on the table, `Cmd<never>` on `init`.
+    const mixed = () => defineMachine({ init: marked, update: free });
+    void mixed;
+    const aligned = [
+      defineMachine({ init: none, update: free }),
+      defineMachine({ init: marked, update: markedTable }),
+      defineMachine({ init: () => [{ _tag: "closed" }, []], update: free }),
+    ];
+    expect(aligned).toHaveLength(3);
+  });
+
   it("needs a slot declared wide to hold a machine with subs", () => {
     let slot = quiet;
     // @ts-expect-error — `slot` holds a machine with no Sub.
@@ -729,10 +796,17 @@ void defineMachine;
 `;
 
 /** Each diagnostic: the source from where it starts to the end of the line, and its last line. */
-const refusals = (body: string): { at: string; says: string }[] => {
+const refusals = (
+  body: string,
+  overrides?: ts.CompilerOptions,
+): { at: string; says: string }[] => {
   const text = PRELUDE + body;
-  const program = inMemoryProgram(dir, new Map([[file, text]]));
-  return ts.getPreEmitDiagnostics(program).map((d) => ({
+  const program = inMemoryProgram(dir, new Map([[file, text]]), overrides);
+  // The caller's file only: tea's own source is not written for every option a
+  // consumer may turn on, and a consumer reads its declarations.
+  const caller = program.getSourceFile(file);
+  if (caller === undefined) throw new Error(`${file} is not in the program`);
+  return ts.getPreEmitDiagnostics(program, caller).map((d) => ({
     at: text.slice(d.start ?? 0).split("\n")[0] ?? "",
     says: (
       ts
@@ -821,6 +895,36 @@ type Door = { readonly _tag: "open"; readonly note?: string } | { readonly _tag:
 declare const door: Transitions<Door, DocMsg>;
 export const m = defineMachine({ init: () => ${start}, update: door });`);
     expect(first?.at.startsWith("noet")).toBe(true);
+  });
+
+  it.each([
+    [`loaded ? { _tag: "open", noet: "x" } : { _tag: "shut" }`],
+    [`loaded ?? { _tag: "open", noet: "x" }`],
+    [`{ _tag: "shut", noet: undefined }`],
+  ])("a misspelled property in a State returned alone from %s", (start) => {
+    const found = refusals(`
+type Door = { readonly _tag: "open"; readonly note?: string } | { readonly _tag: "shut" };
+declare const door: Transitions<Door, DocMsg>;
+export const m = defineMachine({ init: (loaded) => (${start}), update: door });`);
+    expect(found).not.toEqual([]);
+  });
+
+  // The optional property TypeScript adds to a branch has another type under
+  // `exactOptionalPropertyTypes`, which a consumer may turn on.
+  it.each([
+    true,
+    false,
+  ])("nothing in a conditional start, exactOptionalPropertyTypes %s", (exactOptionalPropertyTypes) => {
+    const found = refusals(
+      `import { run } from "@kampus/tea/promise";
+const m = defineMachine({
+  init: (loaded) => [loaded ? { _tag: "viewing", text: "again" } : { _tag: "closed" }, []],
+  update,
+});
+export const start = () => run(m, { interpret: { load: async () => [] } });`,
+      { exactOptionalPropertyTypes },
+    );
+    expect(found).toEqual([]);
   });
 
   // TypeScript looks inside a returned expression and not inside a block body.
