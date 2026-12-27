@@ -202,13 +202,7 @@ async function call(
 // #endregion per-call
 
 // #region external-work
-import {
-  Cmd,
-  type DeliveryId,
-  deliveryIdOf,
-  logLedger,
-  owed,
-} from "../../index";
+import { Cmd, type DeliveryId, deliveryIdOf, logOwed, owed } from "../../index";
 
 const externalJobInput = z.object({ key: z.string() });
 const externalJob = Cmd.define("external_job", {
@@ -229,7 +223,7 @@ function handOff(
     return owed();
   };
 }
-// After dispatch and stop: logLedger(await store.readLog()).surviving()
+// After dispatch and stop: await logOwed(store)
 // #endregion external-work
 
 // #region old-agent-log
@@ -448,7 +442,7 @@ describe("docs/how-to/make-durable.md — it runs", () => {
         if (call === 0) await rt.dispatch({ _tag: "submit", key: "report-7" });
         await rt.stop();
         expect(rt.getState().settled).toEqual([]);
-        expect(logLedger(await store.readLog()).surviving()).toEqual([
+        expect(await logOwed(store)).toEqual([
           { id: handed[0]?.id, effect: externalJob({ key: "report-7" }) },
         ]);
       } finally {
@@ -481,7 +475,7 @@ describe("docs/how-to/make-durable.md — it runs", () => {
       });
       // This admission is also the receipt, so there is no separate confirmation.
       await rt.stop();
-      const stillOwed = logLedger(await store.readLog()).surviving();
+      const stillOwed = await logOwed(store);
       // #endregion external-answer
       expect(stillOwed).toEqual([]);
       expect(rt.getState().settled).toEqual(["report-ready"]);

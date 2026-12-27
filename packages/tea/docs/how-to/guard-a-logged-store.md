@@ -82,7 +82,10 @@ can still move between your check and the append.
 It runs once for each operation, whatever answers it:
 
 - a read from memory, such as `Cmd.answers(ctx).kept(1)` in a warm Effect cell;
-- a read of the journal: a boot, `readLog()` and `logState(machine, store)`;
+- a read of the journal: a boot, `readLog()`, `logState(machine, store)`, `logOwed(store)`,
+  `logStepCount(store)` and `logBirth(store)`;
+- each part of a `logSteps` read: finding its start, each page, and a check before each step
+  already in memory. Nothing is held while you use a step;
 - a write, and `checkpoint()`;
 - a save the log already keeps: an answer part saved again, or a caller `id` sent again.
   The owner's repeat shares the first save and writes nothing. A host that lost the lease

@@ -40,8 +40,10 @@ import {
   type DurableView,
   durableView,
   durableViewOf,
+  durableWindow,
   logStream,
   type ViewCapable,
+  type WindowCapable,
 } from "./durable-log/format";
 import { decide, type Operation, response } from "./durable-log/operations";
 import {
@@ -65,15 +67,19 @@ import {
   type Result,
   refusalMessage,
 } from "./durable-log/refusals";
+import { logWindowOf } from "./durable-log/window";
 
 type Recovery = "anchored" | "full";
 
 /**
  * A host's own function around each operation of an `eventSourcedStore`: check a lease, open
  * a transaction, retry. It is called once per operation, whether the store answers from memory
- * (`Cmd.answers(ctx).kept`), reads the journal (`logState`, `readLog`), writes, or repeats a
- * save the log already keeps. Call `operation` and return its result.
+ * (`Cmd.answers(ctx).kept`), reads the journal (`logState`, `logOwed`, `logStepCount`,
+ * `logBirth`, `readLog`), writes, or repeats a save the log already keeps. Call `operation` and
+ * return its result.
  *
+ * - `logSteps` is many operations: one finds its start, one reads each page, and one that reads
+ *   nothing comes before each step already in memory. None is held while a step is in use.
  * - What it throws reaches the caller as thrown, or as the `cause` of the engine's error. A
  *   throw before `operation` is called does no storage work.
  * - `operation` may be called again after it fails, to retry a write whose reply was lost.
@@ -243,6 +249,9 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     tail = next.catch(() => {});
     return next;
   };
+  /** A read that never touches the writer's view: guarded in its slot, and free without a guard. */
+  const inspect = <T>(use: () => Promise<T>): Promise<T> =>
+    guard === undefined ? use() : serial(use);
   let loaded = false;
 
   const requireValue = <T>(result: Result<T>): T => {
@@ -739,13 +748,12 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     ),
     // Inspect in a fresh anchored view without invalidating the writer's fence.
     // The guard runs once, here, and in the writer's slot, so it never overlaps itself.
-    recoverCurrent: () => {
-      const fresh = () =>
+    recoverCurrent: () =>
+      inspect(() =>
         createLogStore(journal, { ...options, guard: undefined }).store[
           durableView
-        ].recover();
-      return guard === undefined ? fresh() : serial(fresh);
-    },
+        ].recover(),
+      ),
     ...(guard === undefined
       ? {}
       : {
@@ -773,8 +781,11 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       timers: projection.timers,
     };
   };
-  const store: LoggedStore<S, M, C> & ViewCapable<S, M, C> = {
+  const store: LoggedStore<S, M, C> &
+    ViewCapable<S, M, C> &
+    WindowCapable<S, M, C> = {
     [durableView]: view,
+    [durableWindow]: logWindowOf(journal, key, options, inspect),
     logged: true,
     async load() {
       throw new Error(notHeld);

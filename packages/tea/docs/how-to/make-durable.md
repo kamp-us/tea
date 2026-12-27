@@ -534,6 +534,63 @@ per step, using the decoded State at each checkpoint and the current reducer bet
 checkpoints. Each row contains its Msg, the State after it, and the Cmds the log recorded for it (what
 the run asked for then, not what `update` would ask for now).
 
+`readLog()` holds the whole log, so it does not suit a log that has grown past what the
+process can hold. `logSteps(machine, store, { fromSeq, toSeq })` gives the same rows one at a
+time from the store's journal. It starts at the newest checkpoint at or before `fromSeq` whose
+State your schema accepts, else at the birth, and stops after `toSeq`. Over a journal with
+`ranged: true`, as tea's own are, it holds the State it is folding, a page of four frames and
+the messages admitted and not yet applied. Any other journal answers each page with the whole
+rest of the log. The store also keeps two numbers for each frame it read to find a checkpoint,
+for as long as you keep the store, and the first read of an early step can visit every later
+checkpoint. `logSteps` needs an intact journal that holds a valid log written by 0.42 or later.
+Of the frames it reads, it checks only that each decodes, follows the one before it and names
+its own message in a checkpoint, and that the checkpoint it starts at agrees with itself. It
+does not verify what a record says, so a forged one can misnumber later steps, and it says
+nothing about the frames it did not read. Each row also carries `messageBytes` and `bytes`,
+the UTF-8 bytes the journal holds for the step's message and for the step (its message and the
+commit that applied it). `logStepCount(store)` says how many steps the log has applied, from
+the newest checkpoint on, and `logBirth(store)` gives the State the log was born with, the
+provenance its birth recorded and the bytes its frame holds, from the first frame alone. A store
+that is not `eventSourcedStore` refuses `logSteps` and `logBirth`.
+
+A store with a [`guard`](./guard-a-logged-store.md) asks it before any of these reads the
+journal, once for the whole read. `logSteps` asks before every step it gives, one already in
+memory included, and holds nothing while you use a step, so the store's other operations go on.
+
+### List what a run still owes
+
+`logOwed(store)` gives the deliveries the log still owes, and starts no handler:
+
+```ts
+import { type LoggedStore, logOwed } from "@kampus/tea";
+
+type ExportJob = { readonly _tag: "export_report"; readonly report: string };
+
+/** The reports the log holds no answer for, oldest first. It starts no handler. */
+async function openReports<S, M extends { _tag: string }>(
+  store: LoggedStore<S, M, ExportJob>,
+) {
+  const waiting = await logOwed(store); // readonly OwedEffect<ExportJob>[]
+  return waiting.map(({ id, effect }) => ({ id, report: effect.report }));
+}
+```
+
+Each entry holds the delivery's `id` and its Cmd under `effect`. Pass the store, not its log:
+`logOwed(await store.readLog())` does not compile, and a log you already hold goes to
+`logLedger(log).surviving()`, which gives the same entries in the same order. In 0.44 and
+earlier, which have no `logOwed`, use `logLedger(await store.readLog()).surviving()`; it reads
+the whole log.
+
+`logOwed` reads the newest checkpoint and the frames after it, as `logStepCount` does. Both read
+the whole log before a run's first checkpoint, when the newest one cannot be used even if an
+older one could be, and for a store you wrote yourself.
+
+`effect` is the Cmd as the log stores it, so one whose def has a `loggedCmd` lacks what `keep`
+left out; a wake hands its handler the whole one. An entry says only that the log holds no
+confirmation. The outside work may have finished and its answer been lost, and the stored Cmd
+does not say what the other side received. Do not send it again on this evidence: ask the
+external owner about its `id`.
+
 ## 6. Hand long work to an external owner
 
 Use the [executable handler recipe](https://github.com/kamp-us/tea/blob/main/packages/tea/src/docs/how-to/make-durable.test.ts)
@@ -542,16 +599,14 @@ Use the [executable handler recipe](https://github.com/kamp-us/tea/blob/main/pac
 1. Read `deliveryIdOf(ctx)` in the handler. Send that id and the Cmd to the
    external queue, await its bounded durable acknowledgement, and return `owed()`.
 2. Await dispatch and `stop()`, then read
-   `logLedger(await store.readLog()).surviving()` for the still-owed Cmds and ids.
-   `readLog()` reads the whole journal, O(history), so a host that calls it on every
-   request pays that on every request; a bounded accessor for owed work is planned.
+   [`logOwed(store)`](#list-what-a-run-still-owes) for the still-owed Cmds and ids.
    Close the journal; this invocation has ended without producing a result Msg.
 3. On a later activation, the handler receives each surviving Cmd with the same
    id. The external receiver uses that id to ignore an already accepted handoff.
 4. In the call that receives the worker's reply, use that Cmd's `ok(cmd, value, at)`
    or `err(cmd, declaredError, at)` builder. Dispatch the built Msg with
    `{ answerTo: id }`. Do not combine `answerTo` with a caller `id`.
-5. Await dispatch and `stop()`, read the surviving ledger, and close the journal.
+5. Await dispatch and `stop()`, read `logOwed(store)` again, and close the journal.
    The answer's admission also confirms the delivery in one write. A wake after
    admission replays an unfinished answer and never re-hands that Cmd.
 

@@ -85,6 +85,9 @@ carry `@experimental`. The conformance runner uses `fast-check`; its Vitest
 wrapper `describeJournalConformance` stays internal. `doJournal` and `convertDoLog`
 on `./do` carry it too, and `convertDoLog` is temporary: a later release removes it.
 
+`logOwed`, `logSteps` with its row type `StoredLogUpdate`, `logBirth` and `logStepCount`, which
+read a stored log without waking its run, carry `@experimental` on the `stable` root import.
+
 ## Why not one flat promise
 
 Flattening every subpath to a single promise costs three things.
