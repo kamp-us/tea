@@ -1,7 +1,7 @@
 /**
  * An Effect host that imports two notes into a notebook, loses the log's
- * acknowledgement, and recovers without importing them again. The guide beside
- * this file, `import-once-with-a-saved-answer.md`, says how to run it.
+ * acknowledgement, and recovers without importing them again. The guide,
+ * `docs/how-to/import-once-with-a-saved-answer.md`, says how to run it.
  *
  * Everything is local: a stub notebook and file journals in a temporary folder.
  */
@@ -22,7 +22,7 @@ import {
   logState,
   logUpdates,
 } from "@kampus/tea";
-import { Cmd, run, StoreFailed } from "@kampus/tea/effect";
+import { Cmd, run } from "@kampus/tea/effect";
 import { fileJournal } from "@kampus/tea/node";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { Context, Effect, Result } from "effect";
@@ -90,10 +90,13 @@ const put = (s: State, importId: string, next: Import): State => ({
   imports: { ...s.imports, [importId]: next },
 });
 
-const notebookMachine = (importTag: Command["_tag"]) =>
+const notebookMachine = (
+  importTag: Command["_tag"],
+  start: State = { title: "", imports: {} },
+) =>
   defineMachine({
     types: { model: {} as State, msg: {} as Msg, cmd: {} as Command },
-    init: (loaded) => [loaded ?? { title: "", imports: {} }, []],
+    init: (loaded) => [loaded ?? start, []],
     update: {
       // Only a new import or a rejected one starts work.
       import_requested: (s, { importId, sources }) => {
@@ -215,13 +218,6 @@ const open = (
   cellsOf = cells,
 ) =>
   Effect.gen(function* () {
-    // An older checkpoint can have dropped an unsupported id already. Only the
-    // whole log shows it, so read that before any delivery runs. Delete this
-    // once every log you keep has opened with it.
-    yield* Effect.tryPromise({
-      try: () => log.readLog(),
-      catch: (cause) => new StoreFailed({ operation: "load", cause }),
-    });
     let waking = true;
     const booting = yield* run(on, {
       store: log,
@@ -246,41 +242,58 @@ const send = (runtime: Effect.Success<ReturnType<typeof open>>, msg: Msg) =>
   });
 // #endregion open
 
-// #region repair
-/**
- * Read one damaged log's unsupported import as `id`, with the outcome you found
- * in the notebook. Nothing stored is rewritten.
- */
-const repairedLog = (
-  journal: Journal,
-  snapshotEvery: number,
-  id: string,
-  outcome: Import,
-) => {
-  type Fields = Record<string, unknown>;
-  const rename = (raw: unknown) =>
-    (raw as Fields | null)?.importId === unsupportedId
-      ? { ...(raw as Fields), importId: id }
-      : raw;
-  return eventSourcedStore(journal, {
-    state: {
-      safeParse: (raw) => {
-        const { imports, ...rest } = raw as { imports: Fields };
-        const kept = Object.entries(imports).filter(
-          ([key]) => key !== unsupportedId,
-        );
-        return state.safeParse({
-          ...rest,
-          imports: { [id]: outcome, ...Object.fromEntries(kept) },
-        });
-      },
+// #region migrate
+/** Reads a log an older host wrote, whatever ids it holds. */
+const olderLog = (journal: Journal, snapshotEvery: number): Log =>
+  eventSourcedStore(journal, {
+    state: z.object({
+      title: z.string(),
+      imports: z.record(z.string(), importState),
+    }),
+    message: { safeParse: (data) => ({ success: true, data: data as Msg }) },
+    command: {
+      safeParse: (data) => ({ success: true, data: data as Command }),
     },
-    message: { safeParse: (raw) => message.safeParse(rename(raw)) },
-    command: { safeParse: (raw) => command.safeParse(rename(raw)) },
     snapshotEvery,
   });
+
+/** Every import id the whole log was asked for. This only reads. */
+const askedIn = async (log: Log) => {
+  const { records } = await log.readLog();
+  return new Set(
+    records.flatMap(({ record }) =>
+      record._tag === "message" && record.msg._tag === "import_requested"
+        ? [record.msg.importId]
+        : [],
+    ),
+  );
 };
-// #endregion repair
+
+/**
+ * Start an empty log from the State you checked against the notebook, with the
+ * unsupported id as `renamed`. It refuses while any import is unsettled.
+ */
+const startFresh = (
+  log: Log,
+  onError: (error: unknown) => void,
+  asked: ReadonlySet<string>,
+  renamed: string,
+  checked: State,
+) =>
+  Effect.gen(function* () {
+    const ids = [...asked].map((id) => (id === unsupportedId ? renamed : id));
+    const unsettled = [...ids, ...Object.keys(checked.imports)].filter((id) => {
+      const status = statusOf(checked, id);
+      return status !== "imported" && status !== "rejected";
+    });
+    const { records } = yield* Effect.promise(() => log.readLog());
+    if (unsettled.length > 0 || asked.has(renamed) || records.length > 0)
+      return yield* Effect.fail({ _tag: "NotReady", unsettled } as const);
+    const first = notebookMachine("import_notes_once", checked);
+    const runtime = yield* open(log, onError, first);
+    yield* runtime.stop();
+  });
+// #endregion migrate
 
 /** Broken on purpose: it takes a missing part 1 as permission to import. */
 const partOnly = () => {
@@ -317,7 +330,8 @@ function stubNotebook(sources: Drafts) {
   const stub = {
     sources,
     calls: 0,
-    ids: [] as number[],
+    /** Every note it ever made: the record a migration is checked against. */
+    notes: [] as Note[],
     importNotes: (names: readonly string[]) =>
       Effect.suspend(() => {
         stub.calls += 1;
@@ -334,9 +348,9 @@ function stubNotebook(sources: Drafts) {
         }
         return Effect.succeed(
           texts.map((text) => {
-            const id = 7 + stub.ids.length;
-            stub.ids.push(id);
-            return { id, text };
+            const made = { id: 7 + stub.notes.length, text };
+            stub.notes.push(made);
+            return made;
           }),
         );
       }),
@@ -344,6 +358,7 @@ function stubNotebook(sources: Drafts) {
   return stub;
 }
 type Stub = ReturnType<typeof stubNotebook>;
+const idsOf = (stub: Stub) => stub.notes.map(({ id }) => id).join();
 
 const root = mkdtempSync(join(tmpdir(), "tea-import-once-"));
 const folder = () => mkdtempSync(join(root, "journal-"));
@@ -403,7 +418,10 @@ async function activation(
         options.cellsOf,
       );
       const wakeReads = reads;
-      for (const msg of msgs) yield* Effect.exit(send(runtime, msg));
+      // An older host sent whatever it was given.
+      const older = options.logOf !== undefined;
+      for (const msg of msgs)
+        yield* Effect.exit(older ? runtime.dispatch(msg) : send(runtime, msg));
       yield* Effect.exit(runtime.idle());
       yield* Effect.exit(runtime.stop());
       const state = runtime.getState();
@@ -487,7 +505,7 @@ async function measure(
   const found = state.imports[importId];
   return {
     calls: stub.calls,
-    ids: stub.ids.join(),
+    ids: idsOf(stub),
     applied: statuses.filter(
       (status, i) => status === "imported" && statuses[i - 1] !== "imported",
     ).length,
@@ -588,87 +606,106 @@ async function refused(refuse: NonNullable<Options["refuse"]>) {
   };
 }
 
-/** The older host: it took any id, and its State schema dropped `__proto__`. */
-const olderLog = (journal: Journal, snapshotEvery: number): Log =>
-  eventSourcedStore(journal, {
-    state: z.object({
-      title: z.string(),
-      imports: z.record(z.string(), importState),
-    }),
-    message: { safeParse: (data) => ({ success: true, data: data as Msg }) },
-    command: {
-      safeParse: (data) => ({ success: true, data: data as Command }),
-    },
-    snapshotEvery,
-  });
-const olderOpen = (
-  directory: string,
-  stub: Stub,
-  msg: Msg,
-  options: Options,
-) => {
-  // The older host sent without a check, so give it the Msg already admitted.
-  const file = fileJournal(directory);
-  const admit = olderLog(file, options.snapshotEvery).appendMessage({
-    _tag: "message",
-    id: `older-${stub.calls}-${msg._tag}`,
-    at: Date.now(),
-    msg,
-  });
-  return admit
-    .then(() => file.close())
-    .then(() =>
-      activation(directory, stub, [], { ...options, logOf: olderLog }),
-    );
-};
 const bytes = (directory: string) =>
   readdirSync(directory).map((name) =>
     readFileSync(join(directory, name), "utf8"),
   );
 
-/** A log the older host damaged: refused as it is, then opened with a repair. */
-async function damaged(
+/** A log an older host damaged: audited, then moved to a fresh one. */
+async function migrated(
   importTag: Command["_tag"],
   snapshotEvery: number,
-  dropped: boolean,
+  owing: boolean,
 ) {
   const stub = stubNotebook(drafts);
-  const directory = folder();
-  const older = { snapshotEvery, on: notebookMachine(importTag) };
-  await opened(directory, stub, [importRequest("other")], older);
-  const asked = importRequest(unsupportedId);
-  await olderOpen(directory, stub, asked, { ...older, loseAck: !dropped });
-  // With a checkpoint on every step, this one no longer holds the import.
-  if (dropped) await olderOpen(directory, stub, later, older);
-
-  const [calls, before] = [stub.calls, bytes(directory)];
-  const refusal = await activation(directory, stub, [asked], { snapshotEvery });
-  assert.ok(Result.isFailure(refusal));
-  assert.equal(stub.calls, calls);
-  assert.deepEqual(bytes(directory), before);
-
-  // The first two ids are the other import's. Any more are this one's.
-  const [first, second] = stub.ids.slice(2);
-  const outcome: Import =
-    first === undefined || second === undefined
-      ? { status: "rejected", source: "first" }
-      : {
-          status: "imported",
-          notes: [
-            { id: first, text: "buy milk" },
-            { id: second, text: "call Ada" },
-          ],
-        };
-  const repaired = {
+  const old = folder();
+  const older = {
     snapshotEvery,
-    logOf: (journal: Journal, every: number) =>
-      repairedLog(journal, every, "import-1", outcome),
+    on: notebookMachine(importTag),
+    logOf: olderLog,
   };
-  await opened(directory, stub, [], repaired);
+  const audit = async () => {
+    const file = fileJournal(old);
+    const asked = await askedIn(olderLog(file, snapshotEvery));
+    await file.close();
+    return asked;
+  };
+  await opened(old, stub, [importRequest("other")], older);
+  assert.deepEqual(await audit(), new Set(["other"]));
+  const requested = importRequest(unsupportedId);
+  await opened(old, stub, [requested], { ...older, loseAck: owing });
+  if (!owing) await opened(old, stub, [later], older);
+
+  const [calls, before] = [stub.calls, bytes(old)];
+  const asked = await audit();
+  assert.deepEqual(asked, new Set(["other", unsupportedId]));
+
+  // Why the audit comes first: with a checkpoint on every step, a log that owes
+  // nothing opens as if it had never been asked for this import.
+  const copy = folder();
+  cpSync(old, copy, { recursive: true });
+  const unaudited = await activation(copy, stub, [], { snapshotEvery });
+  if (Result.isFailure(unaudited)) {
+    const { failure } = unaudited;
+    assert.ok(failure._tag === "StoreFailed" && failure.operation === "load");
+    assert.deepEqual(bytes(copy), before);
+  } else {
+    assert.deepEqual(Object.keys(unaudited.success.state.imports), ["other"]);
+  }
+
+  // The notebook says what was made: two notes for `other`, then any for this.
+  const [other, made] = [stub.notes.slice(0, 2), stub.notes.slice(2)];
+  const settled: State = {
+    title: "moved",
+    imports: {
+      other: { status: "imported", notes: other },
+      "import-1":
+        made.length === 0
+          ? { status: "rejected", source: "first" }
+          : { status: "imported", notes: made },
+    },
+  };
+  const fresh = folder();
+  const errors: unknown[] = [];
+  const start = async (checked: State) => {
+    const file = fileJournal(fresh);
+    const log = openLog(file, snapshotEvery);
+    const outcome = await Effect.runPromise(
+      startFresh(log, (e) => errors.push(e), asked, "import-1", checked).pipe(
+        Effect.provideService(Notebook, stub),
+        Effect.scoped,
+        Effect.result,
+      ),
+    );
+    await file.close();
+    return outcome;
+  };
+  // An import nobody has looked up yet is refused, not guessed at.
+  const { other: known } = settled.imports;
+  for (const imports of [
+    { ...(known && { other: known }) },
+    { ...settled.imports, "import-1": { status: "pending" } as const },
+  ]) {
+    const refusal = await start({ ...settled, imports });
+    assert.ok(Result.isFailure(refusal));
+    assert.deepEqual((await history(fresh)).records, []);
+  }
+  assert.ok(Result.isSuccess(await start(settled)));
+  assert.deepEqual(errors, []);
   assert.equal(stub.calls, calls);
-  await opened(directory, stub, [importRequest("import-1")], repaired);
-  const { state } = await opened(directory, stub, [], repaired);
-  return { failure: refusal.failure, ids: stub.ids.join(), state };
+  assert.deepEqual(bytes(old), before);
+
+  // From here on it is an ordinary log.
+  const options = { snapshotEvery };
+  await opened(fresh, stub, [importRequest("import-1")], options);
+  const { state } = await opened(fresh, stub, [], options);
+  return {
+    openedUnaudited: Result.isSuccess(unaudited),
+    // One call for `other`, and one for this import, before or after the move.
+    calls: stub.calls,
+    ids: idsOf(stub),
+    state,
+  };
 }
 
 /** An unsupported id sent now: refused, and the run goes on. */
@@ -683,7 +720,7 @@ async function unsupported(importTag: Command["_tag"], snapshotEvery: number) {
   assert.equal((await history(directory)).records.length, 1);
   const msgs = [asked, importRequest("import-1")];
   const { state } = await opened(directory, stub, msgs, options);
-  return { calls: stub.calls, ids: stub.ids.join(), state };
+  return { calls: stub.calls, ids: idsOf(stub), state };
 }
 
 /** A source with no text of its own: refused before an id is given out. */
@@ -694,11 +731,11 @@ async function unreadable(source: string, sources: Drafts) {
   const asked = importRequest("import-1", ["first", source]);
   const { state } = await opened(directory, stub, [asked], every);
   assert.deepEqual(state.imports["import-1"], { status: "rejected", source });
-  assert.deepEqual(stub.ids, []);
+  assert.deepEqual(stub.notes, []);
   stub.sources = drafts;
   const corrected = [importRequest("import-1")];
   const again = await opened(directory, stub, corrected, every);
-  return { calls: stub.calls, ids: stub.ids.join(), state: again.state };
+  return { calls: stub.calls, ids: idsOf(stub), state: again.state };
 }
 
 const tags = ["import_notes", "import_notes_once"] as const;
@@ -714,13 +751,13 @@ export const report = await (async () => {
     const other = [];
     for (const id of inherited)
       other.push(await cases(id, 1, []), await cases(id, 1_000, drafting));
-    const damagedLogs = [];
+    const migratedLogs = [];
     const unsupportedIds = [];
     for (const tag of tags)
       for (const every of [1, 1_000]) {
         unsupportedIds.push(await unsupported(tag, every));
-        for (const dropped of [false, true])
-          damagedLogs.push(await damaged(tag, every, dropped));
+        for (const owing of [false, true])
+          migratedLogs.push(await migrated(tag, every, owing));
       }
     const unreadableSources = [
       await unreadable("second", { ...drafts, second: 8 }),
@@ -735,7 +772,7 @@ export const report = await (async () => {
       longTail: await cases("import-1", 1_000, drafting),
       inheritedNames: other,
       unsupportedIds,
-      damagedLogs,
+      migratedLogs,
       unreadableSources,
       refusedOpening: await refused("opening"),
       refusedLookup: await refused("after opening"),
@@ -789,8 +826,8 @@ for (const row of [report.refusedOpening, report.refusedLookup]) {
   assert.deepEqual(row.notes, original);
   assert.equal(row.ids, "7,8");
 }
-for (const { failure } of [report.refusedOpening, ...report.damagedLogs])
-  assert.ok(failure._tag === "StoreFailed" && failure.operation === "load");
+const { failure } = report.refusedOpening;
+assert.ok(failure._tag === "StoreFailed" && failure.operation === "load");
 assert.equal(report.refusedLookup.failure._tag, "StateUnread");
 
 for (const { calls, ids, state } of report.unsupportedIds) {
@@ -800,8 +837,9 @@ for (const { calls, ids, state } of report.unsupportedIds) {
     notes: original,
   });
 }
-for (const { ids, state } of report.damagedLogs) {
-  assert.equal(ids, "7,8,9,10");
+assert.ok(report.migratedLogs.some((row) => row.openedUnaudited));
+for (const { calls, ids, state } of report.migratedLogs) {
+  assert.deepEqual([calls, ids], [2, "7,8,9,10"]);
   assert.deepEqual(state.imports, {
     other: { status: "imported", notes: original },
     "import-1": {

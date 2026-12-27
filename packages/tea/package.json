@@ -28,6 +28,7 @@
     "dist",
     "docs",
     "AGENTS.md",
+    "examples/import-once-with-a-saved-answer.ts",
     "CLAUDE.md"
   ],
   "exports": {

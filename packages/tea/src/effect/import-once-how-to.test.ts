@@ -1,6 +1,6 @@
 /**
- * `docs/how-to/import-once-with-a-saved-answer.ts`, the program its guide ships
- * beside. The program asserts its own cases when it is imported; this names the
+ * `examples/import-once-with-a-saved-answer.ts`, the program its guide shows
+ * and the package ships. The program asserts its own cases when it is imported; this names the
  * ones a reader relies on. It lives under `src/effect/` because the program
  * imports `effect`.
  */
@@ -8,12 +8,12 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
 describe("the import-once how-to", () => {
-  let report: typeof import("../../docs/how-to/import-once-with-a-saved-answer").report;
+  let report: typeof import("../../examples/import-once-with-a-saved-answer").report;
   beforeAll(async () => {
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "table").mockImplementation(() => {});
     ({ report } = await import(
-      "../../docs/how-to/import-once-with-a-saved-answer"
+      "../../examples/import-once-with-a-saved-answer"
     ));
     vi.restoreAllMocks();
   });
@@ -73,11 +73,13 @@ describe("the import-once how-to", () => {
       expect(row).toMatchObject({ calls: 1, ids: "7,8" });
   });
 
-  it("an older log that held the id is refused, and a repair recovers it", () => {
-    expect(report.damagedLogs).toHaveLength(8);
-    for (const { failure, state } of report.damagedLogs) {
-      expect(failure).toMatchObject({ _tag: "StoreFailed", operation: "load" });
-      expect(state.imports).toMatchObject({
+  it("an older log that held the id moves to a fresh one without a repeat", () => {
+    expect(report.migratedLogs).toHaveLength(8);
+    // Only the audit finds these: a checkpoint has dropped the import.
+    expect(report.migratedLogs.some((row) => row.openedUnaudited)).toBe(true);
+    for (const row of report.migratedLogs) {
+      expect(row).toMatchObject({ calls: 2, ids: "7,8,9,10" });
+      expect(row.state.imports).toMatchObject({
         other: { status: "imported" },
         "import-1": { status: "imported" },
       });

@@ -1,8 +1,8 @@
 /**
  * The doc-mirror gate (#357): a page shows compiled source verbatim.
  *
- * A how-to or tutorial page reproduces an `examples/` file, a program that ships
- * beside it, or a test file's `#region` in a ```ts block, and a test asserts the block is that source, so
+ * A how-to or tutorial page reproduces an `examples/` file or a test file's
+ * `#region` in a ```ts block, and a test asserts the block is that source, so
  * the page cannot drift from what compiles and runs. Pass/fail is exact
  * containment. What this module adds is the failure: it names the page and
  * the source, diffs the source against the closest block on the page, and says
@@ -411,12 +411,12 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
   {
     page: "docs/how-to/import-once-with-a-saved-answer.md",
     shows: regions(
-      "docs/how-to/import-once-with-a-saved-answer.ts",
+      "examples/import-once-with-a-saved-answer.ts",
       "once",
       "open",
       "awaited",
       "ids",
-      "repair",
+      "migrate",
     ),
     only: true,
   },
