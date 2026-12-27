@@ -108,6 +108,10 @@ const bridges = new WeakMap<object, BridgedRun<never>>();
  * their finalizers run, and what a handler or runner acquired from `Scope.Scope`
  * is released. A Layer that fails to build, or a runtime already disposed,
  * reaches `onError` once under `phase: "boot"`.
+ *
+ * The handle this `run` returns never has a `send`, not even after its `ready`: a
+ * component sends with the `send` its hook returns. A handler in the run can still
+ * `yield* worker.send(msg)` to an `EffectRun` that `ready` gave.
  */
 export function runIn<R, ER>(
   runtime: ManagedRuntime.ManagedRuntime<R, ER>,

@@ -104,7 +104,7 @@ const PAGES: readonly Page[] = [
     files: [
       "parent-and-workers.ts",
       "parent-and-workers-effect.ts",
-      "main.ts",
+      "parent-and-workers-main.ts",
       "process-tree-effect.ts",
     ],
   },

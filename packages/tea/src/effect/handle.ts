@@ -4,7 +4,8 @@
  * return types differ. Each member that returns a Promise there returns an
  * Effect here, with a typed error channel a host reads with `Effect.catchTags`.
  * Members that neither wait nor fail — `getState`, `result` and the listener
- * registrations — are the same functions on both engines.
+ * registrations — are the same functions on both engines. `send` is the one
+ * exception: it returns its answer directly there, and a lazy Effect of it here.
  */
 
 import { Effect } from "effect";

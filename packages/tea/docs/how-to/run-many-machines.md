@@ -156,12 +156,13 @@ process, along with every run in it. The same goes for the parent.
 
 ## 3. Use it
 
-This goes in a third file beside the other two. It imports `Scope` as a value
-and `Exit` with it, because it opens the parent's scope and closes it.
+This goes in a third file beside the other two, `parent-and-workers-main.ts`. It
+imports `Scope` as a value and `Exit` with it, because it opens the parent's scope
+and closes it. Run it with `Effect.runPromise(program)`.
 
 ```ts
 import { run } from "@kampus/tea/effect";
-import { Effect, Exit, Scope } from "effect";
+import { Deferred, Effect, Exit, Scope } from "effect";
 import { parent } from "./parent-and-workers";
 import {
   type Children,
@@ -169,7 +170,7 @@ import {
   stopWorker,
 } from "./parent-and-workers-effect";
 
-const program = Effect.gen(function* () {
+export const program = Effect.gen(function* () {
   const parentScope = yield* Scope.make();
   const parentRun = yield* (yield* run(parent, {}).pipe(
     Scope.provide(parentScope),
@@ -180,13 +181,29 @@ const program = Effect.gen(function* () {
   yield* spawnWorker(parentScope, parentRun, children, "b");
   yield* (yield* a.run.ready).dispatch({ _tag: "job" });
 
-  // Stops worker "a". The parent soon reads { _tag: "open", stopped: ["a"] }.
-  yield* stopWorker(children, "a");
+  // Watch before the stop, so the notice cannot arrive unseen.
+  const heardA = yield* Deferred.make<void>();
+  parentRun.observe((_msg, state) => {
+    if (state.stopped.includes("a")) Deferred.doneUnsafe(heardA, Exit.void);
+  });
 
-  // Stops worker "b", then the parent.
+  // Stops worker "a". It returns before the parent has its notice.
+  yield* stopWorker(children, "a");
+  yield* Deferred.await(heardA);
+  const state = parentRun.getState();
+
+  // Stops worker "b", then the parent, which stops before it hears of "b".
   yield* Scope.close(parentScope, Exit.void);
+  return state;
 });
+// { _tag: "open", stopped: ["a"] }
 ```
+
+Wait for the parent to have the notice before you close its scope. `stopWorker`
+returns when the worker has stopped, and `notify` runs on a fiber of its own after
+that. Close `parentScope` right away and the parent stops first: the notice is
+answered `"stopped"`, and the parent never lists the worker. `parentRun.idle()` is
+not that wait, because it can finish before the notice is on the line.
 
 The parent is not a worker. If the parent's own Sub fails, or its reducer
 throws, only the parent's run stops. `parentScope` stays open, because you opened it, so the workers keep
@@ -393,7 +410,8 @@ your table and the parent is not told.
 safe on an id the table does not hold. `Map.delete` is.
 
 The page's examples are `examples/parent-and-workers.ts`,
-`examples/parent-and-workers-effect.ts` and `examples/process-tree-effect.ts`.
+`examples/parent-and-workers-effect.ts`, `examples/parent-and-workers-main.ts` and
+`examples/process-tree-effect.ts`.
 
 ## Upgrade from `tell`
 

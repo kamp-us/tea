@@ -2,7 +2,8 @@
  * The run-many-machines how-to's gate (#312, #556).
  *
  * The page shows `examples/parent-and-workers.ts`,
- * `examples/parent-and-workers-effect.ts` and
+ * `examples/parent-and-workers-effect.ts`,
+ * `examples/parent-and-workers-main.ts` and
  * `examples/process-tree-effect.ts` verbatim. This file drives them: a
  * worker's scope is a child of the parent's, closing it removes the worker's
  * entry and tells the parent, closing the parent stops every worker, and a
@@ -17,12 +18,17 @@
 
 import { Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect";
 import { describe, expect, it, vi } from "vitest";
-import { parent } from "../../examples/parent-and-workers";
+import {
+  type ParentMsg,
+  type ParentState,
+  parent,
+} from "../../examples/parent-and-workers";
 import {
   type Children,
   spawnWorker,
   stopWorker,
 } from "../../examples/parent-and-workers-effect";
+import { program } from "../../examples/parent-and-workers-main";
 import {
   type Processes,
   spawnProcess,
@@ -30,7 +36,7 @@ import {
   Terminal,
 } from "../../examples/process-tree-effect";
 import { expectPageMirrors, fileMirror } from "../docs/page-mirrors";
-import { run } from "./index";
+import { type EffectRun, run, type TellAnswer } from "./index";
 
 /** The page's step 3: a parent in its own scope, and an empty table. */
 const openParent = Effect.gen(function* () {
@@ -157,6 +163,49 @@ describe("examples/parent-and-workers-effect.ts", () => {
   });
 });
 
+describe("examples/parent-and-workers-main.ts", () => {
+  it("the printed program closes only after the parent lists worker `a`", async () => {
+    expect(
+      await Effect.runPromise(program.pipe(Effect.timeout("4 seconds"))),
+    ).toEqual({ _tag: "open", stopped: ["a"] });
+  });
+
+  it.each([
+    { waits: false, answers: ["stopped", "stopped"], stopped: [] },
+    { waits: true, answers: ["queued", "stopped"], stopped: ["a"] },
+  ])("closing the parent's scope after a stop, waiting for its State first: $waits", async ({
+    waits,
+    ...expected
+  }) => {
+    const answers: TellAnswer[] = [];
+    const last = await Effect.runPromise(
+      Effect.gen(function* () {
+        const { parentScope, parentRun, children } = yield* openParent;
+        const recorded: EffectRun<ParentState, ParentMsg> = {
+          ...parentRun,
+          send: (msg) =>
+            Effect.tap(parentRun.send(msg), (answer) =>
+              Effect.sync(() => answers.push(answer)),
+            ),
+        };
+        yield* spawnWorker(parentScope, recorded, children, "a");
+        yield* spawnWorker(parentScope, recorded, children, "b");
+        const heardA = yield* Deferred.make<void>();
+        parentRun.observe(() => Deferred.doneUnsafe(heardA, Exit.void));
+
+        yield* stopWorker(children, "a");
+        if (waits) yield* Deferred.await(heardA);
+        yield* Scope.close(parentScope, Exit.void);
+        yield* Effect.promise(() =>
+          vi.waitFor(() => expect(answers).toHaveLength(2)),
+        );
+        return parentRun.getState();
+      }).pipe(Effect.timeout("4 seconds")),
+    );
+    expect({ answers, stopped: last.stopped }).toEqual(expected);
+  });
+});
+
 /** A terminal that keeps what was written to it. */
 const terminalInto = (lines: string[]) =>
   Layer.succeed(Terminal, {
@@ -266,6 +315,7 @@ describe("the run-many-machines how-to", () => {
       [
         "../../examples/parent-and-workers.ts",
         "../../examples/parent-and-workers-effect.ts",
+        "../../examples/parent-and-workers-main.ts",
         "../../examples/process-tree-effect.ts",
       ].map((file) => fileMirror(new URL(file, import.meta.url))),
     );

@@ -15,6 +15,7 @@ import {
 } from "effect";
 import { describe, expect, it, vi } from "vitest";
 import {
+  type ShopMsg,
   shop,
   type WarehouseMsg,
   warehouse,
@@ -941,7 +942,15 @@ describe(
             if (state._tag === "packed") Deferred.doneUnsafe(packed, Exit.void);
           });
 
-          yield* shopRun.send({ _tag: "place", orderId: "o-1" });
+          // The page's callback names `place`, so the shipping replies stay private.
+          const checkout: (
+            msg: Extract<ShopMsg, { _tag: "place" }>,
+          ) => Effect.Effect<TellAnswer> = shopRun.send;
+          void (() => {
+            // @ts-expect-error a shipping reply is not the page's to send
+            checkout({ _tag: "order_packed", orderId: "o-1" });
+          });
+          yield* checkout({ _tag: "place", orderId: "o-1" });
           yield* Deferred.await(packed);
           expect(shopRun.getState()).toEqual({
             _tag: "packed",

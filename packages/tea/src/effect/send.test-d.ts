@@ -6,12 +6,12 @@
 
 import { Effect } from "effect";
 import { expectTypeOf } from "vitest";
-import type { ShopMsg } from "../../examples/checkout-and-warehouse-promise";
 import {
   type LineMsg,
   type LineState,
   line,
   ping,
+  type RingChildMsg,
 } from "../__fixtures__/answering-machines";
 import type { TellAnswer as PromiseAnswer } from "../promise";
 import { useRuntime } from "../react";
@@ -90,25 +90,26 @@ run(line, { interpret: { wait: () => Effect.asVoid(send(ping("a"))) } });
 // @ts-expect-error `send`'s answer is not a Msg
 run(line, { interpret: { wait: () => send(ping("a")) } });
 
-// A checkout page may place an order. The shipping replies are its owner's own
-// business, so the page is handed a callback that names `place` alone.
-type Checkout = (
-  msg: Extract<ShopMsg, { _tag: "place" }>,
+// A caller that may only `ping` is handed a callback that names `ping` alone.
+// The run's other Msgs are its owner's own business.
+type PingOnly = (
+  msg: Extract<LineMsg, { _tag: "ping" }>,
 ) => Effect.Effect<TellAnswer>;
-type Delayed = { readonly _tag: "order_delayed"; readonly orderId: string };
-declare const owner: EffectRun<LineState, ShopMsg>;
-declare const ownerWithOneMoreReply: EffectRun<LineState, ShopMsg | Delayed>;
+declare const ownerWithMoreMsgs: EffectRun<LineState, LineMsg | RingChildMsg>;
 
-const checkouts: readonly Checkout[] = [owner.send, ownerWithOneMoreReply.send];
-for (const checkout of checkouts) {
-  checkout({ _tag: "place", orderId: "o-1" });
-  // @ts-expect-error a shipping reply is not the page's to send
-  checkout({ _tag: "order_packed", orderId: "o-1" });
+const callbacks: readonly PingOnly[] = [fromReady.send, ownerWithMoreMsgs.send];
+for (const callback of callbacks) {
+  callback({ _tag: "ping", name: "a" });
+  // @ts-expect-error a private Msg is not the caller's to send
+  callback({ _tag: "close" });
   // @ts-expect-error nor is one the owner gained later
-  checkout({ _tag: "order_delayed", orderId: "o-1" });
+  callback({ _tag: "answer", round: 1 });
 }
-// The page's words are its callback's, whatever the owner's union grows to.
-expectTypeOf<Parameters<Checkout>[0]["_tag"]>().toEqualTypeOf<"place">();
+// The caller's words are its callback's, whatever the owner's union grows to.
+expectTypeOf<Parameters<PingOnly>[0]["_tag"]>().toEqualTypeOf<"ping">();
+expectTypeOf(ownerWithMoreMsgs.send)
+  .parameter(0)
+  .toEqualTypeOf<LineMsg | RingChildMsg>();
 
 // @ts-expect-error a run of a narrower Msg union does not take the wider one
 const widerThanItsRun: (

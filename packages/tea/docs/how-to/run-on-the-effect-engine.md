@@ -167,11 +167,16 @@ What changes from the Promise engine:
   names. Where the Promise engine returns a Promise (`ready`, `dispatch`,
   `dispatchOnce`, `idle`, `done`, `stop`), this one returns an Effect, so you
   `yield*` it. `getState`, `result` and the listeners (`subscribe`, `observe`,
-  `onBoot`, `on`) are the same functions on both engines. `useRuntime` from
+  `onBoot`, `on`) are the same functions on both engines.
+- **`send` is the exception.** It is on the booted run only. On the Promise engine
+  `worker.send(msg)` queues the Msg and returns a `TellAnswer`. Here it returns an
+  `Effect` of one, and nothing is queued until that runs: write
+  `yield* worker.send(msg)`. A bare `worker.send(msg)` sends nothing.
+- **The `send` a React hook returns is another function.** `useRuntime` from
   `@kampus/tea/react` accepts the booted run from either engine and returns
-  `[state, send]`; `send(msg)` returns `undefined` and runs no Effect in the
-  component. The run's sink hears step failures; pass `{ onError }` to the hook
-  for sends to a stopped run.
+  `[state, send]`; that `send(msg)` sends at the call, returns `undefined` and
+  gives you no Effect to run. The run's sink hears step failures; pass
+  `{ onError }` to the hook for sends to a stopped run.
 
 The other options (`store`, `onError`, `clock`, `events`, `supervision`,
 `terminal`, `telemetry`, `disposeTimeoutMs`) mean what they mean on the Promise
@@ -298,3 +303,7 @@ your Scope, does nothing more.
 `runIn(runtime)` from `@kampus/tea/effect`, with your `ManagedRuntime`, as its `run`,
 and the `interpret` cells above go beside it unchanged. See
 [step 7 of Drive a machine from React](./drive-from-react.md#7-run-the-hook-on-the-effect-engine).
+
+The handle `runIn`'s `run` returns has no `send`, not even after its `ready`. The
+component uses the `send` the hook returns. A handler in that run can send to another
+machine's booted run with `yield* worker.send(msg)`.
