@@ -243,6 +243,57 @@ function acceptedTypes<S>(
 ): readonly string[]
 ```
 
+Recommended for:
+
+- [Check which Msgs the full current State accepts](../README.md#accepted-now)
+
+Complete example:
+
+```ts
+import {
+  acceptedTypes,
+  acceptsOf,
+  defineMachine,
+  msgKeysOf,
+} from "@kampus/tea";
+
+type Draft =
+  | { readonly _tag: "editing"; readonly text: string }
+  | { readonly _tag: "published" };
+type DraftMsg =
+  | { readonly _tag: "type"; readonly text: string }
+  | { readonly _tag: "publish" }
+  | { readonly _tag: "retract" };
+
+// Every cell throws, so a question that ran one would fail here.
+const ran = (_s: Draft): never => {
+  throw new Error("asking a machine must not run its cells");
+};
+const draft = defineMachine({
+  types: { model: {} as Draft, msg: {} as DraftMsg },
+  init: (loaded) => [loaded ?? { _tag: "editing", text: "" }, []],
+  update: {
+    editing: { type: ran, publish: ran },
+    published: { retract: ran },
+  },
+});
+
+// You hold the full current State.
+const current: Draft = { _tag: "editing", text: "tea" };
+console.log("this State:", acceptedTypes(draft, current).join(", "));
+
+// You hold only a phase's name, as a tool or a diagram does.
+console.log("a phase:", acceptsOf(draft, "published").join(", "));
+
+// You want every Msg the machine handles, whatever its State.
+console.log("the machine:", msgKeysOf(draft).join(", "));
+
+// Prints:
+// this State: type, publish
+// a phase: retract
+// the machine: type, publish, retract
+```
+
 <a id="acceptsOf"></a>
 
 ### `acceptsOf`
@@ -253,6 +304,10 @@ function acceptsOf(
   stateType: string,
 ): readonly string[]
 ```
+
+Recommended for:
+
+- [Inspect which Msgs a named phase accepts, with no State in hand](../README.md#accepted-in-a-phase)
 
 <a id="AnyCmdDef"></a>
 
@@ -341,6 +396,10 @@ function applyCell<
 ): readonly [S, readonly C[]]
 ```
 
+Recommended for:
+
+- [You step the machine yourself and must ignore late answers to its one current request](../README.md#late-answers-by-hand)
+
 <a id="applyCellChecked"></a>
 
 ### `applyCellChecked`
@@ -356,6 +415,10 @@ function applyCellChecked<
   msg: M,
 ): readonly [S, readonly C[]]
 ```
+
+Recommended for:
+
+- [Step once with development checks that the cell is pure](../README.md#checked-step)
 
 <a id="applyEffectEvent"></a>
 
@@ -670,6 +733,10 @@ const Cmd: {
 }
 ```
 
+Recommended for:
+
+- [A Cmd needs typed success and error outcomes](../README.md#typed-effect)
+
 <a id="CmdDef"></a>
 
 ### `CmdDef`
@@ -844,6 +911,11 @@ function defineMachine<
   m: Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
 ): Machine<S, M, C, U, Ctx>
 ```
+
+Recommended for:
+
+- [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
+- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
 
 <a id="defineManagedResource"></a>
 
@@ -1675,6 +1747,10 @@ interface Identity<S, M> {
 }
 ```
 
+Recommended for:
+
+- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
+
 <a id="IdentityDropNotice"></a>
 
 ### `IdentityDropNotice`
@@ -1919,6 +1995,10 @@ interface LoggedTimer<M> {
 function logLedger<S, M, C>(log: LogRead<S, M, C>): PendingEffectsRecorder<C>
 ```
 
+Recommended for:
+
+- [List what is still waiting for an answer](../README.md#pending-work)
+
 <a id="LogMessage"></a>
 
 ### `LogMessage`
@@ -1993,6 +2073,10 @@ function logState<S, M extends { _tag: string }, C>(
   store: LoggedStore<S, M, C>,
 ): Promise<S | null>
 ```
+
+Recommended for:
+
+- [Read a stored run's current State without waking it](../README.md#stored-state)
 
 <a id="LogStep"></a>
 
@@ -2266,6 +2350,10 @@ function msgKeysOf(
 ): readonly string[]
 ```
 
+Recommended for:
+
+- [List every Msg the whole machine handles](../README.md#all-messages)
+
 <a id="NoCellError"></a>
 
 ### `NoCellError`
@@ -2371,6 +2459,10 @@ interface OutcomeHelpers<Ok, E> {
 ```ts
 function owed(): Owed
 ```
+
+Recommended for:
+
+- [Work takes longer than one call or the platform's request limit](../README.md#long-work)
 
 <a id="Owed"></a>
 
@@ -2603,6 +2695,10 @@ function replay<
 }
 ```
 
+Recommended for:
+
+- [Run a sequence of Msgs with no engine and check the result](../README.md#replay-a-sequence)
+
 <a id="RunHandle"></a>
 
 ### `RunHandle`
@@ -2821,6 +2917,10 @@ function schemaMigrate<S>(
   upcast?: (raw: unknown) => unknown,
 ): (raw: unknown) => Migrated<S>
 ```
+
+Recommended for:
+
+- [The saved State shape changed and old saves must still load](../README.md#saved-state-shape)
 
 <a id="ServerSentEvent"></a>
 
@@ -3224,6 +3324,56 @@ function tryApplyCell<S, M extends { _tag: string }, C extends Cmd>(
   state: S,
   msg: M,
 ): Outcome<readonly [S, readonly C[]], NoCellError>
+```
+
+Recommended for:
+
+- [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
+- [Step once and read a refusal as data](../README.md#refusal-as-data)
+
+Complete example:
+
+```ts
+import {
+  applyCellChecked,
+  defineMachine,
+  replay,
+  tryApplyCell,
+} from "@kampus/tea";
+
+type Door =
+  | { readonly _tag: "closed"; readonly opened: number }
+  | { readonly _tag: "open"; readonly opened: number };
+type DoorMsg = { readonly _tag: "open" } | { readonly _tag: "close" };
+
+const door = defineMachine({
+  types: { model: {} as Door, msg: {} as DoorMsg },
+  init: (loaded) => [loaded ?? { _tag: "closed", opened: 0 }, []],
+  update: {
+    closed: { open: (s) => [{ _tag: "open", opened: s.opened + 1 }, []] },
+    open: { close: (s) => [{ _tag: "closed", opened: s.opened }, []] },
+  },
+});
+const closed: Door = { _tag: "closed", opened: 0 };
+
+// A refusal is a value: read it, no try/catch.
+const refused = tryApplyCell(door, closed, { _tag: "close" });
+if (refused._tag === "Err")
+  console.log("refused; closed accepts:", refused.error.acceptedTypes.join());
+
+// One step, with development checks that the cell is pure. A refusal throws.
+const [next] = applyCellChecked(door, closed, { _tag: "open" });
+console.log("one step:", JSON.stringify(next));
+
+// A whole sequence, from `init`.
+const msgs: DoorMsg[] = [{ _tag: "open" }, { _tag: "close" }, { _tag: "open" }];
+const { state } = replay(door, { msgs, ctx: undefined });
+console.log("sequence:", JSON.stringify(state));
+
+// Prints:
+// refused; closed accepts: open
+// one step: {"_tag":"open","opened":1}
+// sequence: {"_tag":"open","opened":2}
 ```
 
 <a id="tryFoldMsgs"></a>

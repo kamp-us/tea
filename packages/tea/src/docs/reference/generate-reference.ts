@@ -22,11 +22,13 @@ import { fileURLToPath } from "node:url";
 import {
   Application,
   Converter,
+  normalizePath,
   ReflectionKind,
   TSConfigReader,
   TypeDocReader,
 } from "typedoc";
 import ts from "typescript";
+import { type Rule, rules } from "../agents/rules";
 import { parseTierTable, type Tier, tierOf } from "./tier-table";
 import { printDeclaration } from "./typedoc-declaration";
 import {
@@ -46,8 +48,6 @@ const PKG_ROOT = join(
 );
 /** Where the committed reference pages live (the drift baseline). */
 export const REFERENCE_DIR = join(PKG_ROOT, "docs", "reference");
-/** The typedoc JSON model — gitignored, regenerated on every run. */
-const MODEL_JSON = join(PKG_ROOT, ".typedoc", "model.json");
 const PACKAGE_JSON = join(PKG_ROOT, "package.json");
 /** Holds the tier table — the one source of every tier a page prints. */
 const MAINTAINING_MD = join(PKG_ROOT, "MAINTAINING.md");
@@ -346,7 +346,10 @@ function reExportedTarget(
   return text.slice(text.indexOf(keyword));
 }
 
-/** Invoke typedoc to (re)emit the JSON model, then return the parsed modules. */
+/**
+ * Convert the package with typedoc and parse its JSON model. The model stays in
+ * memory: the reference and agent-guide tests each build one, at the same time.
+ */
 async function loadModel(): Promise<DocModule[]> {
   const app = await Application.bootstrapWithPlugins(
     { options: PKG_ROOT, logLevel: "Error" },
@@ -367,8 +370,11 @@ async function loadModel(): Promise<DocModule[]> {
   );
   const project = await app.convert();
   if (!project) throw new Error("typedoc: conversion failed (see logs above)");
-  await app.generateJson(project, MODEL_JSON);
-  const raw: unknown = JSON.parse(await readFile(MODEL_JSON, "utf8"));
+  const raw: unknown = JSON.parse(
+    JSON.stringify(
+      app.serializer.projectToObject(project, normalizePath(PKG_ROOT)),
+    ),
+  );
   return parseTypedocModel(raw, (name, declaration) => {
     const target =
       typeof declaration.id === "number"
@@ -466,7 +472,10 @@ function symbolTier(symbol: DocSymbol, moduleTier: Tier): Tier {
  * name declares. A type and a value exported under one name (`Cmd`) share the
  * entry, because they share the anchor — a name is what a link can point at.
  */
-function renderDeclarations(symbols: readonly DocSymbol[]): string[] {
+function renderDeclarations(
+  symbols: readonly DocSymbol[],
+  recommendationsFor: (symbol: string) => readonly string[],
+): string[] {
   const byName = new Map<string, string[]>();
   for (const s of symbols) {
     const declarations = byName.get(s.name) ?? [];
@@ -479,11 +488,102 @@ function renderDeclarations(symbols: readonly DocSymbol[]): string[] {
     if (declarations.length > 0) {
       lines.push("```ts", declarations.join("\n\n"), "```", "");
     }
+    lines.push(...recommendationsFor(name));
   }
   return lines;
 }
 
-function renderModulePage(entry: Curated, mod: DocModule, tier: Tier): string {
+/** The export each comma-separated `use` starts at: `deadline.subs` is `deadline`. */
+export function usedSymbols(rule: Rule): string[] {
+  return [
+    ...new Set(rule.use.split(", ").map((use) => use.split(".")[0] ?? "")),
+  ];
+}
+
+/** The module page of an import path. */
+function moduleOf(importPath: string): Curated {
+  const entry = MODULE_ALLOWLIST.find((e) => e.importPath === importPath);
+  if (!entry) throw new Error(`recommendation: no module '${importPath}'`);
+  return entry;
+}
+
+const TYPE_ONLY = /^(Interface|Type)$/;
+
+/** One symbol a rule recommends, with the tier its own metadata gives it. */
+export interface RecommendedSymbol {
+  readonly name: string;
+  readonly tier: Tier;
+  /** Imported with `type`: the name has no value. */
+  readonly typeOnly: boolean;
+}
+
+/** The symbols a rule recommends. A name its module does not export is an error. */
+export function recommendedSymbols(
+  rule: Rule,
+  { modules, tiers }: Pick<ReferenceInputs, "modules" | "tiers">,
+): RecommendedSymbol[] {
+  const entry = moduleOf(rule.from);
+  const mod = modules.find((m) => m.name === entry.typedocName);
+  return usedSymbols(rule).map((name) => {
+    const named = mod?.symbols.filter((s) => s.name === name) ?? [];
+    // `Cmd` is a type and a value under one name: the value is what you import.
+    const symbol = named.find((s) => !TYPE_ONLY.test(s.kindLabel)) ?? named[0];
+    if (!symbol) throw new Error(`${rule.from} does not export ${name}`);
+    return {
+      name,
+      tier: symbolTier(symbol, tierOf(tiers, entry.subpath)),
+      typeOnly: TYPE_ONLY.test(symbol.kindLabel),
+    };
+  });
+}
+
+/** Where a rule's example file is printed: the entry of the first rule naming it. */
+export function exampleHome(
+  rule: Rule,
+  recommendations: readonly Rule[],
+): string | undefined {
+  if (rule.example === undefined || rule.example === "page") return undefined;
+  const owner = recommendations.find((r) => r.example === rule.example) ?? rule;
+  return `docs/reference/${moduleOf(owner.from).file}#${usedSymbols(owner)[0]}`;
+}
+
+/** A symbol's links back to the jobs it is recommended for, and its complete example. */
+function renderRecommendations(
+  entry: Curated,
+  { recommendations, examples }: ReferenceInputs,
+): (symbol: string) => string[] {
+  return (symbol) => {
+    const found = recommendations.filter(
+      (r) => r.from === entry.importPath && usedSymbols(r).includes(symbol),
+    );
+    if (found.length === 0) return [];
+    const lines = [
+      "Recommended for:",
+      "",
+      ...found.map((r) => `- [${r.when}](../README.md#${r.id})`),
+      "",
+    ];
+    const here = `docs/reference/${entry.file}#${symbol}`;
+    const printed = new Set(
+      found.flatMap((r) =>
+        exampleHome(r, recommendations) === here ? [r.example ?? ""] : [],
+      ),
+    );
+    for (const file of printed) {
+      const text = examples.get(file);
+      if (text === undefined) throw new Error(`recommendation: no ${file}`);
+      lines.push("Complete example:", "", "```ts", text.trimEnd(), "```", "");
+    }
+    return lines;
+  };
+}
+
+function renderModulePage(
+  entry: Curated,
+  mod: DocModule,
+  tier: Tier,
+  inputs: ReferenceInputs,
+): string {
   const intro = tagline(mod.summary);
   const symbols = [...mod.symbols].sort((a, b) => a.name.localeCompare(b.name));
   const lines: string[] = [];
@@ -506,7 +606,10 @@ function renderModulePage(entry: Curated, mod: DocModule, tier: Tier): string {
         `| ${symbolLink(s.name)} | ${s.kindLabel} | ${symbolTier(s, tier)} | ${cell(s.summary)} |`,
       );
     }
-    lines.push("", ...renderDeclarations(symbols));
+    lines.push(
+      "",
+      ...renderDeclarations(symbols, renderRecommendations(entry, inputs)),
+    );
   }
   return lines.join("\n");
 }
@@ -652,20 +755,37 @@ export interface ReferenceInputs {
   readonly catalog: readonly SummaryRow[];
   /** Subpath → tier, as `MAINTAINING.md`'s tier table stamps it. */
   readonly tiers: ReadonlyMap<string, Tier>;
+  /** The jobs both indexes list, which the pages link back to. */
+  readonly recommendations: readonly Rule[];
+  /** Example path → text. The text is printed, never run. */
+  readonly examples: ReadonlyMap<string, string>;
 }
 
 /** Read the typedoc model, the export map and the tier table. */
 export async function loadReferenceInputs(): Promise<ReferenceInputs> {
-  const [modules, pkg, maintaining] = await Promise.all([
+  const files = new Set(
+    rules.flatMap((r: Rule) =>
+      r.example === undefined || r.example === "page" ? [] : [r.example],
+    ),
+  );
+  const [modules, pkg, maintaining, examples] = await Promise.all([
     loadModel(),
     readPackageJson(),
     readFile(MAINTAINING_MD, "utf8"),
+    Promise.all(
+      [...files].map(
+        async (file) =>
+          [file, await readFile(join(PKG_ROOT, file), "utf8")] as const,
+      ),
+    ),
   ]);
   return {
     modules,
     version: pkg.version,
     catalog: await catalogRows(pkg.exports),
     tiers: parseTierTable(maintaining),
+    recommendations: rules,
+    examples: new Map(examples),
   };
 }
 
@@ -689,7 +809,7 @@ export function renderReferenceDocs(
     }
     docs.set(
       entry.file,
-      renderModulePage(entry, mod, tierOf(tiers, entry.subpath)),
+      renderModulePage(entry, mod, tierOf(tiers, entry.subpath), inputs),
     );
     for (const s of mod.symbols) {
       rows.push({
