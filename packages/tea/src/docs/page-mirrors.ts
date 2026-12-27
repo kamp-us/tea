@@ -410,7 +410,7 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
   },
   {
     page: "docs/how-to/import-once-with-a-receipt.md",
-    shows: regions("examples/import-receipt.ts", "machine", "cells", "control"),
+    shows: regions("examples/import-receipt.ts", "once", "open", "control"),
     only: true,
   },
   {

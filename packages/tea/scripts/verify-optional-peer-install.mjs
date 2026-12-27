@@ -28,7 +28,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const pkgDir = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -214,9 +214,36 @@ writeFileSync(
 );
 run("node", [otelProbe], project);
 
-// ── 5. With `effect` installed, the import example runs from the packed install. ──
-// The example asserts its own results, so a failed one exits non-zero here.
-const manifest = JSON.parse(packedManifest);
+// ── 5. A reader of the packed import guide can run its example. ───────────────
+// Every command comes from the guide inside the tarball. Two inputs are swapped,
+// because neither is published yet: tea is this tarball, and the download is this
+// checkout's file at the path the guide's URL names. The example asserts its own
+// results, so a failed one exits non-zero here.
+const importGuide = run(
+  "tar",
+  [
+    "-xOzf",
+    join(work, tarball),
+    "package/docs/how-to/import-once-with-a-receipt.md",
+  ],
+  work,
+);
+const [install, download, start] = (
+  importGuide.match(/```sh\n([\s\S]*?)```/)?.[1] ?? ""
+)
+  .trim()
+  .split("\n")
+  .map((line) => line.split(" "));
+const RAW_MAIN = "https://raw.githubusercontent.com/kamp-us/tea/main/";
+const source = download?.at(-1) ?? "";
+if (
+  install?.slice(0, 3).join(" ") !== "npm install @kampus/tea" ||
+  download?.slice(0, 2).join(" ") !== "curl -fsSLO" ||
+  !source.startsWith(RAW_MAIN) ||
+  start?.[0] !== "node"
+) {
+  fail("the import guide no longer shows its install, download and run lines");
+}
 const effectProject = join(work, "effect-consumer");
 mkdirSync(effectProject);
 writeFileSync(
@@ -230,24 +257,17 @@ run(
     "--no-audit",
     "--no-fund",
     join(work, tarball),
-    `effect@${manifest.peerDependencies.effect}`,
-    `zod@${manifest.devDependencies.zod}`,
+    ...install.slice(3),
   ],
   effectProject,
 );
 copyFileSync(
-  join(pkgDir, "examples/import-receipt.ts"),
-  join(effectProject, "import-receipt.ts"),
+  join(pkgDir, "../..", source.slice(RAW_MAIN.length)),
+  join(effectProject, basename(source)),
 );
-process.stdout.write(
-  run(
-    "node",
-    ["--experimental-strip-types", "import-receipt.ts"],
-    effectProject,
-  ),
-);
+process.stdout.write(run(start[0], start.slice(1), effectProject));
 console.log(
-  "verify-optional-peer-install: examples/import-receipt.ts runs from the packed install",
+  "verify-optional-peer-install: the packed import guide's commands run its example",
 );
 
 console.log(

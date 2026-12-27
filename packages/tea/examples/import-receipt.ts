@@ -2,8 +2,8 @@
  * An Effect host that imports two notes into a notebook, loses the log's
  * acknowledgement, and recovers without importing them again.
  *
- * Run it, from `packages/tea` after a build:
- *   node --experimental-strip-types examples/import-receipt.ts
+ * Install and run it with the commands in
+ * `docs/how-to/import-once-with-a-receipt.md`.
  *
  * Everything is local: a stub notebook and file journals in a temporary folder.
  */
@@ -11,7 +11,6 @@ import assert from "node:assert/strict";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-// #region machine
 import { defineMachine, logLedger, logState, logUpdates } from "@kampus/tea";
 import { Cmd, run } from "@kampus/tea/effect";
 import { fileJournal } from "@kampus/tea/node";
@@ -95,9 +94,7 @@ const notebookMachine = (importTag: Command["_tag"]) =>
   });
 
 const machine = notebookMachine("import_notes_once");
-// #endregion machine
 
-// #region cells
 class Notebook extends Context.Service<
   Notebook,
   {
@@ -151,6 +148,7 @@ const cells = (log: Log, waking: () => boolean) => ({
       if (yield* inState(log, cmd.importId)) return;
       return yield* importNow(cmd);
     }),
+  // #region once
   import_notes_once: (cmd: Command, ctx?: unknown) =>
     Effect.gen(function* () {
       const answers = yield* answersOf(ctx);
@@ -163,8 +161,10 @@ const cells = (log: Log, waking: () => boolean) => ({
       if (result._tag !== "notes_imported") return result;
       yield* answers.save(result, 1);
     }),
+  // #endregion once
 });
 
+// #region open
 /** Open the log and settle what it still owes, then take new Msgs. */
 const open = (
   log: Log,
@@ -180,7 +180,7 @@ const open = (
     waking = false;
     return runtime;
   });
-// #endregion cells
+// #endregion open
 
 // #region control
 /** Broken on purpose: it takes a missing part 1 as permission to import. */

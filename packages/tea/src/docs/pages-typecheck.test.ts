@@ -98,7 +98,6 @@ const PAGES: readonly Page[] = [
     ],
   },
   { path: "docs/how-to/convert-stored-runs-once.md" },
-  { path: "docs/how-to/import-once-with-a-receipt.md" },
   { path: "docs/how-to/make-durable.md" },
   {
     path: "docs/how-to/run-many-machines.md",
