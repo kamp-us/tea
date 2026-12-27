@@ -2,10 +2,10 @@
 
 tea runs one machine per `run`. It has no supervisor and no registry of runs,
 and Elm has none either. A tree of machines is built from Effect scopes, `run`
-from `@kampus/tea/effect`, and three helpers from the same entry:
-[`spawn`](../reference/effect.md#spawn) starts a child in a scope of its own,
-[`stop`](../reference/effect.md#stop) stops one child, and
-[`tell`](../reference/effect.md#tell) puts a notice on the parent's line
+from `@kampus/tea/effect`, and two helpers from the same entry:
+[`spawn`](../reference/effect.md#spawn) starts a child in a scope of its own, and
+[`stop`](../reference/effect.md#stop) stops one child. The parent's booted run
+has [`send`](../reference/effect.md#EffectRun), which puts a notice on its line
 without waiting for it.
 
 This page starts workers under a parent. Each worker runs in a child scope of
@@ -75,13 +75,11 @@ import {
   run,
   spawn,
   stop,
-  tell,
 } from "@kampus/tea/effect";
 import { Effect, type Scope } from "effect";
 import {
   type ParentMsg,
   type ParentState,
-  parent,
   type WorkerMsg,
   type WorkerState,
   worker,
@@ -112,7 +110,7 @@ export const spawnWorker = (
       Effect.map(run(worker, {}), (run): Child => ({ run, scope })),
     enrol: (child) => Effect.sync(() => children.set(id, child)),
     remove: Effect.sync(() => children.delete(id)),
-    notify: tell(parent, parentRun, { _tag: "child_stopped", id }),
+    notify: parentRun.send({ _tag: "child_stopped", id }),
   });
 
 /** Stop one worker. An id not in the table is a no-op. */
@@ -135,13 +133,13 @@ export const stopWorker = (
 - **`enrol`** writes the child to your table.
 - **`remove`** takes it out again. It runs when the child's scope closes,
   after the worker has stopped.
-- **`notify`** runs after `remove`. Here it is `tell(parent, parentRun, msg)`,
-  which puts `msg` on the parent's line when the parent's State has a cell for
-  it, and returns at once. `spawn` runs `notify` on a fiber nothing reads, so
-  `notify` is typed to never fail. `tell` carries no failure in its type, so it
-  goes in bare. `parentRun` is an `EffectRun`, the handle `ready` gives you. The
-  plain `EffectRuntime` does not compile here, for the reason in
-  [What the helpers guarantee](#what-the-helpers-guarantee).
+- **`notify`** runs after `remove`. Here it is `parentRun.send(msg)`, an Effect
+  that puts `msg` on the parent's line when the parent's State has a cell for
+  it, and returns at once. You make it when you call `spawn`, and it reads the
+  parent when the child has stopped. `spawn` runs `notify` on a fiber nothing
+  reads, so `notify` is typed to never fail. `send` carries no failure in its
+  type, so it goes in bare. `parentRun` is an `EffectRun`, the handle `ready`
+  gives you. The plain `EffectRuntime` has no `send`.
 
 `stop(child.scope)` stops that one worker: its run stops, `remove` takes its
 entry out and `notify` tells the parent. The table lookup is yours, so
@@ -158,12 +156,13 @@ process, along with every run in it. The same goes for the parent.
 
 ## 3. Use it
 
-This goes in a third file beside the other two. It imports `Scope` as a value
-and `Exit` with it, because it opens the parent's scope and closes it.
+This goes in a third file beside the other two, `parent-and-workers-main.ts`. It
+imports `Scope` as a value and `Exit` with it, because it opens the parent's scope
+and closes it. Run it with `Effect.runPromise(program)`.
 
 ```ts
 import { run } from "@kampus/tea/effect";
-import { Effect, Exit, Scope } from "effect";
+import { Deferred, Effect, Exit, Scope } from "effect";
 import { parent } from "./parent-and-workers";
 import {
   type Children,
@@ -171,7 +170,7 @@ import {
   stopWorker,
 } from "./parent-and-workers-effect";
 
-const program = Effect.gen(function* () {
+export const program = Effect.gen(function* () {
   const parentScope = yield* Scope.make();
   const parentRun = yield* (yield* run(parent, {}).pipe(
     Scope.provide(parentScope),
@@ -182,13 +181,29 @@ const program = Effect.gen(function* () {
   yield* spawnWorker(parentScope, parentRun, children, "b");
   yield* (yield* a.run.ready).dispatch({ _tag: "job" });
 
-  // Stops worker "a". The parent soon reads { _tag: "open", stopped: ["a"] }.
-  yield* stopWorker(children, "a");
+  // Watch before the stop, so the notice cannot arrive unseen.
+  const heardA = yield* Deferred.make<void>();
+  parentRun.observe((_msg, state) => {
+    if (state.stopped.includes("a")) Deferred.doneUnsafe(heardA, Exit.void);
+  });
 
-  // Stops worker "b", then the parent.
+  // Stops worker "a". It returns before the parent has its notice.
+  yield* stopWorker(children, "a");
+  yield* Deferred.await(heardA);
+  const state = parentRun.getState();
+
+  // Stops worker "b", then the parent, which stops before it hears of "b".
   yield* Scope.close(parentScope, Exit.void);
+  return state;
 });
+// { _tag: "open", stopped: ["a"] }
 ```
+
+Wait for the parent to have the notice before you close its scope. `stopWorker`
+returns when the worker has stopped, and `notify` runs on a fiber of its own after
+that. Close `parentScope` right away and the parent stops first: the notice is
+answered `"stopped"`, and the parent never lists the worker. `parentRun.idle()` is
+not that wait, because it can finish before the notice is on the line.
 
 The parent is not a worker. If the parent's own Sub fails, or its reducer
 throws, only the parent's run stops. `parentScope` stays open, because you opened it, so the workers keep
@@ -206,10 +221,10 @@ own beside `parent-and-workers.ts`.
 
 ```ts
 import { Cmd, defineMachine } from "@kampus/tea";
-import { type EffectRun, run, spawn, stop, tell } from "@kampus/tea/effect";
+import { type EffectRun, run, spawn, stop } from "@kampus/tea/effect";
 import { Context, Effect, Layer, type Scope } from "effect";
 import { z } from "zod";
-import { type ParentMsg, type ParentState, parent } from "./parent-and-workers";
+import type { ParentMsg, ParentState } from "./parent-and-workers";
 
 /** Write one line to the process's terminal. */
 export const writeLine = Cmd.define("write_line", {
@@ -295,7 +310,7 @@ export const spawnProcess = <E>(
       }),
     enrol: (process) => Effect.sync(() => processes.set(id, process)),
     remove: Effect.sync(() => processes.delete(id)),
-    notify: tell(parent, parentRun, { _tag: "child_stopped", id }),
+    notify: parentRun.send({ _tag: "child_stopped", id }),
   });
 
 /** Stop one running process. Any other id is a no-op. */
@@ -331,43 +346,61 @@ You do not guard any of these in host code.
   can call `stop`, even though the parent's `dispatch` waits for that handler.
 - **Stopping a child twice is safe.** The second `stop` succeeds and sends no
   second notice.
-- **`tell` promises queued, not handled.** It puts the Msg on the receiver's
+- **`send` promises queued, not handled.** It puts the Msg on the receiver's
   line and answers at once, before the receiver's step has run. A result comes
-  back later as its own Msg. So a child can tell its parent from a Cmd handler,
-  the parent can answer from its own, and neither stops. On the Promise engine the
+  back later as its own Msg. So a child can send to its parent from a Cmd handler,
+  the parent can answer from its own, and neither stops. The Promise engine's
   booted run has
-  [`send`](./run-on-the-promise-engine.md#4-send-to-another-machine-without-waiting),
-  which gives the same three answers.
-- **`tell` says where the Msg stands, in three words.** `"queued"` means it is
-  on the line. `"stopped"` means the receiver is stopping or has stopped, so it
-  is not. `"no_cell"` means the receiver's current State has no cell for it, so
-  it is not. Tuval sent a notice the parent no longer took and logged an error
-  per spawn ([phoenix #8927](https://github.com/kamp-us/phoenix/issues/8927)).
-- **`tell` takes only the handle `ready` gives.** That is an `EffectRun`, or a
-  spread of one. It carries the run's line, and the type asks for it. An `EffectRuntime` built by hand does not compile as `tell`'s
-  argument, so a `notify` cannot lose its notice to one. The handle straight from
-  `run` does not compile either, with a store or without one. Wait for `ready`.
-- **Two `tell`s from one sender fold in the order they were sent.**
-- **A Msg whose cell is gone by its turn is dropped without a word.** It does
-  not end the process, with or without an `onError`.
+  [`send`](./run-on-the-promise-engine.md#4-send-to-another-machine-without-waiting)
+  too, with the same three answers.
+- **`send` says where the Msg stands, in three words.** `"stopped"` means the
+  receiver is stopping or has stopped, so the Msg is not on the line, and it
+  comes first. `"no_cell"` means the receiver's current State has no cell for it,
+  so it is not on the line either. `"queued"` means it is. Tuval sent a notice the
+  parent no longer took and logged an error per spawn
+  ([phoenix #8927](https://github.com/kamp-us/phoenix/issues/8927)).
+- **`send` reads the receiver when the Effect runs.** `worker.send(msg)` on its
+  own checks and queues nothing. Make one, stop the run, then run it, and the
+  answer is `"stopped"`. Run it twice and it sends twice.
+- **Only the handle `ready` gives has `send`.** That is an `EffectRun`. The handle
+  straight from `run` has none, with a store or without one, and neither does an
+  `EffectRuntime` built by hand. `send` is bound to its run and reads that run's
+  own machine, so `const { send } = worker` and a spread of the run both work.
+- **Two sends from one sender fold in the order they ran.**
+- **A Msg whose cell is gone by its turn never changes the State.** Without a
+  logged store it is dropped without a word, with or without an `onError`.
 - **A failed save of the receiver reaches the receiver's `onError`.** It does
   not come back to the sender, and `spawn` does not report it.
 
-Four things stay yours:
+These stay yours:
 
-- **A cast past `tell`'s type can lose the notice.** A hand-built object cast
-  past it has no line. On it, `tell` dies with a defect. This is the one way
-  `tell` fails. In `notify`, that defect ends the fiber unseen, so the parent is never told.
+- **A logged receiver reports a Msg whose cell is gone by its turn.** With a
+  store such as `eventSourcedStore`, the log records the refusal and the
+  receiver's `onError` gets a `NoCellError` under `"follow-up"`. Pass an `onError`
+  there: the default sink rethrows it, which ends the process.
 - **`"no_cell"` reads the State as it is now.** Msgs already on the line have
   not folded yet. A Msg that only a queued one makes acceptable answers
   `"no_cell"`, so wait for the first one's result before sending the second.
-- **`idle()` and `dispatch` speak for one run.** A machine waiting on a `tell`
+- **A result belongs to a request.** `dispatch` can settle while the work it
+  asked another machine for is still going. Keep the request's id in the State
+  that waits and declare it as the machine's `identity`, so another request's
+  answer is dropped before `update` runs. See
+  [Ignore an answer that arrives too late](./ignore-a-late-answer.md). Making ids,
+  deciding who may send, and retrying are your host's.
+- **Check what comes from outside.** `send` reads the State, not the shape of the
+  Msg. Validate a value from outside the program before you send it. Hand a caller
+  that may send one Msg a callback typed for that Msg alone, such as
+  `(msg: Place) => Effect.Effect<TellAnswer>`. The run's own `send` fits it, and
+  a reply you add to the run's Msgs later does not reach that caller.
+- **A Cmd handler ends in a Msg or nothing.** End one that only sends with
+  `Effect.asVoid(parentRun.send(msg))`.
+- **`idle()` and `dispatch` speak for one run.** A machine waiting on a Msg
   from another run looks quiet to its own `idle()`. Wait for its State, or use
   `done()` with a `terminal`.
 - **Two hand-written waiting `dispatch` calls into each other can still stop
   both machines.** A step ends only when its Cmd handlers return, and `dispatch`
   waits for the receiver's step. A handler in each machine waiting on the other
-  is a ring, and tea has no lock-up detector. Use `tell` there.
+  is a ring, and tea has no lock-up detector. Use `send` there.
 
 Stop a child with `stop`, or by closing its scope. `child.run.stop()` is not
 one of them: it stops the run and leaves the scope open, so the entry stays in
@@ -377,4 +410,25 @@ your table and the parent is not told.
 safe on an id the table does not hold. `Map.delete` is.
 
 The page's examples are `examples/parent-and-workers.ts`,
-`examples/parent-and-workers-effect.ts` and `examples/process-tree-effect.ts`.
+`examples/parent-and-workers-effect.ts`, `examples/parent-and-workers-main.ts` and
+`examples/process-tree-effect.ts`.
+
+## Upgrade from `tell`
+
+`tell` is gone from `@kampus/tea/effect`. The run knows its own machine, so drop
+the first argument and call the run `ready` gives:
+
+| Before | After |
+|---|---|
+| `yield* tell(parent, parentRun, msg)` | `yield* parentRun.send(msg)` |
+| `notify: tell(parent, parentRun, msg)` | `notify: parentRun.send(msg)` |
+
+It is still an Effect that checks and queues when it runs. The three answers and
+`TellAnswer` are unchanged.
+
+- `ready` now succeeds with an object of its own, not the handle `run` yielded. If
+  you compare handles or key a `Map` by one, use the ready run throughout.
+- A handle cast past its type, such as `{} as EffectRun<S, M>`, used to give an
+  Effect that died with tea's own "needs a run handle" error. It has no `send`
+  now, so the call throws JavaScript's `TypeError` at once, before there is an
+  Effect. `Effect.exit` around the result does not catch it.

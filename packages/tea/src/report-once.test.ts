@@ -15,6 +15,7 @@ import {
   type RuntimeErrorPhase,
   type Sub,
 } from "./index";
+import type { Postable } from "./internal/engine/loop";
 import { tellRun } from "./internal/engine/tell";
 import { run } from "./promise";
 
@@ -114,6 +115,7 @@ describe("failed boot refusals stay visible", () => {
       onError: (error, context) =>
         reports.push({ error, phase: context.phase }),
     });
+    const line = booting as unknown as Postable<{ n: number }, Msg>;
     if (alreadyReported) {
       booting.onBoot(() => {
         throw failure;
@@ -126,8 +128,8 @@ describe("failed boot refusals stay visible", () => {
 
     for (const _ of ["first", "second", "third"]) {
       // A failed boot gives no ready run, so there is no `send`: post to the
-      // line itself, as a Sub or the Effect engine's `tell` can.
-      expect(tellRun(bootMachine, booting, { _tag: "inc" })).toBe("queued");
+      // line itself, as a Sub can.
+      expect(tellRun(bootMachine, line, { _tag: "inc" })).toBe("queued");
       await expect(booting.dispatch({ _tag: "inc" })).rejects.toBe(failure);
       expected.push({ error: failure, phase: "follow-up" });
       expect(reports).toEqual(expected);

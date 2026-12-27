@@ -343,4 +343,5 @@ drop the first argument and call the run:
 The three answers and `TellAnswer` are unchanged. A handle cast past its type,
 such as `{} as Run<S, M>`, used to throw tea's own "needs a run handle" error.
 It has no `send` now, so the call throws JavaScript's `TypeError`, still at the
-call. The Effect engine's `tell` is unchanged.
+call. The Effect engine's `tell` is gone in the same release: see
+[its upgrade](./run-many-machines.md#upgrade-from-tell).

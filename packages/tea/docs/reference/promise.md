@@ -18,7 +18,7 @@ import { … } from "@kampus/tea/promise";
 | [`PromiseRunOptions`](#PromiseRunOptions) | Type | stable | The options of the Promise engine's `run`. |
 | [`run`](#run) | Function | stable | Start a machine on the Promise engine and return its runtime. |
 | [`Run`](#Run) | Interface | stable | What a BootingRun's `ready` resolves to: a booted Runtime with `send`, which puts a Msg on this run's line without waiting for it. |
-| [`TellAnswer`](#TellAnswer) | Type | stable | What `send` on the Promise engine and `tell` on the Effect engine answer, at once, about the Msg they were handed. |
+| [`TellAnswer`](#TellAnswer) | Type | stable | What a ready run's `send` answers, at once, about the Msg it was handed, the same on both engines. |
 
 ## Declarations
 
