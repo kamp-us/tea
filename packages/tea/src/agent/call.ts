@@ -21,6 +21,7 @@ import { describeError } from "../describe-error";
 import {
   Cmd,
   type CmdOf,
+  type LoggedCmd,
   type MalformedResult,
   type TaggedError,
 } from "../index";
@@ -193,14 +194,9 @@ function runCmdDef<P extends string, R>(
     loggedCmd: {
       keep: (cmd) => (requestOf === undefined ? cmd : withoutPayload(cmd)),
       restore: (kept, state) => {
-        // Only a reader of the log gets here with no id, as a wake refuses the
-        // call first (`brainRunFrom`). It is shown what the log holds.
-        if (requestOf === undefined || kept.id === undefined) return kept;
+        if (requestOf === undefined || kept.input.payload !== null) return kept;
         const input = requestOf(state, kept.id);
-        if (input === null) return null;
-        // A prompt an older log holds is handed out as written, whatever the
-        // State would build now.
-        return kept.input.payload !== null ? kept : { ...kept, input };
+        return input === null ? null : { ...kept, input };
       },
     },
   });
@@ -243,21 +239,35 @@ export const brainRun = runCmdDef<"act", LlmOk<"act", BrainOutputs>>();
  * {@link brainRun} for an agent whose State holds what the prompt is built from:
  * a durable log keeps its owed brain Cmds without the prompt, and `requestOf`
  * builds the request again from the State when the run hands the Cmd out.
- * `requestOf(state, id)` answers `null` unless the State is waiting on the call
- * `id`.
+ *
+ * `awaits(state, id)` says whether the State is waiting on the call `id`. A call
+ * it is not waiting on is never handed out, whichever way the log holds it. One
+ * an older log holds with its prompt is handed out as written, and `requestOf`
+ * is not asked.
  *
  * An owed call logged with no id, by a version from before calls had one, refuses
  * the wake: nothing says whether the State waits on that call or on another, and
  * its answer would be dropped for the id it lacks.
  */
-export const brainRunFrom = (
-  requestOf: (state: unknown, id: string | undefined) => LlmCall<"act"> | null,
-) =>
-  refusingOwed(
-    runCmdDef<"act", LlmOk<"act", BrainOutputs>>(requestOf),
-    (owed) =>
-      (owed as LlmRunCmd<"act">).id === undefined ? UNIDENTIFIED_CALL : null,
+export function brainRunFrom(source: {
+  readonly awaits: (state: unknown, id: string) => boolean;
+  readonly requestOf: (state: unknown) => LlmCall<"act">;
+}) {
+  const def = runCmdDef<"act", LlmOk<"act", BrainOutputs>>(source.requestOf);
+  const logged = def.loggedCmd as LoggedCmd<LlmRunCmd<"act">>;
+  const awaitedOnly: LoggedCmd<LlmRunCmd<"act">> = {
+    keep: logged.keep,
+    restore: (kept, state) => {
+      // Only a reader of the log gets here with no id, as a wake refuses the
+      // call first. It is shown what the log holds.
+      if (kept.id === undefined) return kept;
+      return source.awaits(state, kept.id) ? logged.restore(kept, state) : null;
+    },
+  };
+  return refusingOwed(Object.assign(def, { loggedCmd: awaitedOnly }), (owed) =>
+    (owed as LlmRunCmd<"act">).id === undefined ? UNIDENTIFIED_CALL : null,
   );
+}
 
 const UNIDENTIFIED_CALL =
   'is a model call ("resilient_run") logged without a call id, by an earlier version of tea, ' +

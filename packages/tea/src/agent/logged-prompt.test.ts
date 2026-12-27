@@ -18,7 +18,7 @@
 import { cpSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { Cmd, Schema } from "../index";
 import { applyCell, logLedger, logUpdates, StoreRefusedError } from "../index";
@@ -82,8 +82,9 @@ async function start(
   onError: (error: unknown) => void = (error) => {
     throw error;
   },
+  engine: typeof run = run,
 ): Promise<Running> {
-  return (await run(
+  return (await engine(
     wired.machine as never,
     {
       ...wired,
@@ -382,25 +383,29 @@ describe("a call the State no longer waits on", () => {
 
 // The same cases on the Effect engine are in `src/effect/logged-prompt.test.ts`.
 describe("a call owed by a released writer's log, on the Promise engine", () => {
-  const wake: Wake = async ({ store, onError, handed }) => {
-    const wired = wiredFor();
-    const rt = await start(
-      {
-        ...wired,
-        interpret: {
-          ...wired.interpret,
-          resilient_run: (...args: Parameters<Brain>) => {
-            handed.push(args[0]);
-            return (wired.interpret.resilient_run as Brain)(...args);
+  const wakeOn =
+    (engine: typeof run): Wake =>
+    async ({ store, onError, handed }) => {
+      const wired = wiredFor();
+      const rt = await start(
+        {
+          ...wired,
+          interpret: {
+            ...wired.interpret,
+            resilient_run: (...args: Parameters<Brain>) => {
+              handed.push(args[0]);
+              return (wired.interpret.resilient_run as Brain)(...args);
+            },
           },
-        },
-      } as Wiring,
-      store,
-      onError,
-    );
-    await rt.idle();
-    await rt.stop();
-  };
+        } as Wiring,
+        store,
+        onError,
+        engine,
+      );
+      await rt.idle();
+      await rt.stop();
+    };
+  const wake = wakeOn(run);
 
   it.each(
     releasedLogs,
@@ -412,6 +417,15 @@ describe("a call owed by a released writer's log, on the Promise engine", () => 
     unidentifiedLogs,
   )("0.40.1 (no call id), $lostIn, $tail, $stand: the wake is refused", async (log) => {
     await expectWakeRefused(log, wake);
+  });
+
+  it.each(
+    unidentifiedLogs,
+  )("0.40.1 (no call id), $lostIn, $tail, $stand: an engine from another install refuses too", async (log) => {
+    vi.resetModules();
+    const other = await import("../promise");
+    expect(other.run).not.toBe(run);
+    await expectWakeRefused(log, wakeOn(other.run));
   });
 
   it("refuses a call with neither an id nor its prompt, and confirms nothing", async () => {

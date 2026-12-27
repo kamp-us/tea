@@ -12,7 +12,7 @@ import {
   logLedger,
   logState,
   logUpdates,
-  StoreRefusedError,
+  type StoreRefusedError,
 } from "../../index";
 import { fileJournal } from "../../node";
 import { eventSourcedStore } from "../../persistence";
@@ -192,14 +192,17 @@ export const unidentifiedLogs = (
   ),
 );
 
-/** The refusal `error` is, or carries as its cause: the Effect engine wraps it. */
+/**
+ * The refusal `error` is, or carries as its cause: the Effect engine wraps it. Told by its tag,
+ * as an engine from another copy of tea throws that copy's class.
+ */
 function refusalIn(error: unknown): StoreRefusedError {
-  const refusal =
-    error instanceof StoreRefusedError
-      ? error
-      : (error as { cause?: unknown } | undefined)?.cause;
-  if (!(refusal instanceof StoreRefusedError)) throw error;
-  return refusal;
+  const refusals = [error, (error as { cause?: unknown } | undefined)?.cause];
+  const refusal = refusals.find(
+    (e) => (e as { _tag?: unknown } | undefined)?._tag === "store_refused",
+  );
+  if (refusal === undefined) throw error;
+  return refusal as StoreRefusedError;
 }
 
 /**
