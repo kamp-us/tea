@@ -155,6 +155,7 @@ export class RecoveryUndeclaredError extends Error {
         `and this run's store keeps a log, so it can restart with that work owed. The handler was not called. ` +
         `Declare it on the cell in \`interpret\`: \`${operations[0]}: recover(handler, choice)\`, with \`recover\` from the engine \`run\` comes from. ` +
         `The choice is ${HOW}. ` +
+        `An agent takes it as \`recovery\` on each \`tool()\` and as \`modelRecovery\` on \`defineAgent\`, for its "resilient_run" and "compact_run" calls. ` +
         `A function wrapped around a declared cell does not carry the declaration: call \`recover\` on the outermost one.`,
     );
   }

@@ -11,6 +11,7 @@
 
 import { describeError } from "../describe-error";
 import { Outcome } from "../index";
+import { declareRecovery } from "../internal/engine/recovery";
 import { MsgType } from "../protocol";
 import {
   type BrainOutputs,
@@ -41,6 +42,33 @@ const MALFORMED = "malformed_result";
 export type PlainModel<Msg, T = unknown> = (
   messages: readonly Msg[],
 ) => Promise<T>;
+
+/**
+ * What a restart may do with a model call whose answer never came back: the turn's
+ * own call and the one that writes a compaction summary.
+ *
+ *   - `repeat`: call the model again. The lost call may have been answered and
+ *     billed, so this can cost a second call.
+ *   - `hold`: never call it again. The run ends its call with the call's id, and
+ *     `check` says what a person looks at. An answer found for a turn's call can be
+ *     dispatched with `answerTo`; a summary's cannot, so that run stays held.
+ *
+ * The model function is given messages and no key, so there is no `receipt` or
+ * `query` to declare.
+ */
+export type ModelRecovery =
+  | { readonly _tag: "repeat" }
+  | { readonly _tag: "hold"; readonly check: string };
+
+/** Declare the one policy on a model call's cell, keyed by the call's id. */
+export function modelCell<F>(cell: F, recovery: ModelRecovery | undefined): F {
+  if (recovery === undefined) return cell;
+  const key = (cmd: { readonly id?: string }) => cmd.id ?? "a call with no id";
+  return declareRecovery(
+    cell,
+    recovery._tag === "hold" ? { ...recovery, key } : recovery,
+  ) as F;
+}
 
 /**
  * The model the core calls: the whole request in, the model's raw answer out.

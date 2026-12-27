@@ -131,7 +131,13 @@ import {
   type AgentTimerMsg,
   agentEvents,
 } from "./machine";
-import { type AgentModel, brainHandler, compactHandler } from "./model";
+import {
+  type AgentModel,
+  brainHandler,
+  compactHandler,
+  type ModelRecovery,
+  modelCell,
+} from "./model";
 import { createMonitoredRun } from "./run";
 import {
   isAwaitingRetry,
@@ -227,6 +233,8 @@ export interface AgentConfigCore<T extends AnyToolDef, D = never> {
    * `llm` failure, not a throw.
    */
   readonly model: AgentModel;
+  /** What a restart may do with a model call whose answer never came back. */
+  readonly modelRecovery?: ModelRecovery;
   /**
    * The system prompt, stored ON THE MODEL at `init` (`AgentState.instructions`)
    * rather than closed over — so a replay reproduces the exact prompt that ran,
@@ -563,7 +571,10 @@ export function createAgent<T extends AnyToolDef, D = never>(
   // The one handler that invokes the model: the config's `model` around the
   // brain call's parse, returning the outcome the engine mints into
   // `resilient_run_ok` / `resilient_run_err` (ADR 0021).
-  const invokeBrain = brainHandler(config.model);
+  const invokeBrain = modelCell(
+    brainHandler(config.model),
+    config.modelRecovery,
+  );
 
   type State = AgentStateOf<R, D>;
 
@@ -1646,7 +1657,10 @@ export function createAgent<T extends AnyToolDef, D = never>(
     // it changes.
     const toolCellsInterpret =
       concurrency > 1 ? fanOutInterpret<T>(tools.interpret) : tools.interpret;
-    const summarize = compactHandler(config.model, opts?.clock ?? Date.now);
+    const summarize = modelCell(
+      compactHandler(config.model, opts?.clock ?? Date.now),
+      config.modelRecovery,
+    );
     const nonBrainInterpret = {
       ...toolCellsInterpret,
       [MsgType.CompactRun]: summarize,

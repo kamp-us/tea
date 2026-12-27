@@ -14,6 +14,7 @@ import {
   refuseFencedRunWithoutSink,
 } from "../internal/engine/builtins";
 import {
+  alreadyHandedOut,
   type DriveFailureProbe,
   type DriveWatch,
   driveFailure,
@@ -421,6 +422,10 @@ export type DriveToDoneOptions<
  *     not count as live; a machine that depends on one declares it as a Sub. A
  *     stall that a Cmd handler's failure left rejects with that failure instead
  *     (the bullet after next).
+ *     An operation a logged run left owed (its handler returned `owed()`, or a
+ *     restart could not settle it) is named in the message, with its key and
+ *     what to check next, and is the error's `cause`. It ends the drive whenever
+ *     it leaves the run with nothing live, also after that first check.
  *   - `QuiescenceTimeoutError` when `start`'s follow-up chain never settles —
  *     the SAME cap `dispatch` and `idle()` already reject on (invariant 6), not a
  *     second clock. A livelocking machine surfaces as its own failure class.
@@ -576,7 +581,9 @@ export async function driveToDone<
     // quiescence cap) surface here instead of floating as an unhandled rejection
     // while the terminal await parks forever.
     const msg = typeof start === "function" ? start(booted) : start;
-    const dispatched = runtime.dispatch(msg);
+    const dispatched = Object.is(msg, alreadyHandedOut)
+      ? runtime.idle()
+      : runtime.dispatch(msg);
     dispatched.catch((error: unknown) => {
       dispatchFailure = { error };
       hearLateDispatchFailure();
@@ -593,12 +600,23 @@ export async function driveToDone<
       const stalled = !settles(parked) && isStalled(runtime);
       const cause = watch?.release(stalled);
       if (stalled) {
-        // An operation left owed is why nothing is coming, and says what to check.
         throw cause === undefined
-          ? (watch?.owed() ?? new DriveStalledError(parked))
+          ? new DriveStalledError(parked, watch?.owed())
           : cause.error;
       }
-      return terminal;
+      // An operation left owed later leaves nothing coming either, and no failure
+      // says so: check again each time.
+      const leftOwed = new Promise<never>((_resolve, reject) => {
+        watch?.onOwed(() => {
+          const check = () => {
+            const at = runtime.getState();
+            if (!over && !settles(at) && isStalled(runtime))
+              reject(new DriveStalledError(at, watch?.owed()));
+          };
+          runtime.idle().then(check, reject);
+        });
+      });
+      return Promise.race([terminal, leftOwed]);
     });
     // `cancelFailed` rides the race for the mid-run abort: `started` cannot
     // carry the cancel's rejection, having usually resolved long before the

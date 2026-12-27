@@ -360,18 +360,25 @@ export class DriveFailedError<S> extends Error {
  * the dispatch quiesces — is not stalled and the drive keeps waiting; this names
  * only the case where the runtime itself can prove nothing is coming. When a Cmd
  * handler's failure is what left the run with nothing to do, the drive rejects
- * with that failure itself instead.
+ * with that failure itself instead. When it is an operation a logged run left owed,
+ * the message names it and `cause` is its `UnresolvedDeliveryNotice`.
  */
 export class DriveStalledError<S> extends Error {
   override readonly name = "DriveStalledError";
   readonly _tag = "DriveStalledError" as const;
-  constructor(public readonly state: S) {
+  constructor(
+    public readonly state: S,
+    /** An operation the run left owed, when that is why nothing is coming. */
+    owed?: Error,
+  ) {
     super(
       `@kampus/tea: driveToDone stalled — the start chain quiesced on a State ` +
         `that is neither terminal nor failed, with no live Sub and no Cmd in ` +
         `flight to move it further. Read \`error.state\` for the State it ` +
         `parked on; if a later transition was expected, the machine needs a ` +
-        `Sub (or a Cmd) that delivers it.`,
+        `Sub (or a Cmd) that delivers it.` +
+        (owed === undefined ? "" : ` It waits on this: ${owed.message}`),
+      owed === undefined ? undefined : { cause: owed },
     );
   }
 }

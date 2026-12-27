@@ -4,9 +4,11 @@
  * the agent core, which is the only caller.
  */
 
-import type { Interpret } from "../index";
+import { owed } from "../index";
+import { carryRecovery } from "../internal/engine/recovery";
+import { oweHandler } from "../internal/engine/store-session";
 import { cmdEdgeOf, detachWorkOf } from "../pure/core";
-import type { AnyToolDef, ToolCmd, ToolMsg, ToolsCtx } from "./tool";
+import type { AnyToolDef, ToolRouter } from "./tool";
 
 /** One interpret cell, erased of its per-tool narrowing. */
 type AnyCell = (
@@ -54,15 +56,15 @@ type AnyCell = (
  * exact function `toolRouter` built.
  */
 export function fanOutInterpret<T extends AnyToolDef>(
-  interpret: Interpret<ToolMsg<T>, ToolCmd<T>, ToolsCtx<T>>,
-): Interpret<ToolMsg<T>, ToolCmd<T>, ToolsCtx<T>> {
+  interpret: ToolRouter<T>["interpret"],
+): ToolRouter<T>["interpret"] {
   // The Cmd's identity names the run and turn, including backfills of the batch.
   const releases = new Map<string, Promise<void>>();
   const fanned: Record<string, AnyCell> = {};
   for (const [type, cell] of Object.entries(
     interpret as unknown as Record<string, AnyCell>,
   )) {
-    fanned[type] = async (cmd, ctx, dispatch) => {
+    const fan: AnyCell = async (cmd, ctx, dispatch) => {
       const edge = cmdEdgeOf(ctx);
       const detach = detachWorkOf(ctx);
       // Launched, NOT awaited — this one line is the overlap.
@@ -73,6 +75,7 @@ export function fanOutInterpret<T extends AnyToolDef>(
       // are still pending.
       const settled = work.then(async (follow) => {
         await prior;
+        if (follow === owed()) return oweHandler(ctx);
         const msg = edge(cmd, follow);
         if (msg === undefined || msg === null) return;
         dispatch?.(msg as never);
@@ -89,6 +92,8 @@ export function fanOutInterpret<T extends AnyToolDef>(
       detach(settled);
       return undefined;
     };
+    // The tool behind the cell is the same one, so what a restart may do is too.
+    fanned[type] = carryRecovery(fan, cell);
   }
-  return fanned as unknown as Interpret<ToolMsg<T>, ToolCmd<T>, ToolsCtx<T>>;
+  return fanned as unknown as ToolRouter<T>["interpret"];
 }

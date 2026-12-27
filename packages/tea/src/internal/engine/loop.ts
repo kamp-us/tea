@@ -360,11 +360,28 @@ export interface DriveWatch {
   release(take: boolean): { readonly error: unknown } | undefined;
   /** An operation this run left owed, when there is one: why nothing is coming. */
   owed(): UnresolvedDeliveryNotice | undefined;
+  /** Call `heard` each time another operation is left owed. */
+  onOwed(heard: () => void): void;
   /** A failure the drive did not reject with, and can no longer hold: to the sink. */
   late(error: unknown): void;
 }
 
 export const driveFailure: unique symbol = Symbol("kampus-tea.driveFailure");
+
+/**
+ * What a drive over a log dispatches in place of a start Msg when the boot already
+ * handed out the work the log owed: nothing, and it waits for that work.
+ */
+export const alreadyHandedOut: unique symbol = Symbol(
+  "kampus-tea.alreadyHandedOut",
+);
+
+/** Whether this run's boot found work on its log and handed it out, or holds it. */
+export const wokeOwing: unique symbol = Symbol("kampus-tea.wokeOwing");
+
+export interface WokeOwingProbe {
+  readonly [wokeOwing]: () => boolean;
+}
 
 export interface DriveFailureProbe {
   readonly [driveFailure]: () => DriveWatch;
@@ -399,6 +416,7 @@ export interface Postable<S, M> {
 export interface LoopHandle<S, M>
   extends LiveWorkProbe,
     DriveFailureProbe,
+    WokeOwingProbe,
     Postable<S, M>,
     InstalledStateRead<S> {
   dispatch(msg: M, opts?: DispatchOptions): Promise<void>;
@@ -1044,6 +1062,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         return taken;
       },
       owed: () => standing.values().next().value,
+      onOwed: (heard) => void owedHeard.add(heard),
       late: reportUndelivered,
     };
   }
@@ -1273,7 +1292,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           if (own.failed || !canCompleteDelivery()) return;
           if (!own.owed) return confirm(id);
           // The handler said so itself, so it is kept for a drive to end on, not reported.
-          standing.set(
+          stand(
             id,
             notice(
               { id, effect },
@@ -1330,6 +1349,12 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   // The operations this run knows are owed and is not working on. A drive that finds
   // nothing live ends on the first one.
   const standing = new Map<DeliveryId, UnresolvedDeliveryNotice>();
+  const owedHeard = new Set<() => void>();
+
+  function stand(id: DeliveryId, said: UnresolvedDeliveryNotice): void {
+    standing.set(id, said);
+    for (const heard of owedHeard) heard();
+  }
 
   async function confirm(id: DeliveryId): Promise<void> {
     await session?.write((store) => store.confirmEffect(id));
@@ -1356,7 +1381,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   /** Say that an operation is still owed, by its key and what would settle it. */
   function unresolved(...facts: Parameters<typeof notice>): void {
     const said = notice(...facts);
-    standing.set(facts[0].id, said);
+    stand(facts[0].id, said);
     report(said, "interpret");
   }
 
@@ -1822,6 +1847,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     store === undefined ? config.init(null, config.ctx) : null;
   if (storeless !== null) state = storeless[0];
 
+  let owing = false;
   async function boot(): Promise<void> {
     // Boundary parse (invariant 8): `store.load()` returns `unknown`;
     // `store.migrate(raw)` is the required parse — `S` on a recognized shape,
@@ -1851,6 +1877,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       const fresh: OwedEffect<C>[] = [];
       for (const source of recovered.pending)
         fresh.push(...(await stepLogged(source, true)));
+      owing = fresh.length + recovered.owed.length > 0;
       admitReady();
       await publishLogged(state, undefined, fresh, recovered.owed);
       return;
@@ -2100,6 +2127,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   const core: LoopHandle<S, M> = {
     [liveWork]: () => ({ subs: subRegistry.size, cmds: inFlight.size }),
     [driveFailure]: watchForDrive,
+    [wokeOwing]: () => owing,
     [post]: postMsg,
     [installedState]: () => installed,
     dispatch: dispatchToQuiescence,
