@@ -2,16 +2,17 @@
  * `examples/live-search.ts` moves one search from Submit to live, and
  * `examples/live-search-walk.ts` shows what breaks without its two checks.
  *
- * They gate sections 5 to 8 of the ignore-a-late-answer how-to: the page shows
- * both files (`docs/page-mirrors.ts` holds the row). Here they run against a
+ * They gate sections 5 to 7 of the ignore-a-late-answer how-to: the page shows
+ * regions of both files (`docs/page-mirrors.ts` holds the row). Here they run against a
  * service the test answers by hand, and every step a run took is compared with
  * `replay` over the Msgs applied so far. What a component adds (redraw, hide,
- * unmount) is in `docs/how-to/live-search.test.tsx`.
+ * unmount) is in `docs/how-to/live-search.test.tsx`, and the Effect engine in
+ * `effect/live-search.test.ts`.
  */
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   type Ask,
@@ -29,15 +30,6 @@ import {
   submitHandlers,
   submitSearch,
 } from "../examples/live-search";
-import {
-  background,
-  byText,
-  ended,
-  failedLatest,
-  foundLatest,
-  searchOnce,
-  stillWaiting,
-} from "../examples/live-search-walk";
 import { heldService, quiet } from "./docs/how-to/live-search-service";
 import {
   cacheDir,
@@ -57,6 +49,16 @@ import {
 import { memoryJournal, memoryStore } from "./mem";
 import { eventSourcedStore } from "./persistence";
 import { run } from "./promise";
+
+// The walk is a script: importing it runs it, and this keeps what it prints.
+const log = vi.spyOn(console, "log").mockImplementation(() => {});
+const { background, byText } = await import("../examples/live-search-walk");
+const printed = log.mock.calls.map(([line]) => line).join("\n");
+log.mockRestore();
+const page = readFileSync(
+  join(PKG_ROOT, "docs/how-to/ignore-a-late-answer.md"),
+  "utf8",
+);
 
 type FieldName = Ask["field"];
 const edited = (query: string, field: FieldName = "title"): LiveMsg => ({
@@ -606,29 +608,9 @@ describe("a wait that is restored", () => {
 });
 
 describe("examples/live-search-walk.ts", () => {
-  it("shows the text alone first failing at the older attempt's reply", () => {
-    const failed = {
-      _tag: "failed",
-      query: "tea",
-      attempt: 3,
-      reason: "unavailable",
-    };
-    expect(failedLatest).toEqual({
-      agreed: failed,
-      text: { _tag: "found", query: "tea", attempt: 3, results: ["old"] },
-      attempt: failed,
-    });
-    const found = {
-      _tag: "found",
-      query: "tea",
-      attempt: 3,
-      results: ["new"],
-    };
-    expect(foundLatest).toEqual({
-      agreed: found,
-      text: failed,
-      attempt: found,
-    });
+  it("prints what the how-to says it prints", () => {
+    expect(printed).toContain("stuck row: waiting, 1 read still on");
+    expect(page).toContain(`\`\`\`text\n${printed}\n\`\`\``);
   });
 
   it.each([
@@ -658,38 +640,21 @@ describe("examples/live-search-walk.ts", () => {
         return JSON.stringify(after(byText, n)) !== right;
       });
     expect(differs).toEqual([6]);
-  });
-
-  it("finds by replay the handler that never leaves waiting", () => {
-    expect(stillWaiting).toEqual({ tag: "waiting", reads: 1 });
-    expect(ended).toEqual({ tag: "failed", reads: 0 });
+    expect(after(liveSearch, 6).title).toMatchObject({
+      _tag: latest,
+      attempt: 3,
+    });
+    expect(after(byText, 6).title._tag).toBe(first);
   });
 
   it("keeps a one-sided row outside the promise", () => {
     expect(Object.keys(background.found)).toEqual(["found"]);
-  });
-
-  it("runs both versions to the same answer", async () => {
-    const found = {
-      ...emptySearch,
-      title: { _tag: "found", query: "tea", attempt: 1, results: ["tea"] },
-    };
-    expect(await searchOnce(async (query) => [query])).toEqual([found, found]);
-    const malformed = {
-      ...emptySearch,
-      title: { _tag: "failed", query: "tea", attempt: 1, reason: "malformed" },
-    };
-    expect(await searchOnce(async () => "tea")).toEqual([malformed, malformed]);
   });
 });
 
 describe("what the compiler says", { timeout: 120_000 }, () => {
   const example = readFileSync(
     join(PKG_ROOT, "examples/live-search.ts"),
-    "utf8",
-  );
-  const page = readFileSync(
-    join(PKG_ROOT, "docs/how-to/ignore-a-late-answer.md"),
     "utf8",
   );
   const compile = (files: Record<string, string>) =>

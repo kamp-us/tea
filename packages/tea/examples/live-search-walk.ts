@@ -1,40 +1,51 @@
-// #region text-alone
 import { type Cmd, replay, type Transitions } from "@kampus/tea";
 import { driveToDone, run } from "@kampus/tea/promise";
 import {
-  type Ask,
   type Field,
-  type Find,
+  isCurrent,
   type LiveMsg,
   liveRunners,
   liveSearch,
   type Reply,
+  type ReplyCheck,
   type Search,
   settle,
   submitHandlers,
   submitSearch,
+  type Waiting,
   type WaitingRow,
   waitingRow,
-} from "./live-search";
+} from "./live-search.ts";
 
-// Wrong on purpose: a reply counts when its text is the field's text.
-function settleByText(s: Search, m: Reply): Search {
-  const { query, attempt } = s[m.ask.field];
-  if (m.ask.query !== query) return s;
-  const next: Field =
-    m._tag === "found"
-      ? { _tag: "found", query, attempt, results: m.results }
-      : { _tag: "failed", query, attempt, reason: m.reason };
-  return { ...s, [m.ask.field]: next };
-}
-export const byText: typeof liveSearch = {
-  ...liveSearch,
-  update: {
-    ...liveSearch.update,
-    found: (s, m) => [settleByText(s, m), []],
-    failed: (s, m) => [settleByText(s, m), []],
-  },
+const show = (field: Field) => {
+  const outcome =
+    field._tag === "found"
+      ? field.results.join()
+      : field._tag === "failed"
+        ? field.reason
+        : "no reply";
+  return `${field._tag} (${outcome})`;
 };
+
+/** The live machine with another reply check, or another waiting row. */
+const liveWith = (
+  counts: ReplyCheck,
+  row: WaitingRow = waitingRow,
+): typeof liveSearch => {
+  const onReply = (s: Search, m: Reply) =>
+    [settle(s, m, counts, row), []] as const;
+  return {
+    ...liveSearch,
+    update: { ...liveSearch.update, found: onReply, failed: onReply },
+  };
+};
+
+// Wrong on purpose: this vouches for any field that shows the same text.
+// #region same-text
+const sameText: ReplyCheck = (field, ask): field is Waiting =>
+  field.query === ask.query;
+// #endregion same-text
+export const byText = liveWith(sameText);
 
 const edit = (query: string): LiveMsg => ({
   _tag: "edited",
@@ -42,37 +53,37 @@ const edit = (query: string): LiveMsg => ({
   query,
 });
 const edits = [edit("tea"), edit("team"), edit("tea")];
-const first: Ask = { field: "title", query: "tea", attempt: 1 };
-const latest: Ask = { field: "title", query: "tea", attempt: 3 };
-const titleAfter = (machine: typeof liveSearch, ...replies: Reply[]) =>
-  replay(machine, { msgs: [...edits, ...replies], ctx: undefined }).state.title;
-
-// The latest attempt fails, then the first one's success arrives last.
-const latestFails: Reply = {
+const lands = (attempt: number): Reply => ({
+  _tag: "found",
+  ask: { field: "title", query: "tea", attempt },
+  results: [`tea from attempt ${attempt}`],
+});
+const fails = (attempt: number): Reply => ({
   _tag: "failed",
-  ask: latest,
+  ask: { field: "title", query: "tea", attempt },
   reason: "unavailable",
-};
-const firstLands: Reply = { _tag: "found", ask: first, results: ["old"] };
-export const failedLatest = {
-  agreed: titleAfter(byText, latestFails), // failed, attempt 3
-  text: titleAfter(byText, latestFails, firstLands), // found ["old"]: wrong
-  attempt: titleAfter(liveSearch, latestFails, firstLands), // failed, attempt 3
-};
+});
 
-// The outcomes reversed: the latest attempt lands, then the first one fails.
-const latestLands: Reply = { _tag: "found", ask: latest, results: ["new"] };
-const firstFails: Reply = { _tag: "failed", ask: first, reason: "unavailable" };
-export const foundLatest = {
-  agreed: titleAfter(byText, latestLands), // found ["new"]
-  text: titleAfter(byText, latestLands, firstFails), // failed: wrong
-  attempt: titleAfter(liveSearch, latestLands, firstFails), // found ["new"]
-};
-// #endregion text-alone
+for (const [latest, first] of [
+  [fails(3), lands(1)],
+  [lands(3), fails(1)],
+] as const) {
+  console.log(`tea, team, tea, then 3 ${latest._tag} and 1 ${first._tag}`);
+  for (const [name, machine] of [
+    ["text alone       ", byText],
+    ["field and attempt", liveSearch],
+  ] as const) {
+    const after = (...replies: Reply[]) =>
+      show(
+        replay(machine, { msgs: [...edits, ...replies], ctx: undefined }).state
+          .title,
+      );
+    console.log(`  ${name}  ${after(latest)} -> ${after(latest, first)}`);
+  }
+}
 
 // #region one-sided
-// A field showing results keeps them when a background read fails. This row
-// makes no `WaitingRow` promise, so leaving `failed` out is a legal refusal.
+// A field showing results keeps them when a background read fails.
 export const background: Pick<
   Transitions<Field, Reply, Cmd<never>>,
   "found"
@@ -86,43 +97,28 @@ export const background: Pick<
 // #region stuck
 // Both cells are there, so this compiles. `failed` never leaves `waiting`.
 const stuckRow: WaitingRow = { ...waitingRow, failed: (s) => [s, []] };
-export const stuck: typeof liveSearch = {
-  ...liveSearch,
-  update: {
-    ...liveSearch.update,
-    failed: (s, m) => [settle(s, m, stuckRow), []],
-  },
-};
-
-const oneFailure = { msgs: [...edits, latestFails], ctx: undefined };
-const { state, subs } = replay(stuck, oneFailure);
-export const stillWaiting = { tag: state.title._tag, reads: subs.length };
-// stillWaiting: { tag: "waiting", reads: 1 }
-
-const settled = replay(liveSearch, oneFailure);
-export const ended = {
-  tag: settled.state.title._tag,
-  reads: settled.subs.length,
-};
-// ended: { tag: "failed", reads: 0 }
+const stuck = replay(liveWith(isCurrent, stuckRow), {
+  msgs: [...edits, fails(3)],
+  ctx: undefined,
+});
+console.log(
+  `stuck row: ${stuck.state.title._tag}, ${stuck.subs.length} read still on`,
+);
 // #endregion stuck
 
-// #region run
-/** Search once with each version and return where each one ends. */
-export function searchOnce(find: Find) {
-  const answered = ({ title }: Search) =>
-    title._tag === "found" || title._tag === "failed";
-  return Promise.all([
-    driveToDone(
-      run(submitSearch, { interpret: submitHandlers(find) }),
-      { _tag: "submitted", field: "title", query: "tea" },
-      answered,
-    ),
-    driveToDone(
-      run(liveSearch, { subscribe: liveRunners(find) }),
-      edit("tea"),
-      answered,
-    ),
-  ]);
-}
-// #endregion run
+// Both versions against one service.
+const find = async (query: string) => [`${query} from the service`];
+const answered = ({ title }: Search) =>
+  title._tag === "found" || title._tag === "failed";
+const submit = await driveToDone(
+  run(submitSearch, { interpret: submitHandlers(find) }),
+  { _tag: "submitted", field: "title", query: "tea" },
+  answered,
+);
+const live = await driveToDone(
+  run(liveSearch, { subscribe: liveRunners(find) }),
+  edit("tea"),
+  answered,
+);
+console.log(`submit: ${show(submit.title)}`);
+console.log(`live: ${show(live.title)}`);

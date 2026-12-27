@@ -188,72 +188,53 @@ write only the Msgs that transitioned to a log. See the
 
 ## 5. Move from Submit to live search
 
-A form with a Submit button asks once per press. A live search asks on every
-edit and drops the read it no longer needs. Both can share the lookup, the
-decoder and the reply rule. The three blocks here are one file, `live-search.ts`.
-
-This State has two fields, `title` and `author`, and each waits on its own
-request. One `identity` names one current request, so here the reply rule is
-`settle`, a pure function that both machines call. An attempt is a number in
-State, so a replay makes the same ones:
+Now search on every edit. Someone types `tea`, `team`, `tea` before any reply,
+so attempts 1 and 3 ask for the same text. Say a reply counts when its text
+matches:
 
 ```ts
-import {
-  type Cmd,
-  defineMachine,
-  type ExhaustiveTransitions,
-  type Interpret,
-  type Sub,
-  type Subscribe,
-} from "@kampus/tea";
-import { z } from "zod";
+const sameText: ReplyCheck = (field, ask): field is Waiting =>
+  field.query === ask.query;
+```
 
-export type FieldName = "title" | "author";
+Attempt 3 fails. Then attempt 1's old success arrives and replaces that failure.
+With the outcomes reversed, an old failure replaces the newest results. The text
+cannot tell the two attempts apart, so check the attempt instead:
 
-/** One read: which field asked, for what text, and which attempt this is. */
-export interface Ask {
-  readonly field: FieldName;
-  readonly query: string;
-  readonly attempt: number;
-}
+```ts
+export const isCurrent: ReplyCheck = (field, ask): field is Waiting =>
+  field._tag === "waiting" && field.attempt === ask.attempt;
+```
 
-/** Every read ends in one of these. Both carry the whole `Ask` they answer. */
-export type Reply =
-  | {
-      readonly _tag: "found";
-      readonly ask: Ask;
-      readonly results: readonly string[];
-    }
-  | {
-      readonly _tag: "failed";
-      readonly ask: Ask;
-      readonly reason: "unavailable" | "malformed";
-    };
+That one check is the fix. `field` is the field the reply names, so a reply for
+`title` never touches `author`. With two fields there are two current requests,
+and an `identity` names only one, so this check runs inside `update`.
 
-interface Asked {
-  readonly query: string;
-  readonly attempt: number;
-}
-export type Field =
-  | (Asked & { readonly _tag: "idle" })
-  | (Asked & { readonly _tag: "waiting" })
-  | (Asked & { readonly _tag: "found"; readonly results: readonly string[] })
-  | (Asked & {
-      readonly _tag: "failed";
-      readonly reason: "unavailable" | "malformed";
-    });
+### What both versions share
 
-export type Search = { readonly [F in FieldName]: Field };
+Three parts stay the same when you move from Submit to live. The request is a
+numbered attempt in State, so a replay makes the same numbers:
 
-const idle: Field = { _tag: "idle", query: "", attempt: 0 };
-export const emptySearch: Search = { title: idle, author: idle };
+```ts
+/** Wait on a new attempt. The same text asked twice is two attempts. */
+const start = (s: Search, field: FieldName, query: string): Search => ({
+  ...s,
+  [field]: { _tag: "waiting", query, attempt: s[field].attempt + 1 },
+});
 
-/** Your service. What it resolves with is unknown until the decoder reads it. */
-export type Find = (query: string, signal?: AbortSignal) => Promise<unknown>;
+/** The read a field waits on, or `null` when it waits on none. */
+const pending = (s: Search, field: FieldName): Ask | null => {
+  const { _tag, query, attempt } = s[field];
+  return _tag === "waiting" ? { field, query, attempt } : null;
+};
+```
 
+The decoder turns whatever the service sends into one of two replies:
+
+```ts
 const Results = z.array(z.string());
 
-/** The one lookup: ask the service, decode what came back, answer the `Ask`. */
+/** Ask the service, decode what came back, and answer the `Ask`. */
 export async function lookUp(
   find: Find,
   ask: Ask,
@@ -270,130 +251,41 @@ export async function lookUp(
     ? { _tag: "found", ask, results: decoded.data }
     : { _tag: "failed", ask, reason: "malformed" };
 }
-
-/** The declared promise: a waiting field handles success and failure. */
-export type WaitingRow = ExhaustiveTransitions<
-  Field,
-  Reply,
-  Cmd<never>
->["waiting"];
-
-export const waitingRow: WaitingRow = {
-  found: ({ query, attempt }, m) => [
-    { _tag: "found", query, attempt, results: m.results },
-    [],
-  ],
-  failed: ({ query, attempt }, m) => [
-    { _tag: "failed", query, attempt, reason: m.reason },
-    [],
-  ],
-};
-
-/** The reply rule: it counts only for the attempt its own field waits on. */
-export function settle(s: Search, reply: Reply, row = waitingRow): Search {
-  const { field, attempt } = reply.ask;
-  const current = s[field];
-  if (current._tag !== "waiting" || current.attempt !== attempt) return s;
-  const [next] =
-    reply._tag === "found"
-      ? row.found(current, reply)
-      : row.failed(current, reply);
-  return { ...s, [field]: next };
-}
-
-/** Wait on a new attempt. The same text asked twice is two attempts. */
-const start = (s: Search, field: FieldName, query: string): Search => ({
-  ...s,
-  [field]: { _tag: "waiting", query, attempt: s[field].attempt + 1 },
-});
-
-/** The read a field waits on, or `null` when it waits on none. */
-const pending = (s: Search, field: FieldName): Ask | null => {
-  const { _tag, query, attempt } = s[field];
-  return _tag === "waiting" ? { field, query, attempt } : null;
-};
 ```
 
-With Submit, the read is a Cmd. The engine runs Cmds one at a time in the order
-they were sent, so a second submit waits for the first read to end:
+The reply check is `isCurrent`, above.
+
+### What changes
+
+Submit asks once per press, so its cell returns a Cmd. The engine runs Cmds one
+at a time in the order they were sent, so a second submit waits for the first:
 
 ```ts
-// One submit asks once, so the read is a Cmd.
-export type SubmitMsg =
-  | {
-      readonly _tag: "submitted";
-      readonly field: FieldName;
-      readonly query: string;
-    }
-  | Reply;
-export type FindCmd = Cmd<"find"> & { readonly ask: Ask };
-
-const findFor = (s: Search, field: FieldName): readonly FindCmd[] => {
-  const ask = pending(s, field);
-  return ask === null ? [] : [{ _tag: "find", ask }];
-};
-
-export const submitSearch = defineMachine({
-  types: { model: {} as Search, msg: {} as SubmitMsg, cmd: {} as FindCmd },
-  // A restored wait has no Cmd in flight, so `init` asks again.
-  init: (loaded) => {
-    const s = loaded ?? emptySearch;
-    return [s, [...findFor(s, "title"), ...findFor(s, "author")]];
-  },
-  update: {
-    submitted: (s, m) => {
-      const next = start(s, m.field, m.query);
-      return [next, findFor(next, m.field)];
-    },
-    found: (s, m) => [settle(s, m), []],
-    failed: (s, m) => [settle(s, m), []],
-  },
-});
-
-export const submitHandlers = (
-  find: Find,
-): Interpret<SubmitMsg, FindCmd, unknown> => ({
-  find: (cmd) => lookUp(find, cmd.ask),
-});
+submitted: (s, m) => {
+  const next = start(s, m.field, m.query);
+  return [next, findFor(next, m.field)];
+},
 ```
 
-Live, the read is a Sub that is on while its field is `waiting`. An edit makes a
-new attempt, so the engine cleans up the old read and starts one new read. The
-update cells start and stop nothing. When to search (a delay, a shortest text)
-is the host's choice, made before it sends `edited`:
+Live, the cell only records the wait:
 
 ```ts
-// The read lasts as long as the wait, so it is a Sub.
-export type LiveMsg =
-  | {
-      readonly _tag: "edited";
-      readonly field: FieldName;
-      readonly query: string;
-    }
-  | { readonly _tag: "refreshed"; readonly field: FieldName }
-  | Reply;
-export type FindSub = Sub<"find", Ask>;
+edited: (s, m) => [start(s, m.field, m.query), []],
+```
 
-export const liveSearch = defineMachine({
-  types: { model: {} as Search, msg: {} as LiveMsg, sub: {} as FindSub },
-  // A restored wait turns its Sub on again. `init` starts nothing.
-  init: (loaded) => [loaded ?? emptySearch, []],
-  update: {
-    edited: (s, m) => [start(s, m.field, m.query), []],
-    refreshed: (s, { field }) => [
-      s[field]._tag === "idle" ? s : start(s, field, s[field].query),
-      [],
-    ],
-    found: (s, m) => [settle(s, m), []],
-    failed: (s, m) => [settle(s, m), []],
-  },
-  // Only a waiting field has a read. A new attempt retires the old one.
-  subs: [
-    { _tag: "find", deps: (s) => pending(s, "title") },
-    { _tag: "find", deps: (s) => pending(s, "author") },
-  ],
-});
+A Sub owns the read for as long as its field is waiting. A new attempt changes
+`deps`, so the engine cleans up the old read and starts one new one:
 
+```ts
+subs: [
+  { _tag: "find", deps: (s) => pending(s, "title") },
+  { _tag: "find", deps: (s) => pending(s, "author") },
+],
+```
+
+The Cmd handler was `lookUp` alone. The Sub's runner adds the cleanup:
+
+```ts
 export const liveRunners = (
   find: Find,
 ): Subscribe<LiveMsg, FindSub, unknown> => ({
@@ -407,97 +299,38 @@ export const liveRunners = (
 });
 ```
 
-The runner's `retired` check stops a replaced read from sending its reply. It
-cannot take back a reply that was already queued behind an edit. `settle` ignores
-that one, so keep both. Under React, a redraw starts nothing, and an `<Activity>`
-hide or an unmount cleans the read up. A show, or a boot from a saved `waiting`
-State, starts the same attempt again.
+Keep both checks. `retired` silences a read that was replaced, but a reply can
+already be queued behind an edit, and only `isCurrent` ignores that one. On the
+Effect engine the runner is a `Stream`, and interrupting it is the cleanup.
 
-## 6. See where the text alone fails
+In React a redraw starts nothing. An `<Activity>` hide or an unmount cleans up
+the read. A show, or a boot from a saved wait, starts the same attempt again.
 
-Enter `tea`, `team`, `tea` before any reply. Attempts 1 and 3 have the same text.
-This file, `live-search-walk.ts`, replays the replies in both orders. The two
-rules agree until attempt 1's reply arrives last:
+## 6. Handle both endings of a wait
+
+Declare the `waiting` row with `ExhaustiveTransitions`, so it needs a cell for
+success and one for failure:
 
 ```ts
-import { type Cmd, replay, type Transitions } from "@kampus/tea";
-import { driveToDone, run } from "@kampus/tea/promise";
-import {
-  type Ask,
-  type Field,
-  type Find,
-  type LiveMsg,
-  liveRunners,
-  liveSearch,
-  type Reply,
-  type Search,
-  settle,
-  submitHandlers,
-  submitSearch,
-  type WaitingRow,
-  waitingRow,
-} from "./live-search";
+export type WaitingRow = ExhaustiveTransitions<
+  Field,
+  Reply,
+  Cmd<never>
+>["waiting"];
 
-// Wrong on purpose: a reply counts when its text is the field's text.
-function settleByText(s: Search, m: Reply): Search {
-  const { query, attempt } = s[m.ask.field];
-  if (m.ask.query !== query) return s;
-  const next: Field =
-    m._tag === "found"
-      ? { _tag: "found", query, attempt, results: m.results }
-      : { _tag: "failed", query, attempt, reason: m.reason };
-  return { ...s, [m.ask.field]: next };
-}
-export const byText: typeof liveSearch = {
-  ...liveSearch,
-  update: {
-    ...liveSearch.update,
-    found: (s, m) => [settleByText(s, m), []],
-    failed: (s, m) => [settleByText(s, m), []],
-  },
-};
-
-const edit = (query: string): LiveMsg => ({
-  _tag: "edited",
-  field: "title",
-  query,
-});
-const edits = [edit("tea"), edit("team"), edit("tea")];
-const first: Ask = { field: "title", query: "tea", attempt: 1 };
-const latest: Ask = { field: "title", query: "tea", attempt: 3 };
-const titleAfter = (machine: typeof liveSearch, ...replies: Reply[]) =>
-  replay(machine, { msgs: [...edits, ...replies], ctx: undefined }).state.title;
-
-// The latest attempt fails, then the first one's success arrives last.
-const latestFails: Reply = {
-  _tag: "failed",
-  ask: latest,
-  reason: "unavailable",
-};
-const firstLands: Reply = { _tag: "found", ask: first, results: ["old"] };
-export const failedLatest = {
-  agreed: titleAfter(byText, latestFails), // failed, attempt 3
-  text: titleAfter(byText, latestFails, firstLands), // found ["old"]: wrong
-  attempt: titleAfter(liveSearch, latestFails, firstLands), // failed, attempt 3
-};
-
-// The outcomes reversed: the latest attempt lands, then the first one fails.
-const latestLands: Reply = { _tag: "found", ask: latest, results: ["new"] };
-const firstFails: Reply = { _tag: "failed", ask: first, reason: "unavailable" };
-export const foundLatest = {
-  agreed: titleAfter(byText, latestLands), // found ["new"]
-  text: titleAfter(byText, latestLands, firstFails), // failed: wrong
-  attempt: titleAfter(liveSearch, latestLands, firstFails), // found ["new"]
+export const waitingRow: WaitingRow = {
+  found: ({ query, attempt }, { results }) => [
+    { _tag: "found", query, attempt, results },
+    [],
+  ],
+  failed: ({ query, attempt }, { reason }) => [
+    { _tag: "failed", query, attempt, reason },
+    [],
+  ],
 };
 ```
 
-`settle` asks for the field and the attempt, so the newest outcome stays and the
-other field is never touched.
-
-## 7. Handle both endings of a wait
-
-`WaitingRow` is the `waiting` row of `ExhaustiveTransitions`, so it needs a cell
-for each `Reply`. Leave one out, or both, and TypeScript names what is missing:
+Leave out one cell, or both, and TypeScript names what is missing:
 
 ```text
 Property 'failed' is missing in type '{ found: … }' but required in type …
@@ -505,12 +338,11 @@ Property 'found' is missing in type '{ failed: … }' but required in type …
 Type '{}' is missing the following properties from type …: found, failed
 ```
 
-A row that means to handle one ending makes no such promise. Give it a plain
-`Transitions` type, where a missing cell is a refusal:
+A row that means to handle one ending uses plain `Transitions`, where a missing
+cell is a refusal:
 
 ```ts
-// A field showing results keeps them when a background read fails. This row
-// makes no `WaitingRow` promise, so leaving `failed` out is a legal refusal.
+// A field showing results keeps them when a background read fails.
 export const background: Pick<
   Transitions<Field, Reply, Cmd<never>>,
   "found"
@@ -521,53 +353,50 @@ export const background: Pick<
 };
 ```
 
-The types ask for a cell. They cannot tell that the cell ends the wait. Replay
-can: after the reply, the field must not be `waiting` and no read may be on.
+The types cannot tell whether a cell ends the wait. Replay can. This prints
+`stuck row: waiting, 1 read still on`:
 
 ```ts
 // Both cells are there, so this compiles. `failed` never leaves `waiting`.
 const stuckRow: WaitingRow = { ...waitingRow, failed: (s) => [s, []] };
-export const stuck: typeof liveSearch = {
-  ...liveSearch,
-  update: {
-    ...liveSearch.update,
-    failed: (s, m) => [settle(s, m, stuckRow), []],
-  },
-};
-
-const oneFailure = { msgs: [...edits, latestFails], ctx: undefined };
-const { state, subs } = replay(stuck, oneFailure);
-export const stillWaiting = { tag: state.title._tag, reads: subs.length };
-// stillWaiting: { tag: "waiting", reads: 1 }
-
-const settled = replay(liveSearch, oneFailure);
-export const ended = {
-  tag: settled.state.title._tag,
-  reads: settled.subs.length,
-};
-// ended: { tag: "failed", reads: 0 }
+const stuck = replay(liveWith(isCurrent, stuckRow), {
+  msgs: [...edits, fails(3)],
+  ctx: undefined,
+});
+console.log(
+  `stuck row: ${stuck.state.title._tag}, ${stuck.subs.length} read still on`,
+);
 ```
 
-## 8. Run both versions
+## 7. Run it
 
-Hand each machine the same `find`:
+The package ships both files:
+[`live-search.ts`](../../examples/live-search.ts) holds the two machines, and
+[`live-search-walk.ts`](../../examples/live-search-walk.ts) runs every case above
+against a service in memory. You need Node 22.6.0 or newer. In an empty directory:
 
-```ts
-/** Search once with each version and return where each one ends. */
-export function searchOnce(find: Find) {
-  const answered = ({ title }: Search) =>
-    title._tag === "found" || title._tag === "failed";
-  return Promise.all([
-    driveToDone(
-      run(submitSearch, { interpret: submitHandlers(find) }),
-      { _tag: "submitted", field: "title", query: "tea" },
-      answered,
-    ),
-    driveToDone(
-      run(liveSearch, { subscribe: liveRunners(find) }),
-      edit("tea"),
-      answered,
-    ),
-  ]);
-}
+```sh
+pnpm init
+npm pkg set type=module
+pnpm add @kampus/tea zod
+cp node_modules/@kampus/tea/examples/live-search*.ts .
+node --experimental-strip-types live-search-walk.ts
 ```
+
+Copy the files first, because Node does not strip types under `node_modules`.
+It prints:
+
+```text
+tea, team, tea, then 3 failed and 1 found
+  text alone         failed (unavailable) -> found (tea from attempt 1)
+  field and attempt  failed (unavailable) -> failed (unavailable)
+tea, team, tea, then 3 found and 1 failed
+  text alone         found (tea from attempt 3) -> failed (unavailable)
+  field and attempt  found (tea from attempt 3) -> found (tea from attempt 3)
+stuck row: waiting, 1 read still on
+submit: found (tea from the service)
+live: found (tea from the service)
+```
+
+Each arrow goes from the State after attempt 3's reply to the State after
+attempt 1's.
