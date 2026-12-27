@@ -464,6 +464,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
         }
       })(),
       through,
+      high,
     );
     floor = { at: through, high };
     readModel.settled = new Map(settled.map(({ id, seq }) => [id, seq]));
@@ -542,7 +543,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       return { seq: row.seq, record: row.record };
     },
     floor: () => floor,
-    owes: (id) => projection.owed.some((entry) => entry.id === id),
+    owed: () => new Set(projection.owed.map(({ id }) => id)),
   });
   const read = async (): Promise<void> => {
     if (loaded) return;
@@ -777,6 +778,23 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     }
   };
 
+  /**
+   * Run `use` over all the log keeps for the delivery this id answers. The one owner of an
+   * answer behind a checkpoint: every read, decision and write that meets one goes through
+   * here, whoever looked before. `use` runs first over what is in view, and only an answer
+   * it does not find there (`missing`) is looked for further back.
+   */
+  const recalling = async <T>(
+    inputId: string,
+    use: () => Promise<T>,
+    missing: (found: T) => boolean,
+  ): Promise<T> => {
+    const found = await use();
+    const delivery = missing(found) ? answeredBy(inputId) : undefined;
+    if (delivery === undefined || !history.lost(delivery)) return found;
+    await history.load(delivery);
+    return use();
+  };
   // Keep these reads in the same serial slot as mutations, so preview and write share the index.
   const reads = durableViewOf<S, M, C>((use) =>
     serial(async () => {
@@ -789,13 +807,19 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   );
   const view: DurableView<S, M, C> = {
     ...reads,
-    admitted: async (inputId) => {
-      const held = await reads.admitted(inputId);
-      const delivery = held === null ? answeredBy(inputId) : undefined;
-      if (delivery === undefined || !history.lost(delivery)) return held;
-      await history.load(delivery);
-      return structuredClone(history.find(inputId)?.record ?? null);
-    },
+    admitted: (inputId) =>
+      recalling(
+        inputId,
+        () => reads.admitted(inputId),
+        (found) => found === null,
+      ),
+    // Still owed as far as the view goes: a first reply behind a checkpoint decides otherwise.
+    answer: (id, inputId) =>
+      recalling(
+        inputId,
+        () => reads.answer(id, inputId),
+        (decision) => decision._tag === "owed",
+      ),
     // Inspect in a fresh anchored view without invalidating the writer's fence.
     // The guard runs once, here, and in the writer's slot, so it never overlaps itself.
     retained: (msg) => {
@@ -856,12 +880,16 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       );
     },
     async appendMessage(message) {
-      // One answer to a delivery handed out again meets the first, however old that is.
-      const delivery = answeredBy(message.id);
-      if (delivery !== undefined && history.looked(delivery)) {
-        if (!loaded) await serial(read);
-        if (history.lost(delivery)) await history.load(delivery);
-      }
+      // An answer meets the first one, however old that is, before anything is written.
+      if (answeredBy(message.id) !== undefined)
+        await recalling(
+          message.id,
+          async () => {
+            if (!loaded) await serial(read);
+            return admittedAs(message.id);
+          },
+          (found) => found === null,
+        );
       return serial(() => mutate({ _tag: "append_message", message }));
     },
     async commitStep(step) {

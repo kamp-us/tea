@@ -51,6 +51,7 @@ it names a place on this run's log, and the receiver has never heard of it.
   added field is a difference. A checkpoint drops the messages settled before it, so for a delivery older
   than the newest one the store goes back along the checkpoints, whose lists of settled messages name its
   answers, to the step that issued it. That is one small read a checkpoint, once a wake, and nothing new is written.
+  A person's `answerTo` is decided over the same history: the first reply stands and the work is confirmed.
   An answer that cannot be read back leaves the delivery owed and nothing is sent. The comparison reads by id and never scans the log, so an answer a cell saved under a part
   of its own is found under that part only.
 - **A refused message is not a failed write.** The store refuses a message before it writes, and the log

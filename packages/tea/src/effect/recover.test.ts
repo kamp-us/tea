@@ -1637,6 +1637,29 @@ describe.each([
       }
     });
 
+    it("a first call still out reads nothing back for the progress it saves past checkpoints", async () => {
+      const { journal, tally } = watched(memoryJournal(), true);
+      const live = await promise.run(machine, {
+        store: storeOf(journal, undefined, 1),
+        interpret: {
+          post: promise.recover(
+            async (_cmd, _ctx, dispatch) => {
+              for (let i = 0; i < 20; i++) await dispatch?.(sent(i));
+            },
+            { _tag: "repeat" },
+          ),
+        },
+      }).ready;
+      const before = tally.reads;
+      tally.failing = true;
+      await live.dispatch({ _tag: "go" });
+      await live.idle();
+      expect(live.getState().at).toHaveLength(20);
+      expect(tally.reads).toBe(before);
+      await live.stop();
+      expect(await owes(journal)).toEqual([]);
+    });
+
     it("the answers are looked for once, from the checkpoints back to the delivery's own", async () => {
       const progress = Array.from({ length: 20 }, (_, i) => sent(i));
       for (const ranged of [true, false]) {
@@ -1979,6 +2002,359 @@ it.each([
   expect(await activation(() => "b1", false)).toEqual({
     state: ["b1"],
     reports: [],
+  });
+});
+
+describe.each([
+  "promise",
+  "effect",
+] as const)("%s: a person's answer to work whose first reply may be behind checkpoints", (engine) => {
+  const post = Cmd.define("post", {
+    input: z.object({ key: z.string() }),
+    ok: z.array(z.number()),
+    err: [],
+  });
+  const machine = defineMachine({
+    types: {
+      model: {} as { got: readonly (readonly number[])[] },
+      msg: {} as { _tag: "go" } | { _tag: "next" },
+    },
+    cmds: [post],
+    init: () => [{ got: [] }, []],
+    update: {
+      go: (s) => [s, [post({ key: "A" })]],
+      next: (s) => [s, []],
+      post_ok: (s, m) => [{ got: [...s.got, m.value] }, []],
+      post_err: (s) => [s, []],
+    },
+  });
+  const storeOf = (journal: Journal, snapshotEvery = 100, guard?: LogGuard) =>
+    eventSourcedStore(journal, {
+      snapshotEvery,
+      guard,
+      state: z.object({ got: z.array(z.array(z.number())) }),
+      message: z.any(),
+      command: z.any(),
+    });
+  const owes = async (journal: Journal) =>
+    logLedger(await storeOf(journal).readLog())
+      .surviving()
+      .map(({ id }) => id);
+  const answers = async (journal: Journal) =>
+    (await storeOf(journal).readLog()).records.filter(
+      ({ record }) =>
+        record._tag === "message" && record.msg._tag === "post_ok",
+    ).length;
+  const cmd = post({ key: "A" });
+  const reply = (...value: number[]) => post.ok(cmd, value, 5_000);
+  type Asks = "hold" | "failed query" | "unknown" | "contradicted";
+
+  async function open(
+    journal: Journal,
+    {
+      asks = "hold",
+      every,
+      guard,
+      give = async () => Outcome.ok([7]),
+    }: {
+      readonly asks?: Asks;
+      readonly every?: number;
+      readonly guard?: LogGuard;
+      readonly give?: () => Promise<unknown>;
+    } = {},
+  ) {
+    const reports: unknown[] = [];
+    let calls = 0;
+    const key = (c: { readonly key: string }) => c.key;
+    const ask = async () => {
+      if (asks === "failed query") throw new Error("receiver is down");
+      return asks === "unknown"
+        ? { _tag: "unknown", why: "no record" }
+        : { _tag: "settled", answer: Outcome.ok([7, 8]) };
+    };
+    const choice = <A>(ask: A) =>
+      asks === "hold"
+        ? { _tag: "hold", key, check: "the outbox" }
+        : { _tag: "query", key, withinMs: 1_000, ask };
+    const options = {
+      store: storeOf(journal, every, guard),
+      onError: (error: unknown) => void reports.push(error),
+    };
+    type Dispatch = (msg: unknown, opts?: unknown) => Promise<void>;
+    const shape = (
+      dispatch: Dispatch,
+      got: () => readonly (readonly number[])[],
+      stop: () => Promise<unknown>,
+    ) => ({
+      reports,
+      calls: () => calls,
+      got,
+      stop,
+      dispatch,
+      next: async (times: number) => {
+        for (let i = 0; i < times; i++) await dispatch({ _tag: "next" });
+      },
+    });
+    if (engine === "promise") {
+      const live = await promise.run(machine, {
+        ...options,
+        interpret: {
+          post: promise.recover(async () => {
+            calls++;
+            return (await give()) as Outcome<number[], never>;
+          }, choice(ask) as never),
+        },
+      }).ready;
+      await live.idle();
+      return shape(
+        live.dispatch as Dispatch,
+        () => live.getState().got,
+        () => live.stop(),
+      );
+    }
+    const scope = Effect.runSync(Scope.make());
+    const live = await Effect.runPromise(
+      Effect.gen(function* () {
+        const booting = yield* effect.run(machine, {
+          ...options,
+          interpret: {
+            post: effect.recover(
+              () =>
+                Effect.promise(async () => {
+                  calls++;
+                  const given = await give();
+                  return given === owed()
+                    ? (given as never)
+                    : (given as { value: number[] }).value;
+                }),
+              choice(() => Effect.tryPromise(ask)) as never,
+            ),
+          },
+        });
+        const live = yield* booting.ready;
+        yield* live.idle();
+        return live;
+      }).pipe(Scope.provide(scope)),
+    );
+    return shape(
+      ((msg: never, opts: never) =>
+        Effect.runPromise(live.dispatch(msg, opts))) as unknown as Dispatch,
+      () => live.getState().got,
+      () => Effect.runPromise(live.stop()),
+    );
+  }
+
+  /** The bytes of a real run up to its handler's reply, and none of its confirmation. */
+  async function cut(every?: number) {
+    const inner = memoryJournal();
+    const live = await open(inner, { every });
+    await live.dispatch({ _tag: "go" });
+    await live.stop();
+    const stream = JSON.stringify(["default", "log"]);
+    const all = await inner.read(stream, 0);
+    if (all._tag !== "read") throw new Error("unreadable");
+    const at = all.entries.findIndex(
+      ({ record }) => JSON.parse(record).record._tag === "confirmed",
+    );
+    expect(at).toBeGreaterThan(0);
+    const [first, ...rest] = all.entries.slice(0, at).map((e) => e.record);
+    const journal = memoryJournal();
+    await journal.append(stream, [first as string, ...rest]);
+    expect(await owes(journal)).toEqual([1]);
+    return journal;
+  }
+  /** The same, with the process gone before any reply. */
+  async function unanswered(every?: number) {
+    const journal = memoryJournal();
+    const live = await open(journal, { every, give: async () => owed() });
+    await live.dispatch({ _tag: "go" });
+    await live.stop();
+    expect(await owes(journal)).toEqual([1]);
+    return journal;
+  }
+
+  const spans = [1, 100, 1000].flatMap((every) =>
+    [0, 1, 300].map((next) => ({ every, next })),
+  );
+  describe.each(spans)("a checkpoint every $every, $next Msgs on", ({
+    every,
+    next,
+  }) => {
+    it.each(
+      (["hold", "failed query", "unknown"] as const).flatMap((asks) => [
+        { asks, name: "the same", value: [7] },
+        { asks, name: "another", value: [7, 8] },
+      ]),
+    )("$asks, $name reply: the first stands, and the work is confirmed once", async ({
+      asks,
+      value,
+    }) => {
+      const journal = await cut(every);
+      const first = await open(journal, { asks, every });
+      await first.next(next);
+      await first.stop();
+      const live = await open(journal, { asks, every });
+      expect(live.calls()).toBe(0);
+      expect(live.reports).toMatchObject([{ delivery: 1, key: "A" }]);
+      const before = (await storeOf(journal).readLog()).version;
+      await live.dispatch(reply(...value), { answerTo: 1 });
+      expect(live.got()).toEqual([[7]]);
+      expect(await owes(journal)).toEqual([]);
+      const log = await storeOf(journal).readLog();
+      expect(log.version).toBe(before + 1);
+      expect(log.records.at(-1)?.record).toMatchObject({ _tag: "confirmed" });
+      // Said again, here and after a restart, it writes nothing.
+      await live.dispatch(reply(7, 8, 9), { answerTo: 1 });
+      await live.stop();
+      const later = await open(journal, { asks, every });
+      expect(later.reports).toEqual([]);
+      await later.dispatch(reply(9), { answerTo: 1 });
+      expect(later.got()).toEqual([[7]]);
+      await later.stop();
+      expect((await storeOf(journal).readLog()).version).toBe(before + 1);
+      expect(await answers(journal)).toBe(1);
+    });
+
+    it("with no reply kept, the person's is the first: folded once, a later one is not", async () => {
+      const journal = await unanswered(every);
+      const first = await open(journal, { every });
+      await first.next(next);
+      await first.stop();
+      const live = await open(journal, { every });
+      await live.dispatch(reply(7, 8), { answerTo: 1 });
+      await live.next(next);
+      await live.dispatch(reply(7), { answerTo: 1 });
+      expect(live.got()).toEqual([[7, 8]]);
+      await live.stop();
+      expect(await owes(journal)).toEqual([]);
+      expect(await answers(journal)).toBe(1);
+    });
+
+    it("a receiver's contradiction settles nothing, and a person's then does", async () => {
+      const journal = await cut(every);
+      const first = await open(journal, { every });
+      await first.next(next);
+      await first.stop();
+      const live = await open(journal, { asks: "contradicted", every });
+      expect(live.reports).toMatchObject([
+        { why: expect.stringContaining("already keeps another") },
+      ]);
+      expect(await owes(journal)).toEqual([1]);
+      await live.dispatch(reply(7, 8), { answerTo: 1 });
+      expect(live.got()).toEqual([[7]]);
+      await live.stop();
+      expect(await owes(journal)).toEqual([]);
+    });
+  });
+
+  it.each([
+    1, 100,
+  ])("history that cannot be read, or lacks the reply's frame, writes nothing; the same activation can answer once it can (every %i)", async (every) => {
+    for (const fault of ["unreadable", "missing"] as const) {
+      const inner = await cut(every);
+      const first = await open(inner, { every });
+      await first.next(300);
+      await first.stop();
+      let faulty = false;
+      const journal: Journal = {
+        ...inner,
+        read: async (stream, after, limit) => {
+          if (!faulty || limit === undefined)
+            return inner.read(stream, after, limit);
+          if (fault === "unreadable")
+            return {
+              _tag: "journal_io",
+              operation: "read",
+              uncertain: false,
+              message: "disk gone",
+            };
+          const page = await inner.read(stream, after, limit);
+          return page._tag === "read" ? { ...page, entries: [] } : page;
+        },
+      };
+      const live = await open(journal, { every });
+      const { version } = await storeOf(inner).readLog();
+      faulty = true;
+      await expect(
+        live.dispatch(reply(7, 8), { answerTo: 1 }),
+      ).rejects.toBeDefined();
+      expect((await storeOf(inner).readLog()).version).toBe(version);
+      expect(await owes(inner)).toEqual([1]);
+      // Other work goes on, and the answer can be given again.
+      await live.next(1);
+      faulty = false;
+      await live.dispatch(reply(7, 8), { answerTo: 1 });
+      expect(live.got()).toEqual([[7]]);
+      await live.stop();
+      expect(await owes(inner)).toEqual([]);
+      expect(await answers(inner)).toBe(1);
+    }
+  });
+
+  it("the store itself meets the first reply on a cold append, with no lookup before it", async () => {
+    const journal = await cut(1);
+    const first = await open(journal, { every: 1 });
+    await first.next(5);
+    await first.stop();
+    const message = {
+      _tag: "message",
+      id: JSON.stringify(["answer", 1, 0]),
+      at: 9,
+      msg: reply(7, 8),
+    } as const;
+    const plain = await storeOf(journal, 1).appendMessage(message);
+    expect(plain).toMatchObject({
+      appended: false,
+      entry: { record: { msg: { value: [7] } } },
+    });
+    expect(plain.entry.seq).toBeGreaterThan(0);
+    const { version } = await storeOf(journal).readLog();
+    const settled = await storeOf(journal, 1).appendMessage({
+      ...message,
+      answerTo: 1,
+    });
+    expect(settled).toMatchObject({ appended: false, version: version + 1 });
+    expect(await owes(journal)).toEqual([]);
+  });
+
+  it("a guard is asked for each page and before the write, one at a time; a lost lease writes nothing", async () => {
+    const journal = await cut(1);
+    const first = await open(journal, { every: 1 });
+    await first.next(20);
+    await first.stop();
+    let inside = 0;
+    let asked = 0;
+    let owner = true;
+    const guard: LogGuard = async (operation) => {
+      expect(++inside).toBe(1);
+      asked++;
+      try {
+        if (!owner) throw new Error("lease lost");
+        return await operation();
+      } finally {
+        inside--;
+      }
+    };
+    const live = await open(journal, { every: 1, guard });
+    const { version } = await storeOf(journal).readLog();
+    owner = false;
+    await expect(
+      live.dispatch(reply(7, 8), { answerTo: 1 }),
+    ).rejects.toBeDefined();
+    expect((await storeOf(journal).readLog()).version).toBe(version);
+    owner = true;
+    const before = asked;
+    // Two at once: one confirmation, no fold, no wait on itself.
+    await Promise.all([
+      live.dispatch(reply(7, 8), { answerTo: 1 }),
+      live.dispatch(reply(7), { answerTo: 1 }),
+      live.next(1),
+    ]);
+    expect(asked).toBeGreaterThan(before);
+    expect(live.got()).toEqual([[7]]);
+    await live.stop();
+    expect(await owes(journal)).toEqual([]);
+    expect(await answers(journal)).toBe(1);
   });
 });
 

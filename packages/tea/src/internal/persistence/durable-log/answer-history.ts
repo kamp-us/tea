@@ -48,9 +48,9 @@ export function answerHistory<M>(source: {
   ) => Promise<readonly JournalEntry[]>;
   readonly decode: (entry: JournalEntry) => Admission<M>;
   readonly floor: () => { readonly at: number; readonly high: DeliveryId };
-  readonly owes: (id: DeliveryId) => boolean;
+  readonly owed: () => ReadonlySet<DeliveryId>;
 }) {
-  const { floor, owes } = source;
+  const { floor, owed } = source;
   const held = new Map<DeliveryId, Held<M>>();
   // A frame never changes once written, so two deliveries share one walk.
   const links = new Map<number, Link>();
@@ -99,12 +99,13 @@ export function answerHistory<M>(source: {
     const earlier = framePointer(before.record);
     if (earlier !== undefined && earlier >= at)
       throw new Error(`The log's checkpoint at frame ${at} is out of order`);
+    const live = owed();
     const link = {
       high,
       earlier,
       answers: settled.filter(({ id }) => {
         const delivery = answeredBy(id);
-        return delivery !== undefined && owes(delivery);
+        return delivery !== undefined && live.has(delivery);
       }),
     };
     links.set(at, link);
@@ -171,10 +172,6 @@ export function answerHistory<M>(source: {
     if (known === undefined || admission.seq < known.seq)
       into.found.set(id, admission);
   };
-  const forget = (): void => {
-    for (const id of held.keys()) if (!owes(id)) held.delete(id);
-    if (held.size === 0) links.clear();
-  };
 
   return {
     find: (inputId: string): Admission<M> | null => {
@@ -184,13 +181,11 @@ export function answerHistory<M>(source: {
         ? null
         : (held.get(delivery)?.found.get(inputId) ?? null);
     },
-    /** Whether the delivery's answers were looked for, so its next one meets them. */
-    looked: (delivery: DeliveryId): boolean => held.has(delivery),
     /** Whether an answer to it can be out of the store's view. */
     lost: (delivery: DeliveryId): boolean =>
       delivery <= floor().high &&
       (held.get(delivery)?.through ?? 0) < floor().at &&
-      owes(delivery),
+      owed().has(delivery),
     /** Bring back what checkpoints dropped of its answers, unless that is done already. */
     async load(delivery: DeliveryId): Promise<void> {
       const mine = held.get(delivery) ?? { through: 0, found: new Map() };
@@ -209,9 +204,22 @@ export function answerHistory<M>(source: {
         mine.through = Math.max(mine.through, from);
       }
     },
-    /** A checkpoint at `at` drops these. What was complete up to the last one stays so. */
-    dropped(admissions: Iterable<Admission<M>>, at: number): void {
-      forget();
+    /**
+     * A checkpoint at `at` drops these, and `high` is the last delivery issued before it.
+     * What was complete up to the last one stays so, and work issued since then is
+     * complete from its start, so a call still out never has its answers read back.
+     */
+    dropped(
+      admissions: Iterable<Admission<M>>,
+      at: number,
+      high: DeliveryId,
+    ): void {
+      const live = owed();
+      for (const id of held.keys()) if (!live.has(id)) held.delete(id);
+      for (const id of live)
+        if (id > floor().high && id <= high && !held.has(id))
+          held.set(id, { through: at, found: new Map() });
+      if (held.size === 0) links.clear();
       if (held.size === 0) return;
       for (const admission of admissions) {
         const delivery = answeredBy(admission.record.id);
