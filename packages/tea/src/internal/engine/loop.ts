@@ -99,11 +99,13 @@ import {
 import { deepEqual } from "../persistence/trace-replay";
 import { type InstalledStateRead, installedState } from "./installed-state";
 import {
+  ANOTHER_ANSWER,
   type KeptAnswers,
   type LoopRecovery,
   parseAnswer,
   type RecoveryAnswer,
   RecoveryUndeclaredError,
+  sameAnswer,
   UnresolvedDeliveryNotice,
   unkept,
 } from "./recovery";
@@ -400,11 +402,22 @@ export const alreadyHandedOut: unique symbol = Symbol(
  */
 export const onlyGuards: unique symbol = Symbol("kampus-tea.onlyGuards");
 
-/** Whether this run's boot found work on its log and handed it out, or holds it. */
-export const wokeOwing: unique symbol = Symbol("kampus-tea.wokeOwing");
+/**
+ * Whether this run's log has handed out or holds the work its State waits on, so
+ * that no resume Msg may ask for it again. The loop is the only one that knows, and
+ * every resume path asks it. A shared symbol: the host can be another installed copy.
+ */
+export const wokeOwing: unique symbol = Symbol.for(
+  "@kampus/tea:woke-owing",
+) as never;
 
 export interface WokeOwingProbe {
   readonly [wokeOwing]: () => boolean;
+}
+
+/** {@link wokeOwing}, off any run's handle. `false` for one that keeps no log. */
+export function bootHasWork(handle: object): boolean {
+  return (handle as Partial<WokeOwingProbe>)[wokeOwing]?.() === true;
 }
 
 export interface DriveFailureProbe {
@@ -700,7 +713,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   }
   const turns = new Map<
     string,
-    { admitted: Promise<void>; folded: Promise<void> }
+    { admitted: Promise<void>; folded: Promise<void>; kept: Promise<M> }
   >();
   let admitReady!: () => void;
   let refuseAdmission!: (error: unknown) => void;
@@ -1308,6 +1321,16 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
             }
           : {}),
       };
+      // A later send gives evidence about the first one, unless it is a `repeat`.
+      const evidence = again && recovery.choice?._tag !== "repeat";
+      const contradicted = (): void => {
+        own.failed = true;
+        fault ??= { error: new Error(ANOTHER_ANSWER) };
+      };
+      // What this call has given back of the log's answers.
+      let gaveReturned = false;
+      let settledReturn = false;
+      let answers = 0;
       const admit = (msg: M, inputId: string): Promise<void> => {
         const turn = admitLogged(msg, "loop", inputId, undefined, reading);
         // A receipt the log cannot keep settles nothing, and the run goes on.
@@ -1318,6 +1341,17 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
             if (!taken(error) || !own.fail(error)) throw error;
           }),
         );
+        // The log keeps the first Msg under an id, and hands it back here.
+        if (evidence && (outcomes === undefined || outcomes(msg)))
+          own.admissions.push(
+            turn.kept.then(
+              (first) => {
+                if (!sameAnswer(first, msg, outcomes !== undefined))
+                  contradicted();
+              },
+              () => {},
+            ),
+          );
         turn.folded.catch((error) => {
           if (!taken(error)) reportUndelivered(error);
         });
@@ -1344,17 +1378,42 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           report(new Error(answerPartMessage(part)), "follow-up");
           return undefined;
         }
-        if (part !== undefined) return admit(msg, answerPartId(id, part));
         // A cell can also dispatch the outcome its receipt gave.
         if (reading && kept !== undefined && outcomes?.(msg)) {
           try {
             if (unkept(kept, [msg], true, outcomes).length === 0)
               return Promise.resolve();
-          } catch (error) {
-            if (!own.fail(error)) report(error, "follow-up");
-            return undefined;
+          } catch {
+            contradicted();
+            return Promise.resolve();
           }
         }
+        // A hand-written cell's returned Msg was its whole answer. What it dispatches
+        // before it returns again is that Msg or an earlier one, or contradicts it.
+        if (
+          reading &&
+          outcomes === undefined &&
+          kept?.returned !== undefined &&
+          !settledReturn &&
+          (part !== undefined || own.ordinal >= kept.sent.length)
+        ) {
+          const meet = (first: M | undefined): void => {
+            if (first !== undefined && sameAnswer(first, msg, false)) return;
+            if (first === undefined && sameAnswer(kept.returned, msg, false))
+              gaveReturned = true;
+            else contradicted();
+          };
+          if (part === undefined) {
+            meet(undefined);
+            return Promise.resolve();
+          }
+          const met = session
+            .admitted(answerPartId(id, part))
+            .then((entry) => meet(entry?.msg));
+          own.admissions.push(met);
+          return met;
+        }
+        if (part !== undefined) return admit(msg, answerPartId(id, part));
         return admit(msg, messageId("answer", id, single ? 0 : ++own.ordinal));
       };
       if (recoveredState !== undefined) {
@@ -1372,20 +1431,24 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         );
         const follows = followUps<M>(returned);
         const single = !Array.isArray(returned);
-        if (reading && kept !== undefined && gate === "open" && !own.failed) {
-          if (!own.owed && (returned != null || own.detached.length === 0)) {
+        if (reading && kept !== undefined && gate === "open") {
+          answers = follows.length;
+          await Promise.all(own.admissions);
+          if (
+            !own.failed &&
+            !own.owed &&
+            (returned != null || own.detached.length === 0)
+          ) {
             // What this call dispatched has the first numbers, as it had before.
             const from = own.ordinal;
-            const sent = from === 0 ? kept.sent : [];
-            await admitRead(
-              id,
-              effect,
-              { ...kept, sent },
-              follows,
-              single,
-              from,
-            );
+            const left: KeptAnswers<M> = {
+              returned:
+                gaveReturned && answers === 0 ? undefined : kept.returned,
+              sent: gaveReturned ? [] : kept.sent.slice(from),
+            };
+            await admitRead(id, effect, left, follows, single, from);
           }
+          settledReturn = true;
         } else for (const follow of follows) send(follow, single);
       } catch (error) {
         // An earlier activation's work failing again is this delivery's news, not
@@ -1402,6 +1465,19 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           await Promise.all(own.detached);
           own.closed = true;
           await Promise.all(own.admissions);
+          // Work it did not return has now said all it will.
+          if (
+            reading &&
+            outcomes === undefined &&
+            kept !== undefined &&
+            answers === 0 &&
+            !own.owed &&
+            !own.failed &&
+            (kept.returned === undefined
+              ? own.ordinal < kept.sent.length
+              : !gaveReturned)
+          )
+            contradicted();
           if (reading && !own.owed && !answered && !own.failed)
             try {
               logged?.recorded(effect, undefined);
@@ -1612,6 +1688,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     if (canCompleteDelivery()) await confirm(id);
   }
 
+  let owing = false;
+
   // The questions out to receivers. `stop()` ends them, so it never waits one out.
   const asking = new Set<(why: string) => void>();
   const STOPPED = "the run stopped before the receiver's answer was used";
@@ -1674,6 +1752,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     try {
       effect = restored([offered], at)[0]?.effect ?? null;
     } catch (cause) {
+      owing = true;
       unresolved(
         offered,
         undefined,
@@ -1688,6 +1767,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       await runDeliveries([{ id, effect }], at);
       return undefined;
     }
+    owing = true;
     const { choice, key } = recoveryOf(effect);
     if (choice?._tag === "hold") {
       unresolved(
@@ -1747,6 +1827,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     let cmds: readonly C[] = [];
     try {
       const handed = restored(owed, next);
+      if (owed.length > 0) owing = true;
       // A wake's deliveries are not this transition's Cmds.
       if (!recovering)
         cmds = handed.flatMap(({ effect }) =>
@@ -1926,7 +2007,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       if (ack.appended || (await session.pending(inputId)))
         await stepLogged(ack.entry.record);
     });
-    const turn = { admitted, folded };
+    const kept = appended.then((ack) => ack.entry.record.msg);
+    kept.catch(() => {});
+    const turn = { admitted, folded, kept };
     turns.set(inputId, turn);
     admitted.catch(() => {
       if (turns.get(inputId) === turn) turns.delete(inputId);
@@ -2007,7 +2090,6 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     store === undefined ? config.init(null, config.ctx) : null;
   if (storeless !== null) state = storeless[0];
 
-  let owing = false;
   async function boot(): Promise<void> {
     // Boundary parse (invariant 8): `store.load()` returns `unknown`;
     // `store.migrate(raw)` is the required parse — `S` on a recognized shape,
@@ -2037,7 +2119,6 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       const fresh: OwedEffect<C>[] = [];
       for (const source of recovered.pending)
         fresh.push(...(await stepLogged(source, true)));
-      owing = fresh.length + recovered.owed.length > 0;
       admitReady();
       await publishLogged(state, undefined, fresh, recovered.owed);
       return;

@@ -3,9 +3,16 @@
  * and every tool declare what a restart may do, and a wrapper declares again.
  */
 import { z } from "zod";
-import { type Cmd, type LoggedStore, Outcome, type Store } from "../index";
+import {
+  type Cmd,
+  defineMachine,
+  type LoggedStore,
+  Outcome,
+  type Store,
+} from "../index";
 import { recover, run } from "../promise";
-import { type AgentTurn, defineAgent, tool } from "./index";
+import { useMachine } from "../react/index";
+import { type AgentTurn, type AnyToolDef, defineAgent, tool } from "./index";
 
 const REPEAT = { _tag: "repeat" } as const;
 const answer: AgentTurn = { content: "done", toolCalls: [] };
@@ -110,3 +117,103 @@ run(same.machine, { ...same, ctx: {}, store: logged, onError });
 
 // @ts-expect-error the machine has no cell of this name
 agent.with({ interpret: { nope: (next: unknown) => next } });
+
+// `agent.run` asks the same of the store it is handed as `run(machine(...))` does.
+agent.run("hi", { store: logged, onError });
+const noModelRun = defineAgent({ ...config, tools: [note] });
+// @ts-expect-error the model says what a second call would do
+noModelRun.run("hi", { store: logged, onError });
+const noToolRun = defineAgent({
+  ...config,
+  modelRecovery: REPEAT,
+  tools: [bare],
+});
+// @ts-expect-error the tool says what a second call would do
+noToolRun.run("hi", { store: logged, onError });
+noToolRun.run("hi", { store: plain });
+noToolRun.run("hi", {
+  onEvent: (event) => {
+    const tag: string = event._tag;
+    void tag;
+  },
+});
+noToolRun.run("hi");
+declare const either: LoggedStore<State, Msg, Cmd> | Store<State>;
+// One that may keep a log is asked too, as by `run`.
+// @ts-expect-error the tool says what a second call would do
+noToolRun.run("hi", { store: either, onError });
+const rewrapped = agent.with({
+  interpret: {
+    note: (next) => async (cmd, ctx, dispatch) => next(cmd, ctx, dispatch),
+  },
+});
+// @ts-expect-error a wrapper does not carry the declaration
+rewrapped.run("hi", { store: logged, onError });
+// Tools known only as a list carry no names to check: `run` checks them at start.
+declare const anyTools: AnyToolDef[];
+declare const anyStore: LoggedStore<never, never, never>;
+defineAgent({ ...config, modelRecovery: REPEAT, tools: anyTools }).run("hi", {
+  store: anyStore,
+  onError,
+});
+
+/** A tool whose handler reads a ctx still has it asked for beside the store. */
+const reads = defineAgent({
+  ...config,
+  modelRecovery: REPEAT,
+  tools: [
+    tool(
+      "note",
+      { ...spec, recovery: REPEAT },
+      async (_args, ctx: { box: string }, { ok }) => ok({ saved: ctx.box }),
+    ),
+  ],
+});
+reads.run("hi", { store: logged, onError, ctx: { box: "b" } });
+// @ts-expect-error no ctx
+reads.run("hi", { store: logged, onError });
+
+// === useMachine ===
+const go = defineMachine({
+  types: {
+    model: {} as { n: number },
+    msg: {} as { _tag: "go" },
+    cmd: {} as { _tag: "post" },
+  },
+  init: () => [{ n: 0 }, []],
+  update: { go: (s) => [s, [{ _tag: "post" }]] },
+});
+declare const goLog: LoggedStore<{ n: number }, { _tag: "go" }, Cmd>;
+declare const goPlain: Store<{ n: number }>;
+export function Component() {
+  const base = { run, ctx: {}, onError };
+  const [state] = useMachine(go, {
+    ...base,
+    store: goLog,
+    interpret: {
+      post: recover(async (cmd: { _tag: "post" }) => {
+        const tag: "post" = cmd._tag;
+        void tag;
+      }, REPEAT),
+    },
+  });
+  const n: number = state.n;
+  void n;
+  useMachine(go, {
+    ...base,
+    store: goLog,
+    // @ts-expect-error the cell says what a second send would do
+    interpret: { post: async () => {} },
+  });
+  useMachine(go, {
+    ...base,
+    store: goPlain,
+    interpret: {
+      post: async (cmd) => {
+        const tag: "post" = cmd._tag;
+        void tag;
+      },
+    },
+  });
+  useMachine(go, { ...base, interpret: { post: async () => {} } });
+}

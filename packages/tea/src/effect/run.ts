@@ -42,6 +42,7 @@ import {
   type LoopRunner,
   type Postable,
   startLoop,
+  type WokeOwingProbe,
 } from "../internal/engine/loop";
 import {
   choiceOf,
@@ -458,7 +459,11 @@ function start<
   runEffect: RunEffect,
   fork: ForkEffect,
   closeScope: (exit: Exit.Exit<never, unknown>) => void,
-): Runtime<S, M, E> & LiveWorkProbe & Postable<S, M> & InstalledStateRead<S> {
+): Runtime<S, M, E> &
+  LiveWorkProbe &
+  WokeOwingProbe &
+  Postable<S, M> &
+  InstalledStateRead<S> {
   const interpret = ((opts as { interpret?: unknown }).interpret ??
     {}) as Readonly<Record<string, AnyCell | undefined>>;
   const subscribe = ((opts as { subscribe?: unknown }).subscribe ??
@@ -590,6 +595,7 @@ function start<
   };
   return handle as unknown as Runtime<S, M, E> &
     LiveWorkProbe &
+    WokeOwingProbe &
     Postable<S, M> &
     InstalledStateRead<S>;
 }

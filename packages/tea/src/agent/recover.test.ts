@@ -20,6 +20,7 @@ import { recover, run, UnresolvedDeliveryNotice } from "../promise";
 import {
   type AgentMessage,
   type AgentTurn,
+  agentCancelMsg,
   defineAgent,
   type ModelRecovery,
   tool,
@@ -320,6 +321,47 @@ describe("a model call whose answer never came back", () => {
     }
     expect(next.calls.n).toBe(0);
     expect(await owes(journal)).toEqual([[expect.any(Number), operation]]);
+  });
+
+  describe.each([
+    ["the turn's call", false],
+    ["the summary", true],
+  ])("the two ways past %s that `hold` keeps", (_name, summary) => {
+    const policy = { _tag: "hold", check: "the request log" } as const;
+    const held = async () => {
+      const journal = memoryJournal();
+      const lost = agentOf(policy, summary, true);
+      await dies(lost.agent, journal, () => lost.calls.hung);
+      return journal;
+    };
+
+    it("a cancel dispatched into the woken run: the next `run` is `cancelled`, with no further call", async () => {
+      const journal = await held();
+      const next = agentOf(policy, summary, false);
+      const wired = next.agent.machine("go");
+      const live = await run(wired.machine, {
+        ...wired,
+        ctx: {},
+        store: storeOf(journal),
+        onError: () => {},
+      }).ready;
+      await live.dispatch(agentCancelMsg(Date.now()));
+      await live.stop();
+      const reports: unknown[] = [];
+      expect(await wake(next.agent, journal, reports)).toMatchObject({
+        phase: "cancelled",
+      });
+      expect([next.calls.n, reports]).toEqual([0, []]);
+      expect(await owes(journal)).toEqual([]);
+    });
+
+    it("a wake that declares `repeat` calls the model again and goes on", async () => {
+      const journal = await held();
+      const next = agentOf(REPEAT, summary, false);
+      expect(await wake(next.agent, journal)).toMatchObject({ phase: "done" });
+      expect(next.calls.n).toBeGreaterThan(0);
+      expect(await owes(journal)).toEqual([]);
+    });
   });
 });
 

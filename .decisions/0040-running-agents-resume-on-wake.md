@@ -12,7 +12,7 @@ tags: [tea, agent, boot]
 `midRun` column of one status table that also answers whether a run has ended.
 
 **What a wake dispatches is amended by [0052](./0052-a-logged-operation-declares-its-recovery.md), on a store that keeps a log only:**
-when the log still owes work, `defineAgent`'s `run` dispatches no `agent_boot`. The engine settles that
+when the log still owes work, `defineAgent`'s `run` and `autoBoot` dispatch no `agent_boot`. The engine settles that
 work as its cell declares, which can be to hold it. Every other wake is as decided here.
 
 **What this decides:** `agentIsResumable`, and so `autoBoot` and `createAgentHost`, treat a restored agent whose status is `running` as resumable, the way they already treat a `suspended` one. No status value changes.

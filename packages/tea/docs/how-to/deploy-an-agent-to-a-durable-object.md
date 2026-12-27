@@ -205,7 +205,8 @@ const agent = defineAgent({
   [Make a machine durable](./make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work).
 - `modelRecovery` covers the model call and the compaction summary, which go to the same
   model. It is `repeat` or `{ _tag: "hold", check }`: your model function is not handed a
-  key, so it has none to look a call up by.
+  key, so it has none to look a call up by. A `repeat` calls it again while the run boots, so
+  give its request a time limit.
 - A handler that sent its request and cannot tell what became of it returns `owed()` from
   `@kampus/tea`. `ok` and `fail` would both be a guess. Throwing is not the same: the first
   time a call runs, a throw settles it as the tool's `thrown` failure, the model reads it, and
@@ -226,6 +227,14 @@ and whose `cause` is the `UnresolvedDeliveryNotice`. If the deadline passes firs
 another call is still at work, the `DriveFailedError` names the call the same way. When you know the outcome of a tool
 call, dispatch what the tool's `ok` or `err` builder makes with `{ answerTo: delivery }`
 and the run goes on.
+
+A model call or a summary that `hold` keeps has no such answer to dispatch. There are two ways
+on. Cancel the run: dispatch `agentCancelMsg(Date.now())` into the woken run. The next start
+finds it `cancelled` and calls nothing. Or start it once with `modelRecovery` set to `repeat`.
+That is a second call you pay for, so do it only when whoever pays has agreed.
+
+`host.runtime()`, `autoBoot` and `agent.run` all leave owed work to this. An `agent_boot` you
+dispatch yourself does not: it asks for the outstanding call again, held or not.
 
 ### Stop: the run's signal
 

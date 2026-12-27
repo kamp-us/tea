@@ -59,8 +59,11 @@ export function refusalMessage(refusal: LogRefusal): string {
 
 /**
  * A message the store's schemas refuse, thrown before anything is written. The log
- * is as it was, so a caller that can do without the message may go on.
+ * is as it was, so a caller that can do without the message may go on. A write that
+ * started and failed is another thing: nobody knows what the log then holds, and that
+ * ends the activation (ADR 0038).
  */
 export class MessageRefusedError extends Error {
   override readonly name = "MessageRefusedError";
+  readonly _tag = "MessageRefusedError" as const;
 }

@@ -494,7 +494,7 @@ Pick the choice from what the receiver does, not from what you hope:
 
 | The receiver | Choice | On a restart |
 | --- | --- | --- |
-| does the same thing however often it is asked, such as a read | `{ _tag: "repeat" }` | the handler is called again |
+| does the same thing however often it is asked, such as a read | `{ _tag: "repeat" }` | the handler is called again; if the log already keeps an answer it returned, that first answer stands, nothing is sent, and the work is reported as still owed |
 | writes your key, the input and its first outcome in one step, returns that outcome for the same input, and refuses another input under the key | `{ _tag: "receipt", key }` | the handler is called again with the same key |
 | can say what became of a key | `{ _tag: "query", key, withinMs, ask }` | `ask` runs, for at most `withinMs` |
 | does none of these | `{ _tag: "hold", key, check }` | nothing is sent; `check` tells a person where to look |
@@ -514,7 +514,10 @@ it names a place on this run's log, and the receiver does not know it.
 - `{ _tag: "unknown", why }`: anything else.
 
 `withinMs` is a finite number of milliseconds, at most 2,147,483,647. An answer that
-arrives after it is not used.
+arrives after it is not used. It limits `ask` and nothing else. A `repeat` or `receipt`
+handler is called again while the run boots, so give its request a time limit of its own,
+such as `AbortSignal.timeout`. One that never returns keeps `ready` from resolving, and
+until it does the run reports nothing about the work behind it and reaches no deadline.
 
 What a `receipt` cell gives on the second call is read the same way, as evidence about the
 first. The first time a handler runs, a value its schema refuses settles `malformed_result`,
@@ -523,21 +526,25 @@ cell says nothing about the first one, so the work stays owed. A hand-written ce
 returns nothing or `[]` says there is no result, and is done.
 
 The log may already keep an answer to the work, if the process stopped just after it was
-written. An answer that contradicts it is not folded, and the work stays owed. Where nothing
-can be compared, on `repeat` or `cannot_land`, the work is not sent again over a kept answer.
+written. The first answer always stands. On `receipt` and `query`, one that contradicts it is not
+folded, and the work stays owed. On `repeat`, and after `cannot_land`, there is nothing to
+compare before the send, so the work is not sent over an answer its handler returned.
 
-Some contradictions cannot be seen. A Msg a cell dispatches itself on a second call is not
-compared: the log keeps the first one under each number. Neither is an answer saved under a
-part of your own choosing. And a hand-written cell that dispatches progress before it answers
-needs a receiver that gives the progress back too; otherwise its work stays owed.
+An answer the cell dispatches itself is compared the same way on a `receipt`: with the one
+kept under the same `part`, or in the same place when it has none. A hand-written cell that
+dispatches progress before it answers gives the same progress back, or its work stays owed;
+after a `Cmd.define`d cell's progress, only its outcome is compared. Two things are not seen. An
+answer under a `part` is not found again under another part, or with none, because that would
+mean reading the whole log. And a `repeat` that dispatches something else keeps the first Msg
+and is done: it said that another call does no harm.
 
 A handler that throws on a restart does not end the run or its boot. Its error is the
 notice's `cause`, and new work goes on. The first time a handler runs, a throw does what it
 did before.
 
 Work that stays owed is reported to `onError` as an `UnresolvedDeliveryNotice` with its
-`operation`, `delivery`, `key`, `why` and `nextCheck`. The rest of the run goes on, and a
-later start tries again. When you have found out what happened, answer it as in step 6:
+`operation`, `delivery`, `key`, `why` and `nextCheck`. As long as no handler called again
+hangs, the rest of the run goes on, and a later start tries again. When you have found out what happened, answer it as in step 6:
 dispatch the Msg the Cmd's `ok` or `err` builder makes with `{ answerTo: delivery }`.
 
 A function wrapped around a declared cell does not carry the declaration. Call `recover`

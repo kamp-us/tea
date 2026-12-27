@@ -365,6 +365,7 @@ describe("useMachine: the table it hands `run` lists the latest render's cells",
         run: promise.run,
         ctx: undefined,
         store,
+        // @ts-expect-error the compiler refuses it too
         interpret: { post },
       });
       return <p>{state.n}</p>;

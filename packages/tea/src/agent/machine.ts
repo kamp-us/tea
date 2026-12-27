@@ -101,6 +101,10 @@ export type AgentBootMsg = {
  * on a resumable rehydrate. The agent owns this constructor so the boot Msg
  * shape lives in ONE place — the host fires it through here, never as a raw
  * `{ _tag: "agent_boot" }` literal.
+ *
+ * Dispatching it by hand, or starting `driveToDone` with it, is an order to issue the
+ * outstanding call again. On a store that keeps a log nothing then checks what the
+ * call declares, so a held call is sent twice: use `autoBoot`, or the agent's `run`.
  */
 export function agentBootMsg(at: number): AgentBootMsg {
   return { _tag: MsgType.AgentBoot, at };

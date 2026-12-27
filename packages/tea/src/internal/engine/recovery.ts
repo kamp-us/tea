@@ -346,6 +346,8 @@ export function sameAnswer(
   );
 }
 
+export const ANOTHER_ANSWER = "the log already keeps another answer for it";
+
 /** The answers the log already keeps for one delivery. */
 export interface KeptAnswers<M> {
   /** What its handler returned as one Msg. */
@@ -387,7 +389,7 @@ export function unkept<M>(
           )
         : false
       : settled.every((msg) => sameAnswer(msg, read[0], true));
-  if (!agrees) throw new Error("the log already keeps another answer for it");
+  if (!agrees) throw new Error(ANOTHER_ANSWER);
   return settled.length === 0 || outcomes === undefined
     ? numbered.slice(settled.length)
     : [];

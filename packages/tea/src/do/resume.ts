@@ -12,6 +12,7 @@ import {
 } from "../agent/index";
 import { isMidRun } from "../agent/status-table";
 import type { RunHandle } from "../index";
+import { bootHasWork } from "../internal/engine/loop";
 import type { DurableCommandCarrier } from "./deferred-gateway";
 
 // Optional host-message resume. Machines that need a first move ahead of Sub
@@ -45,6 +46,11 @@ export interface ResumePort<S, M extends { _tag: string }> {
  * helper cannot order resume ahead of their Msgs. Prefer restored init Cmds
  * when the machine owns its first move, and do not resume the same work twice.
  *
+ * On a store that keeps a log, the engine's boot settles owed work as each cell
+ * declares. While this run has handed out or holds any, this dispatches nothing:
+ * the resume Msg would ask for that work again, past a `hold`. A resume Msg you
+ * dispatch yourself is not checked.
+ *
  * `await ready` is the single boot gate (issue #45): `getState()` is total only
  * on the booted handle, so state cannot be inspected before boot populates
  * it. Takes any engine's {@link RunHandle}. `now` is injected (the sole boot clock read) so a test can pin it.
@@ -65,7 +71,8 @@ export async function bootResume<
 /**
  * After `runtime.ready`, dispatch the resume Msg once, as {@link bootResume} does,
  * and hand back the promise for the whole chain instead of waiting on it; `null`
- * when the State is not resumable. The Msg is in the runtime's inbox when this
+ * when the State is not resumable, or when the run's own log already handed out or
+ * holds the work it waits on (`wokeOwing`, which the loop alone answers). The Msg is in the runtime's inbox when this
  * returns, ahead of anything the caller dispatches next. Not on the `./do`
  * barrel: `bootResume` waits for `finished`, and `createAgentHost` does not, so
  * a host can hand out the run's handle while the re-fired work is still waiting
@@ -87,7 +94,8 @@ export async function beginResume<
 ): Promise<{ readonly finished: Promise<void> } | null> {
   const runtime = await booting.ready;
   signal?.throwIfAborted();
-  if (!port.isResumable(runtime.getState())) return null;
+  if (!port.isResumable(runtime.getState()) || bootHasWork(runtime))
+    return null;
   return { finished: runtime.dispatch(port.resumeMsg(now())) };
 }
 
@@ -114,7 +122,8 @@ export function agentIsResumable<R>(state: AgentState<R>): boolean {
  * resumable, a no-op on a fresh DO. Wires the agent slice's `agentIsResumable`
  * predicate + the agent-owned `agentBootMsg` typed port into the
  * generalized helper, so the resume dispatch lives in ONE place — see
- * `bootResume`'s docblock for the post-boot ordering boundary.
+ * `bootResume`'s docblock for the post-boot ordering boundary, and for a run on a
+ * store that keeps a log.
  *
  * `now` is injected (the host's only clock read for boot) so a test can pin it.
  */

@@ -17,6 +17,8 @@ import {
   liveWork,
   type Postable,
   post,
+  type WokeOwingProbe,
+  wokeOwing,
 } from "../internal/engine/loop";
 import type { Cmd, Port } from "../pure/core";
 import type { DispatchOptions, Runtime } from "../runtime-types";
@@ -191,12 +193,15 @@ export function effectHandle<
   loop: Runtime<S, M, E> &
     LiveWorkProbe &
     Postable<S, M> &
+    WokeOwingProbe &
     InstalledStateRead<S>,
 ): EffectRun<S, M, E, Err> & LiveWorkProbe & InstalledStateRead<S> {
   const handle: EffectRun<S, M, E, Err> &
     LiveWorkProbe &
+    WokeOwingProbe &
     InstalledStateRead<S> = {
     [liveWork]: loop[liveWork],
+    [wokeOwing]: loop[wokeOwing],
     [post]: loop[post],
     [installedState]: loop[installedState],
     dispatch: (msg, opts) => settled(() => loop.dispatch(msg, opts)),

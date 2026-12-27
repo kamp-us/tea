@@ -13,13 +13,13 @@ import { type Machine, owed, type Subscribe } from "../index";
 import { deadlines } from "../internal/call-slice";
 import {
   alreadyHandedOut,
+  bootHasWork,
   onlyGuards,
-  type WokeOwingProbe,
-  wokeOwing,
 } from "../internal/engine/loop";
 import {
   carryRecovery,
   type RecoveryDeclared,
+  type StoreLogged,
 } from "../internal/engine/recovery";
 import type { deadline } from "../internal/resilience/deadline";
 import { driveToDone, run } from "../promise";
@@ -609,6 +609,32 @@ export type DefinedAgentRunOptions<T extends AnyToolDef, D = never> = CtxArg<
   };
 
 /**
+ * {@link DefinedAgentRunOptions}, asking of a store whose type says it keeps a log what
+ * `run` asks of its `interpret`: that every cell of the agent is `Declared`. A store
+ * typed plain `Store`, or tools whose names are only `string`, are checked at start.
+ */
+type LoggedRunOptions<
+  T extends AnyToolDef,
+  D,
+  Declared extends string,
+  Logged extends boolean,
+> = DefinedAgentRunOptions<T, D> & {
+  readonly store?: StoreLogged<Logged>;
+} & ([boolean] extends [Logged]
+    ? unknown
+    : [Logged] extends [true]
+      ? string extends DefinedAgentCmd<T>["_tag"]
+        ? unknown
+        : [Exclude<DefinedAgentCmd<T>["_tag"], Declared>] extends [never]
+          ? unknown
+          : {
+              readonly store: RecoveryDeclared<
+                Exclude<DefinedAgentCmd<T>["_tag"], Declared>
+              >;
+            }
+      : unknown);
+
+/**
  * One decorator per interpret cell you name: it receives the cell the agent
  * wired (`next`) and returns the cell that runs in its place. Every key is
  * optional and a cell nobody names is passed through by REFERENCE, so an
@@ -678,11 +704,14 @@ export interface DefinedAgent<
    * slice is narrowed to the ENDED phases, so `(await agent.run(i)).run.runId`
    * reads without a guard against an `idle` arm this promise cannot produce.
    */
-  readonly run: (
+  readonly run: <
+    // `true` when the store's own type says it keeps a log.
+    Logged extends boolean = boolean,
+  >(
     input: string,
     ...opts: [Record<never, never>] extends [DefinedAgentCtx<T>]
-      ? [opts?: DefinedAgentRunOptions<T, D>]
-      : [opts: DefinedAgentRunOptions<T, D>]
+      ? [opts?: LoggedRunOptions<T, D, Declared, Logged>]
+      : [opts: LoggedRunOptions<T, D, Declared, Logged>]
   ) => Promise<DefinedAgentResolvedState<T, D>>;
   /**
    * The machine `run` drives for `input` and the interpret table it runs under
@@ -875,7 +904,7 @@ function definedAgent<T extends AnyToolDef, D = never>(
       if (isMidRun(booted))
         // The log's boot already handed out, or holds, what this run waits on.
         // `agent_boot` would issue it a second time, past what its cell declares.
-        return (handle as Partial<WokeOwingProbe>)[wokeOwing]?.() === true
+        return bootHasWork(handle)
           ? (alreadyHandedOut as never)
           : agentBootMsg(at);
       return startMsg(opts.runId ?? crypto.randomUUID(), at);

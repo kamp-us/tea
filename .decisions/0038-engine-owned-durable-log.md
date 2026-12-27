@@ -79,7 +79,9 @@ the inherited snapshot `save` on a log store.
 - Admit a delivery's answers before confirming it. Await its registered detached
   work for confirmation without blocking the next command's handler. Missing,
   throwing, interrupted and contract-invalid handlers remain owed.
-- Only a failed logged mutation poisons that activation's later writes and work.
+- Only a failed logged mutation poisons that activation's later writes and work. **Amended by
+  [0052](./0052-a-logged-operation-declares-its-recovery.md):** a receiver's answer refused by the
+  message schema before anything is written is no failed mutation, and leaves its work owed.
   Existing snapshot save-failure recovery remains unchanged. Malformed or legacy
   log bytes are refused without overwriting history. A schema-rejected derived
   checkpoint falls back to retained committed records.

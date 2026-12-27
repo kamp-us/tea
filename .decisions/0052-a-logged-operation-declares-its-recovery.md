@@ -12,9 +12,10 @@ tags: [tea, persistence, agent, recovery]
 may do with a Cmd whose reply never came back: `repeat`, `receipt`, `query` or `hold`. The
 declaration rides on the cell itself, put there by `recover(handler, choice)`. A run with a cell
 that declares nothing is refused before anything is loaded or sent. This amends three
-decisions, each in one point. [0038](./0038-engine-owned-durable-log.md): an owed delivery is no longer
-always handed to its handler again. [0040](./0040-running-agents-resume-on-wake.md): `defineAgent`'s `run`
-dispatches no `agent_boot` over a log that still owes work.
+decisions. [0038](./0038-engine-owned-durable-log.md), in two points: an owed delivery is no longer
+always handed to its handler again, and a receiver's answer the message schema refuses, before anything
+is written, no longer ends the activation. [0040](./0040-running-agents-resume-on-wake.md): no resume path of
+tea's dispatches `agent_boot` over a log that still owes work.
 [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md): a restored Cmd goes to its
 handler on a wake only as declared. A run on any other store is unchanged.
 
@@ -34,7 +35,8 @@ it names a place on this run's log, and the receiver has never heard of it.
   receiver writes a business key, the canonical input and its first outcome in one step, so a
   second send returns the first outcome. `query`: the receiver can be asked. `hold`: none of these,
   so a person looks.
-- **One owner.** The loop both engines share applies the choice. A wake first folds what the log
+- **One owner.** The loop both engines share applies the choice. Whether a resume Msg may go out is its
+  answer too: `run` on an agent, `bootResume` and `autoBoot` ask it, and a host over a log sends none. A wake first folds what the log
   holds, with no outside call. Work the final State no longer asks for is confirmed as before. The
   rest is settled by its choice.
 - **Only evidence settles or re-sends.** `settled` carries the receiver's first recorded outcome,
@@ -42,8 +44,15 @@ it names a place on this run's log, and the receiver has never heard of it.
   `receipt` cell gives on its second call is evidence of the same kind. "Not found", a throw, a
   timeout and an answer the schemas refuse all leave the work owed.
 - **The log's own answers count.** An answer the log keeps is compared with the new one whatever form
-  each has. One that contradicts it is not folded, and where nothing can be compared the work is not
-  sent over it. A kept answer alone never confirms a delivery.
+  each has, whether the cell returns it or dispatches it. One that contradicts it is not folded, and
+  where nothing can be compared the work is not sent over it. A kept answer alone never confirms a
+  delivery. The comparison reads by id and never scans the log, so an answer a cell saved under a part
+  of its own is found under that part only.
+- **A refused message is not a failed write.** The store refuses a message before it writes, and the log
+  is as it was. When that message is what a receiver gave back, it proves nothing, so the work stays owed
+  and the run goes on. A write that started and failed leaves the log unknown, and still ends the
+  activation as [0038](./0038-engine-owned-durable-log.md) decided. The refusal is one tagged class
+  inside tea ([0011](./0011-errors-as-data.md)); a caller sees it as the notice's `cause`.
 - **A re-send that throws is a report, not the end of the boot.** The notice carries the error, the key
   and the next step, and independent work goes on. A log that cannot be written still ends the run.
 - **Owed is visible.** Work left owed is reported as an `UnresolvedDeliveryNotice` with its key and
@@ -70,5 +79,9 @@ it names a place on this run's log, and the receiver has never heard of it.
 Breaking for every run on a log store, in a minor
 ([0016](./0016-removal-lands-in-a-minor-at-0x.md)): each cell needs a declaration. A cell the start cannot
 see, a hand-written Cmd behind a proxy that lists no names, is refused when its Cmd is about to
-run. An agent on a store whose type was widened to `Store<S>` is refused at start and not by the
-compiler.
+run. `run`, an agent's `run` and `useMachine` ask for the declarations where the store's type says
+it keeps a log. A store widened to `Store<S>`, an agent whose tools are typed only as a list, and
+`createAgentHost` are refused at start and not by the compiler.
+
+`withinMs` limits a question. Nothing limits a handler called again: one that never returns holds up
+the boot, and the notices behind it, until its own time limit ends it.

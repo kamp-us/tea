@@ -27,6 +27,7 @@ import type { Journal } from "../internal/journal";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore } from "../persistence";
 import * as promise from "../promise";
+import { detachWorkOf } from "../pure/core";
 import * as effect from "./index";
 
 type Answer = promise.RecoveryAnswer<
@@ -875,7 +876,7 @@ describe.each([
     });
 
   /** A log that owes "n1", and perhaps already keeps an answer to it. */
-  async function owing(kept?: Msg, number = 0) {
+  async function owing(kept?: Msg, number: number | "part 7" = 0) {
     const journal = memoryJournal();
     const lost = await promise.run(machine, {
       store: storeOf(journal),
@@ -894,7 +895,10 @@ describe.each([
     if (kept !== undefined)
       await storeOf(journal).appendMessage({
         _tag: "message",
-        id: JSON.stringify(["answer", 1, number]),
+        id:
+          number === "part 7"
+            ? JSON.stringify(["answer", 1, "part", 7])
+            : JSON.stringify(["answer", 1, number]),
         at: 1,
         msg: kept,
       });
@@ -1060,6 +1064,183 @@ describe.each([
       expect([at.length, reports]).toEqual([[record].flat().length, []]);
       expect(await owes(journal)).toEqual([]);
     });
+  });
+
+  /**
+   * Wake a `receipt` cell that dispatches `sends`, each with its part or none, and
+   * then returns `last`.
+   */
+  async function resend(
+    journal: Journal,
+    sends: readonly (readonly [Msg, number?])[],
+    last?: Msg | readonly Msg[],
+    late = false,
+  ) {
+    const reports: unknown[] = [];
+    const onError = (error: unknown) => void reports.push(error);
+    const store = storeOf(journal);
+    const choice = {
+      _tag: "receipt",
+      key: (cmd: Post) => cmd.note,
+    } as const;
+    type Dispatch = (msg: Msg, part?: number) => unknown;
+    const giveBack = async (dispatch: Dispatch) => {
+      for (const [msg, part] of sends) await dispatch(msg, part);
+    };
+    const live =
+      engine === "promise"
+        ? await promise.run(machine, {
+            store,
+            onError,
+            interpret: {
+              post: promise.recover(async (_cmd, ctx, dispatch) => {
+                const work = giveBack(dispatch as Dispatch);
+                if (late) detachWorkOf(ctx)(work);
+                else await work;
+                return last as Msg;
+              }, choice),
+            },
+          }).ready
+        : undefined;
+    if (live !== undefined) {
+      await live.idle();
+      const { at } = live.getState();
+      await live.stop();
+      return { at, reports };
+    }
+    return Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const booting = yield* effect.run(machine, {
+            store,
+            onError,
+            interpret: {
+              post: effect.recover(
+                (_cmd: Post, ctx?: unknown) =>
+                  Effect.gen(function* () {
+                    const answers = effect.Cmd.answers<Msg>(ctx);
+                    for (const [msg, part] of sends)
+                      yield* answers?.save(msg, part ?? 1) ?? Effect.void;
+                    return last as Msg;
+                  }),
+                choice,
+              ),
+            },
+          });
+          const live = yield* booting.ready;
+          yield* live.idle();
+          return { at: live.getState().at, reports };
+        }),
+      ),
+    );
+  }
+  describe("receipt: an answer the cell dispatches itself", () => {
+    const noon: Msg = { _tag: "sent", at: "noon" };
+    const one: Msg = { _tag: "sent", at: "one" };
+    type Sends = readonly (readonly [Msg, number?])[];
+    interface Case {
+      readonly name: string;
+      readonly number: number | "part 7";
+      readonly sends: Sends;
+      readonly last?: Msg | readonly Msg[];
+    }
+    const c = (
+      name: string,
+      number: Case["number"],
+      sends: Sends,
+      last?: Case["last"],
+    ): Case => ({ name, number, sends, last });
+    // The Effect engine's cells dispatch only under a part.
+    const on = (cases: readonly Case[]) =>
+      cases.filter(
+        ({ sends }) =>
+          engine === "promise" || sends.every(([, part]) => part !== undefined),
+      );
+
+    it.each(
+      on([
+        c("another under the same part", "part 7", [[one, 7]]),
+        c("the same and then another under one part", "part 7", [
+          [noon, 7],
+          [one, 7],
+        ]),
+        c(
+          "another under the same part, then a result",
+          "part 7",
+          [[one, 7]],
+          one,
+        ),
+        c("a part no returned answer had", 0, [[one, 7]]),
+        c("that part, then the returned answer", 0, [[one, 7]], noon),
+        c("another plain one over a returned answer", 0, [[one]]),
+        c("another plain one, then the returned answer", 0, [[one]], noon),
+        c("another plain one over a dispatched answer", 1, [[one]]),
+        c("another plain one over it, then a list", 1, [[one]], [noon]),
+        c("the returned answer, then another result", 0, [[noon]], one),
+      ]),
+    )("$name, kept as $number: the first stays, nothing else is folded and it stays owed", async ({
+      number,
+      sends,
+      last,
+    }) => {
+      const journal = await owing(noon, number);
+      for (let wake = 0; wake < 2; wake += 1) {
+        const { at, reports } = await resend(journal, sends, last);
+        expect(at).toEqual(["noon"]);
+        expect(reports).toMatchObject([
+          {
+            operation: "post",
+            key: "n1",
+            why: expect.stringContaining("already keeps another"),
+          },
+        ]);
+        expect(await owes(journal)).toEqual([1]);
+      }
+    });
+
+    it.each(
+      on([
+        c("the same under its part", "part 7", [[noon, 7]]),
+        c("the same under its part, then a result", "part 7", [[noon, 7]], one),
+        c("the returned answer, now under a part", 0, [[noon, 7]]),
+        c("the returned answer, now plain", 0, [[noon]]),
+        c("the returned answer both ways", 0, [[noon]], noon),
+        c("the same plain one", 1, [[noon]]),
+        c("the same plain one, then more", 1, [[noon], [one]]),
+        c("the same plain one, then a result", 1, [[noon]], one),
+      ]),
+    )("$name, kept as $number: it agrees, and is folded once", async ({
+      number,
+      sends,
+      last,
+    }) => {
+      const journal = await owing(noon, number);
+      const { at, reports } = await resend(journal, sends, last);
+      const goesOn = last === one || sends.some(([msg]) => msg === one);
+      expect([at, reports]).toEqual([goesOn ? ["noon", "one"] : ["noon"], []]);
+      expect(await owes(journal)).toEqual([]);
+    });
+
+    it("with nothing kept, what it dispatches settles it", async () => {
+      const journal = await owing();
+      expect(await resend(journal, [[noon, 7]], one)).toEqual({
+        at: ["noon", "one"],
+        reports: [],
+      });
+      expect(await owes(journal)).toEqual([]);
+    });
+
+    if (engine === "promise")
+      it("work it did not return is read when it ends: the same agrees, another or none does not", async () => {
+        const run = async (sends: Sends) => {
+          const journal = await owing(noon, 1);
+          const { at, reports } = await resend(journal, sends, undefined, true);
+          return [at, reports.length, await owes(journal)];
+        };
+        expect(await run([[noon]])).toEqual([["noon"], 0, []]);
+        expect(await run([[one]])).toEqual([["noon"], 1, [1]]);
+        expect(await run([])).toEqual([["noon"], 1, [1]]);
+      });
   });
 
   it("receipt: a cell that returns nothing is done", async () => {
