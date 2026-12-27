@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -76,18 +77,19 @@ await again.dispatch({ _tag: "chunk", size: 2 });
 check.deepEqual(again.getState(), { _tag: "done", total: 3 });
 await again.stop();`;
 
-/** Follow restart-a-node-run.md: its own shell lines, in order, on its own program. */
+/** Follow restart-a-node-run.md: its own commands, on its own program (shape only, ADR 0007). */
 function verifyRestart(project, page, { exec, tsc, write, env }) {
   const program = pageProgram(page, 3);
   write("restart.ts", program);
-  const [, step] = page.split(/^(?=## 4\. )/m);
-  const lines = [...step.matchAll(/^```sh\n([\s\S]*?)^```/gm)]
-    .flatMap((block) => block[1].trimEnd().split("\n"))
-    // `tsc` ran on every program already.
-    .filter((line) => line !== "npx tsc");
-  const temporary = lines.findIndex((line) => line.includes("mktemp -d"));
-  assert.ok(temporary >= 0, "the guide no longer runs in a temporary folder");
-  lines.splice(temporary, 1);
+  const lines = [...page.matchAll(/^```sh\n([\s\S]*?)^```/gm)].flatMap(
+    (block) => block[1].trimEnd().split("\n"),
+  );
+  const command = (pattern) => {
+    const line = lines.find((text) => pattern.test(text));
+    assert.ok(line, `the guide has no command matching ${pattern}`);
+    return line;
+  };
+  command(/RUN_DIR=.*mktemp -d/);
   const runDir = mkdtempSync(join(project, "restart-"));
   const sh = (line) =>
     spawnSync("sh", ["-c", line], {
@@ -103,21 +105,25 @@ function verifyRestart(project, page, { exec, tsc, write, env }) {
     ["handler-calls", "listener-starts", "receiver-writes"].map(
       (name) => tally(name).length,
     );
-  const [start, inspect, wake, clean, ...rest] = lines;
-  assert.deepEqual(rest, [], "the guide gained a command this does not follow");
-  assert.equal(sh(start).status, 1, "the first process did not die");
+  const journal = () =>
+    readdirSync(join(runDir, "journal")).map((name) =>
+      readFileSync(join(runDir, "journal", name), "utf8"),
+    );
+  const started = sh(command(/restart\.ts start$/));
+  assert.notEqual(started.status, 0, "the first process did not die");
   const before = counts();
-  const looked = sh(inspect);
+  const logged = journal();
+  const looked = sh(command(/restart\.ts inspect$/));
   assert.equal(looked.status, 0, looked.stderr);
-  assert.match(looked.stdout, /journal unchanged: true/);
+  assert.deepEqual(journal(), logged, "inspecting changed the journal");
   assert.deepEqual(counts(), before, "inspecting started something");
-  const woken = sh(wake);
+  const woken = sh(command(/restart\.ts wake$/));
   assert.equal(woken.status, 0, woken.stderr);
   const [handlers, listeners] = counts();
   assert.ok(handlers > before[0] && listeners > before[1], "the wake was idle");
   const writes = tally("receiver-writes");
   assert.deepEqual([...new Set(writes)], writes, "a request was written twice");
-  assert.equal(sh(clean).status, 0);
+  assert.equal(sh(command(/^rm .*RUN_DIR/)).status, 0);
   assert.equal(existsSync(runDir), false, "the guide leaves its run behind");
 
   // The mistake the guide shows, and an editor's view of the import.

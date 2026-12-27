@@ -124,7 +124,7 @@ export const rules: readonly Rule[] = [
     from: "@kampus/tea/node",
     page: "docs/how-to/restart-a-node-run.md",
     instead:
-      "a snapshot plus your own pending list; pass eventSourcedStore(fileJournal(dir), schemas), never the journal itself, to run. logState and logLedger only read; run acts. One process at a time, or { fenced: true } on both",
+      "a snapshot plus your own pending list; pass eventSourcedStore(fileJournal(dir), schemas), never the journal itself, to run. logState and logLedger only read; run acts. One owner at a time: { fenced: true } guards only log writes, so fence or deduplicate external actions too",
     example: { steps: 3 },
   },
   {
