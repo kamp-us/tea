@@ -246,6 +246,7 @@ type AgentLog = LogRead<
   {
     readonly _tag: string;
     readonly runId?: string;
+    readonly id?: string;
     readonly cmd?: { readonly id?: string };
   },
   { readonly _tag: string; readonly id?: string }
@@ -265,6 +266,8 @@ function decideWake(
     birth?.record._tag === "birth" ? birth.record.state.input : undefined;
   const checkpoint = log.checkpoints?.at(-1);
   const covered = checkpoint?.through ?? 0;
+  // The request the State holds where the first start meets it.
+  let saved = checkpoint === undefined ? born : checkpoint.state.input;
   const toWire = new Set<string>(); // what the starts with no saved input were asked
   const onLog = new Set<string>();
   let entered = false; // a start or a cancel came before
@@ -275,6 +278,8 @@ function decideWake(
     const { _tag, runId } = record.msg;
     const first = !entered;
     if (_tag === "agent_start" || _tag === "agent_cancel") entered = true;
+    // Any other message replayed first, as `agent_boot`, sets a missing request to `null`.
+    else if (first && seq > covered) saved ??= null;
     if (_tag !== "agent_start" || runId === undefined) continue;
     if (runId === current?.runId) continue; // a repeated start changes nothing
     const original = requests.get(runId);
@@ -283,9 +288,11 @@ function decideWake(
     current = { runId, original, seq };
     if (seq <= covered) continue;
     // The wake replays or applies this start.
-    if (!first || born === undefined) toWire.add(original);
-    else if (born !== original)
-      return hold(`the wake asks "${born}" for ${runId}, not "${original}"`);
+    if (!first || saved === undefined) toWire.add(original);
+    else if (saved !== original)
+      return hold(
+        `the wake asks ${JSON.stringify(saved)} for ${runId}, not "${original}"`,
+      );
   }
 
   for (const runId of requests.keys())
@@ -305,10 +312,15 @@ function decideWake(
   const owed = ledgerOf(log).surviving();
   const unnamed = owed.find(({ effect }) => effect.id === undefined);
   if (unnamed) return hold(`it owes "${unnamed.effect._tag}" with no call id`);
-  for (const { seq, record } of log.records)
-    if (seq > covered && record._tag === "message")
-      if (record.msg.cmd && record.msg.cmd.id === undefined)
-        return hold(`"${record.msg._tag}" answers a call with no id`);
+  // An answer can wait to be applied after its call is confirmed, so look at each one too.
+  for (const { seq, record } of log.records) {
+    if (seq <= covered || record._tag !== "message") continue;
+    const { msg } = record;
+    const isSummary = msg._tag === "compact_ok" || msg._tag === "compact_err";
+    const call = isSummary ? msg : msg.cmd; // a summary's answer has the id itself
+    if (call && call.id === undefined)
+      return hold(`"${msg._tag}" answers a call with no id`);
+  }
   return { wake: true, input: current.original };
 }
 // Before `run`: decideWake(await store.readLog(), requests)
@@ -592,7 +604,10 @@ describe("the check before a wake of an old agent log", () => {
         command: anything<AgentCmd>(),
         snapshotEvery: 1_000,
       });
-    return { bytes, store };
+    const compaction = log.includes("/queued/")
+      ? { compactWhen: ({ turns }: { turns: number }) => turns >= 2 }
+      : undefined;
+    return { file, bytes, store, compaction };
   }
   type Copy = Awaited<ReturnType<typeof copyOf>>;
 
@@ -612,7 +627,10 @@ describe("the check before a wake of an old agent log", () => {
     );
 
   /** Wakes the run for `input`, and answers what it asked its model and its tool. */
-  async function wake({ store }: Copy, input: string): Promise<string[]> {
+  async function wake(
+    { store, compaction }: Copy,
+    input: string,
+  ): Promise<string[]> {
     const asked: string[] = [];
     const wired = defineAgent({
       model: async (messages) => {
@@ -622,6 +640,7 @@ describe("the check before a wake of an old agent log", () => {
       },
       tools: [reading((n) => asked.push(`read ${n}`))],
       instructions: "Read two documents, then answer.",
+      ...(compaction ? { compaction } : {}),
     }).machine(input);
     const rt = await run(wired.machine, {
       ...wired,
@@ -740,6 +759,53 @@ describe("the check before a wake of an old agent log", () => {
     });
   });
 
+  // The summary's answer is admitted and its call confirmed, but it is not applied.
+  describe("a summary answered behind three stale timers", () => {
+    const queued = (writer: string) =>
+      copyOf(`${writer}/queued/every-step-active`, 23);
+
+    it("is asked for again by an unchecked wake when it has no id", async () => {
+      const { store, compaction } = await queued("0.40.1");
+      expect(ledgerOf(await store().readLog()).surviving()).toEqual([]);
+      let calls = 0;
+      await defineAgent({
+        model: async () => {
+          calls += 1;
+          return { content: "done", toolCalls: [] };
+        },
+        tools: [reading(() => {})],
+        instructions: "Read two documents, then answer.",
+        ...(compaction ? { compaction } : {}),
+      }).run(BORN, { store: store() as never, onError: () => {} });
+      expect(calls).toBe(2); // the summary again, then the turn after it
+    });
+
+    it.each([
+      "compact_ok",
+      "compact_err",
+    ])("holds the log when a %s has no id", async (answer) => {
+      const copy = await queued("0.40.1");
+      const written = await copy.bytes();
+      await writeFile(copy.file, written.replace("compact_ok", answer));
+      const before = await copy.bytes();
+      expect(await guarded(copy, { "run-1": BORN })).toEqual({
+        decision: {
+          wake: false,
+          why: `"${answer}" answers a call with no id`,
+        },
+        asked: [],
+      });
+      expect(await copy.bytes()).toBe(before);
+    });
+
+    it("still wakes when it has its id", async () => {
+      expect(await guarded(await queued("0.44.0"), { "run-1": BORN })).toEqual({
+        decision: { wake: true, input: BORN },
+        asked: [BORN], // only the turn after it
+      });
+    });
+  });
+
   it.each(
     ["0.42.0", "0.44.0"].flatMap((writer) =>
       ["every-step", "long-tail"].map((log) => `${writer}/${log}`),
@@ -763,6 +829,22 @@ describe("the check before a wake of an old agent log", () => {
       decision: { wake: true, input: "Original" },
       asked: ["Original"],
     });
+  });
+
+  it("holds an unapplied start behind an `agent_boot` when the birth saved no request", async () => {
+    const log = "0.40.1/booted/long-tail-active";
+    // Unchecked, the wake asks the model for nothing, though it is given the request.
+    expect(await wake(await copyOf(log, 4), BORN)).toEqual([]);
+    const copy = await copyOf(log, 4);
+    const before = await copy.bytes();
+    expect(await guarded(copy, { "run-1": BORN })).toEqual({
+      decision: {
+        wake: false,
+        why: `the wake asks null for run-1, not "${BORN}"`,
+      },
+      asked: [],
+    });
+    expect(await copy.bytes()).toBe(before);
   });
 
   type AgentLogMsg = Parameters<

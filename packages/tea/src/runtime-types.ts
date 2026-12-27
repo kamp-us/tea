@@ -683,7 +683,9 @@ export function refuse(reason: string): Refusal {
  * unchanged.
  *
  * A host that wants a "couldn't restore" view catches it and starts its own run
- * with no store; tea has no placeholder mode.
+ * with no store; tea has no placeholder mode. Do not do the refused run's work
+ * again that way: when `reason` names a call logged without an id, the call may
+ * have been answered, so reconcile it before a new attempt.
  */
 export class StoreRefusedError extends Error {
   override readonly name = "StoreRefusedError";

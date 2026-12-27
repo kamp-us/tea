@@ -358,15 +358,22 @@ wrote, with `run` or `agent.run`, check it in your host:
    record. If they differ, hold the log: no input you pass repairs it. If the birth has no
    `input`, or the start replaces what the log holds, wake with the original through
    `machine(input)`, only if it is the right one for every such start. One input cannot serve
-   two that were given different ones.
+   two that were given different ones. If the birth has no `input` and any message but a
+   cancel comes between it, or the newest checkpoint, and the first start, such as an
+   `agent_boot`, hold the log: the wake asks the model for nothing, whatever you pass.
 4. If a checkpoint covers the newest start, compare that input with the one its State saved:
    `input`, or before 0.41 the input of the run's one stage. The checkpoint of a run that
    finished before 0.41 saved neither, so hold it, and read it with `logState`, which wakes
    nothing.
 5. Hold the log if it owes any call with no `id`, a tool's too, or if an answer after the
-   newest checkpoint is to such a call. Do not add the id yourself.
+   newest checkpoint is to such a call. An answer can be admitted, with its call confirmed,
+   and not yet applied, so the log then owes nothing. A `compact_ok` or `compact_err` has the
+   id itself, not in a `cmd`. Do not add the id yourself.
 6. If a record is missing or disagrees with the log, or a run you asked for is not on it, hold
    the log: do not open it with `run`, keep its original bytes, and reconcile it first.
+
+A log on hold, or refused with `StoreRefusedError` for a call with no id, may hold work that
+was already done. Reconcile it before you try again, on this log or in a new run.
 
 This function makes that decision. Nothing calls it for you:
 
@@ -384,6 +391,7 @@ type AgentLog = LogRead<
   {
     readonly _tag: string;
     readonly runId?: string;
+    readonly id?: string;
     readonly cmd?: { readonly id?: string };
   },
   { readonly _tag: string; readonly id?: string }
@@ -403,6 +411,8 @@ function decideWake(
     birth?.record._tag === "birth" ? birth.record.state.input : undefined;
   const checkpoint = log.checkpoints?.at(-1);
   const covered = checkpoint?.through ?? 0;
+  // The request the State holds where the first start meets it.
+  let saved = checkpoint === undefined ? born : checkpoint.state.input;
   const toWire = new Set<string>(); // what the starts with no saved input were asked
   const onLog = new Set<string>();
   let entered = false; // a start or a cancel came before
@@ -413,6 +423,8 @@ function decideWake(
     const { _tag, runId } = record.msg;
     const first = !entered;
     if (_tag === "agent_start" || _tag === "agent_cancel") entered = true;
+    // Any other message replayed first, as `agent_boot`, sets a missing request to `null`.
+    else if (first && seq > covered) saved ??= null;
     if (_tag !== "agent_start" || runId === undefined) continue;
     if (runId === current?.runId) continue; // a repeated start changes nothing
     const original = requests.get(runId);
@@ -421,9 +433,11 @@ function decideWake(
     current = { runId, original, seq };
     if (seq <= covered) continue;
     // The wake replays or applies this start.
-    if (!first || born === undefined) toWire.add(original);
-    else if (born !== original)
-      return hold(`the wake asks "${born}" for ${runId}, not "${original}"`);
+    if (!first || saved === undefined) toWire.add(original);
+    else if (saved !== original)
+      return hold(
+        `the wake asks ${JSON.stringify(saved)} for ${runId}, not "${original}"`,
+      );
   }
 
   for (const runId of requests.keys())
@@ -443,10 +457,15 @@ function decideWake(
   const owed = ledgerOf(log).surviving();
   const unnamed = owed.find(({ effect }) => effect.id === undefined);
   if (unnamed) return hold(`it owes "${unnamed.effect._tag}" with no call id`);
-  for (const { seq, record } of log.records)
-    if (seq > covered && record._tag === "message")
-      if (record.msg.cmd && record.msg.cmd.id === undefined)
-        return hold(`"${record.msg._tag}" answers a call with no id`);
+  // An answer can wait to be applied after its call is confirmed, so look at each one too.
+  for (const { seq, record } of log.records) {
+    if (seq <= covered || record._tag !== "message") continue;
+    const { msg } = record;
+    const isSummary = msg._tag === "compact_ok" || msg._tag === "compact_err";
+    const call = isSummary ? msg : msg.cmd; // a summary's answer has the id itself
+    if (call && call.id === undefined)
+      return hold(`"${msg._tag}" answers a call with no id`);
+  }
   return { wake: true, input: current.original };
 }
 // Before `run`: decideWake(await store.readLog(), requests)
