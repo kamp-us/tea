@@ -2048,8 +2048,14 @@ export interface Identity<S, M> {
   readonly ofMsg: (msg: M) => unknown;
 }
 
-/** An answer that requires an identity but carries none. */
-export const missingAnswerIdentity = Symbol("tea.missingAnswerIdentity");
+/**
+ * An answer that requires an identity but carries none. `Symbol.for`, never `Symbol`: an agent
+ * built by one installed copy of tea answers with it, and another copy's engine or log reader
+ * must know it.
+ */
+export const missingAnswerIdentity = Symbol.for(
+  "~kampus/tea/missingAnswerIdentity",
+);
 
 function identityDrop<S, M>(
   identity: Identity<S, M> | undefined,

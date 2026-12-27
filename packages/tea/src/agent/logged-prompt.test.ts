@@ -18,6 +18,7 @@
 import { cpSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { Cmd, Schema } from "../index";
@@ -530,6 +531,50 @@ describe("the request a run answers", () => {
     });
     expect(asked).toEqual(["Hello"]);
     expect(state.input).toBe("Hello");
+  });
+
+  // No call is owed yet, so nothing refuses the wake: the host has to know the request.
+  it.each([
+    { writer: "0.40.1/first-call", asks: "CHANGED", birth: "holds none" },
+    { writer: "0.44.0", asks: "Summarize the documents", birth: "holds it" },
+  ])("a first start $writer admitted and never applied asks for $asks: the birth $birth", async ({
+    writer,
+    asks,
+  }) => {
+    const written = new URL(
+      `./fixtures/written-by-old-writers/${writer}/long-tail-active/`,
+      import.meta.url,
+    );
+    const { records } = await eventSourcedStore(
+      fileJournal(fileURLToPath(written)),
+      {
+        state: anything<unknown>(),
+        message: anything<{ _tag: string }>(),
+        command: anything<Cmd>(),
+      },
+    ).readLog();
+    const [birth, admitted] = records.map(({ record }) => record);
+    if (birth?._tag !== "birth" || admitted?._tag !== "message")
+      throw new Error("the log does not open with a birth and a start");
+    const journal = memoryJournal();
+    const { state, at } = birth;
+    await storeOver(journal).commitStep({
+      _tag: "birth",
+      at,
+      state,
+      cmds: [],
+      timers: [],
+    });
+    const store = storeOver(journal);
+    await store.readLog();
+    await store.appendMessage(admitted);
+
+    const { agent, asked } = recording();
+    await agent.run("CHANGED", {
+      store: storeOver(journal) as never,
+      ctx: {},
+    });
+    expect(asked).toEqual([asks]);
   });
 
   it("a first start answers the request it was given", async () => {

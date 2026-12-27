@@ -236,9 +236,9 @@ export interface AgentConfigCore<T extends AnyToolDef, D = never> {
    */
   readonly instructions?: string;
   /**
-   * The user's request this run answers, stored ON THE MODEL at `init` and
-   * again at every `start` (`AgentState.input`) for the same reasons as
-   * `instructions`. It reaches the brain call through `payloadOf`'s third
+   * The user's request this run answers, stored ON THE MODEL at `init`, and
+   * again at a `start` that replaces what the Model holds (`AgentState.input`),
+   * for the same reasons as `instructions`. It reaches the brain call through `payloadOf`'s third
    * argument. Omit → `null`.
    */
   readonly input?: string;
@@ -1862,7 +1862,8 @@ export function createAgent<T extends AnyToolDef, D = never>(
    * A `begin` answers the request the Model was born with, as it follows the
    * `instructions` it was born with: a wake replays the logged start, and the
    * host that wakes the run may be asking for something else by then. A Model
-   * from before `input` was saved has none. A `restart` answers the request the
+   * from before 0.41 saved none, so its first start takes the waking host's. A
+   * `restart` answers the request the
    * host makes now.
    */
   const STARTS = {

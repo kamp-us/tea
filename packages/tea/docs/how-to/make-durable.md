@@ -308,9 +308,9 @@ then confirms the delivery without running it; right after the step that issued 
 each step checks that `restore(keep(cmd), State)` is `cmd` and refuses it before it is
 logged. A Cmd an older log wrote whole is handed out as its `restore` says. `defineAgent`
 hands a model call logged with its whole prompt out as it was written, only while the run
-still awaits it; that is a turn logged by 0.42, and a compaction summary in every version.
-One logged without a call id, as 0.40.1 did, refuses the wake with `StoreRefusedError`: the
-log is unchanged and the call stays owed
+still awaits it; that is a turn logged by 0.41 or 0.42, and a compaction
+summary in every version. One logged without a call id, as 0.40.1 did, refuses the wake
+with `StoreRefusedError`: the log is unchanged and the call stays owed
 ([ADR 0050](https://github.com/kamp-us/tea/blob/main/.decisions/0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md#amendments)).
 `defineAgent` uses `loggedCmd` for the model call, whose prompt is the
 conversation: the log holds the conversation as its messages, and in each checkpoint, not in
@@ -320,7 +320,9 @@ every call. Your `command` schema must accept the kept form, which for the model
 
 Give each distinct agent run its own empty log. `agent.run(input, { store })` needs an
 empty store for a fresh start. The first start on a log uses the input saved at the log's
-birth, whatever the host that wakes it passes. The lower-level `machine(input)` also accepts
+birth, whatever the host that wakes it passes. A birth logged before 0.41 saved none, so
+there a first start that is admitted and not yet applied uses the waking host's, and owes
+no call for the refusal above to stop. The lower-level `machine(input)` also accepts
 a start that replaces what the log holds: an `agent_start` for another `runId`, or the first
 one after a cancel that came before any start. That message carries no input, so a wake that
 replays or first applies it uses the input of the machine doing the waking. For example, run
@@ -330,17 +332,19 @@ process dies before the model answers. The host then wakes the log with `machine
 | The log since `B` started | The owed call asks the model |
 |---|---|
 | a checkpoint holds the start of `B` | `"Second"` |
-| no checkpoint, call logged without its prompt (0.44) | `"Third"`; `"Second"` is nowhere in the log |
-| no checkpoint, call logged with its prompt (0.42) | `"Second"`, and the turns after it `"Third"` |
+| no checkpoint, call logged without its prompt (0.43 and later) | `"Third"`; `"Second"` is nowhere in the log |
+| no checkpoint, call logged with its prompt (0.41, 0.42) | `"Second"`, and the turns after it `"Third"` |
 | the start of `B` is admitted and not yet applied | `"Third"` |
 
 Tea does not detect this and does not refuse the wake. The automatic refusal above is only
 for a model call already owed with no call id. If an old log holds such a replacing start,
-check it in your host before you wake it:
+or a first start not yet applied over a birth with no `input`, check it in your host before
+you wake it, with `agent.run` too:
 
 1. Read it with `readLog()`, which writes nothing. In its `records`, list each replacing
    `agent_start` after the newest of its `checkpoints`, with those admitted and not yet
-   applied. Leave out the log's own first start, which has its input from the birth.
+   applied. Leave out the log's own first start if the State of its `birth` record has an
+   `input`; if it has none and that start is not yet applied, list it.
 2. Match each `runId` to the input your own authoritative records say it was given. Do not
    take it from the current configuration, or from the State `logUpdates` shows.
 3. Wake with that original input, through `machine(input)`, only if it is the right one for
@@ -351,7 +355,9 @@ check it in your host before you wake it:
 Keep `compactWhen` answering the same for a run in progress, too. A wake replays the turns
 since the newest checkpoint with the predicate deployed now. If it now asks for a summary
 where the run asked for a turn, or the reverse, the run no longer awaits the call the log
-owes: the wake confirms that call without making it, and makes no other. `agent.run` then
+owes: the wake confirms that call without making it, and makes no other. If the run had
+already applied an answer the predicate now makes it ignore, the wake is refused with
+`StoreRefusedError` and the log is unchanged. In the first case `agent.run` then
 asks again for what the run awaits. A host that calls `run` itself is left with a run that is
 `running` and owes nothing, until it dispatches `agent_boot`. A checkpoint after the decision
 keeps it.

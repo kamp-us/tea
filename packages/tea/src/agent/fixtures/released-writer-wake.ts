@@ -303,9 +303,22 @@ export async function expectWakeRefused(
     },
   });
   expect(reason).toContain("do not go by the State `logUpdates` shows");
-  const updates = logUpdates(
-    wiredFor(INPUT, log.lost).machine as never,
-    after as never,
-  );
+  // Inspection reads the same whichever install built the agent: every step's State, and the State
+  // now or the refusal to compute it.
+  const inspected = async (build: typeof wiredFor) => {
+    const machine = build(INPUT, log.lost).machine as never;
+    return {
+      updates: logUpdates(machine, after as never),
+      state: await logState(machine, copy.store() as never).catch(
+        (error: unknown) => refusalIn(error).reason,
+      ),
+    };
+  };
+  const { updates, state } = await inspected(agent);
   expect(updates.at(-1)?.cmds).toEqual([owed[0]?.effect]);
+  // A later call's tail holds an answer 0.40.1 applied with no id, so its State is refused.
+  if (log.tail === "long-tail" && log.lostIn !== "first-call")
+    expect(state).toContain("is an applied answer without a call identity");
+  else expect(state).toMatchObject({ run: { phase: "running" } });
+  expect({ updates, state }).toEqual(await inspected(wiredFor));
 }

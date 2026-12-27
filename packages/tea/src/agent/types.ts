@@ -436,7 +436,10 @@ export interface AgentState<R> {
   /**
    * The user's request this run answers, durable beside `instructions` and
    * read by `brainCall` the same way. `null` when the config named none. Set
-   * at `init` and at every `start`.
+   * at `init`, and kept by the first `start`. A `start` that replaces what the
+   * Model holds, another run or a cancel from before any start, sets it to what
+   * the config names then. A Model saved before 0.41 with no run has none, and its
+   * first `start` sets it the same way.
    */
   readonly input: string | null;
 }

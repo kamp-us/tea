@@ -84,9 +84,8 @@ An agent's brain call is the one def that uses it. It keeps the Cmd as `settledC
 shaped the settle Msg's copy, with `input.payload` null. `restore` rebuilds the payload when
 `payload` is null and the State's `awaitedId`, the identity the machine drops stale answers by,
 is the id the Cmd carries. A whole Cmd, with a payload, is handed out as written. **The whole-Cmd
-claim is amended for the brain call on 2026-12-27**
-([Amendments](#amendments)): it is handed out only while
-the State awaits it.
+claim is amended for both of an agent's model calls, the brain call and the summary, on
+2026-12-27** ([Amendments](#amendments)): each is handed out only while the State awaits it.
 
 **Is the payload derivable from State for every agent Cmd?** For the brain call, yes while the
 State awaits it: `fireBrainCall` writes the call's identity into `resilience` and nothing in the
@@ -171,8 +170,8 @@ handler `{"id":"a","prompt":null,"_tag":"ask"}`.
 ## Consequences
 
 - A log written by 0.42 reads and runs unchanged: its Cmds carry their prompts and are handed
-  out as written. **Amended for the brain call on 2026-12-27**
-  ([Amendments](#amendments)). A log written after this change refuses to open on 0.42 once a
+  out as written. **Amended for both of an agent's model calls on
+  2026-12-27** ([Amendments](#amendments)). A log written after this change refuses to open on 0.42 once a
   def has kept a Cmd in it, by protocol 4. Going back is not supported, as in 0049, and now it fails by refusing,
   not by asking the model with `null`.
 - A host's `command` schema must accept the kept form. The settle Msg already carries
@@ -197,7 +196,7 @@ handler `{"id":"a","prompt":null,"_tag":"ask"}`.
 
 ## Amendments
 
-- **2026-12-27 — a whole brain call is checked too.** Handing a whole Cmd out as written skipped the check a kept one gets: a 0.42 run cancelled while its model call was in flight asked the model again on its wake, and dropped the answer. Another def's whole Cmd is still handed out as its own `restore` says.
+- **2026-12-27 — a whole model call is checked too, the brain call and the summary.** Handing a whole Cmd out as written skipped the check a kept one gets: a run cancelled while its model call was in flight asked the model again on its wake, and dropped the answer. 0.41 and 0.42 wrote both calls whole with an id; since 0.43 the brain call is kept without its prompt. Another def's whole Cmd is still handed out as its own `restore` says.
   - **A whole brain call that carries an id** is handed out only while the State's `awaitedId` is that id, and then exactly as written: its prompt is not rebuilt. Otherwise `restore` answers `null`, and a wake confirms it without asking the model, as it does a kept one.
   - **A brain call that carries no id**, as 0.40.1 wrote them, whole or kept, refuses the wake with `StoreRefusedError`. Nothing says whether the State awaits it, and its answer would be dropped for the id it lacks. The engine asks about each Cmd the log owes before it replays or writes anything, so the log keeps its bytes and the call stays owed.
   - **The summary, `compact_run`, gets both checks.** It is a model call like the other: a wake asked for a cancelled run's summary again, and for one with no id. `awaitedId` already names it while the State awaits a summary. It has no def and so no `restore`, and giving it one would rename its Msgs in every log. The brain def carries one internal value that answers for both calls, and the engine asks it about a Cmd no def builds. The Cmd is always written whole and runs as written. Any other plain Cmd is handed out as before.

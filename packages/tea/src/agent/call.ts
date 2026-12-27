@@ -170,10 +170,10 @@ function withoutPayload<C extends { readonly input: LlmCall<string> }>(
  *
  * `requestOf` makes the log hold the owed Cmd the same way (ADR 0050): the log
  * keeps the Cmd without its prompt, and a run hands the handler the Cmd with the
- * request `requestOf` builds from the State, or no Cmd at all when `requestOf`
- * answers `null` because the State is no longer waiting on that call. A Cmd
- * written with its prompt (an older log) is handed out as written. Without
- * `requestOf` the log keeps the Cmd whole.
+ * request `requestOf` builds from the State. A Cmd written with its prompt (0.41
+ * and 0.42 logged them so) is handed out as written. Either way
+ * {@link brainRunFrom} hands it out only while the State waits on that call.
+ * Without `requestOf` the log keeps the Cmd whole.
  *
  * `id` is the call's {@link callIdOf}. The agent always sets it and the settle
  * keeps it. The machine drops a settle whose Cmd lacks an id, which can occur
