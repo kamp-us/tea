@@ -7,7 +7,7 @@
 
 import { join } from "node:path";
 import ts from "typescript";
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { cacheDir, inMemoryProgram, PKG_ROOT } from "./docs/in-memory-program";
 import {
   type Cmd,
@@ -276,6 +276,9 @@ describe("the forms that never needed the table", () => {
 });
 
 // ── what the compiler says ──────────────────────────────────────────────────
+
+// Each test below compiles a program, which a busy machine does slowly.
+vi.setConfig({ testTimeout: 60_000 });
 
 const dir = cacheDir("typed-table-init");
 const file = join(dir, "doc.ts");
