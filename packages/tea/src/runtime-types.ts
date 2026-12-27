@@ -1617,16 +1617,15 @@ type KeysOf<S, Tag> = S extends { readonly _tag: infer T }
     : never
   : never;
 
-// `subs` left out leaves `Subs` at `unknown`. A machine that starts with a State
-// alone then has no Sub to run; the pair keeps the `Sub` it has always had.
-type TableSub<I, Subs, U extends Sub> = [unknown, I] extends [
-  Subs,
-  readonly unknown[],
-]
-  ? U
-  : [unknown] extends [Subs]
-    ? Sub<never>
-    : U;
+// A machine that lists no `subs` has no Sub to run. `subs` left out leaves `Subs`
+// at `unknown`, and nothing named `U` when it is still the whole of `Sub`; an
+// annotated `Machine<…>` or a spread one does name it, and keeps its own.
+//
+// This is not the default of `U`: TypeScript settles a default before it has read
+// a `deps` that takes the State, so a machine that lists its `subs` would get it.
+type TableSub<Subs, U extends Sub> = [unknown, Sub] extends [Subs, U]
+  ? Sub<never>
+  : U;
 
 // What a machine beside a typed table has besides `init` and `update`. `U` and
 // `Ctx` are inferred as in every other form.
@@ -1726,7 +1725,8 @@ export function defineMachine<
  * ```
  *
  * The machine is a new object whose `init` always returns `[state, cmds]`. The
- * object you passed in is not changed.
+ * object you passed in is not changed. Its Cmds are the ones the table names, and
+ * with no `subs` it has no Sub, so `run` takes no `subscribe` for it.
  *
  * Two starts need the longer form:
  *
@@ -1755,7 +1755,7 @@ export function defineMachine<
         readonly subs?: Subs;
       }
     : never,
-): Machine<S, M, C, TableSub<I, Subs, U>, Ctx>;
+): Machine<S, M, C, TableSub<Subs, U>, Ctx>;
 
 // `cmds`-form overloads — the machine names its typed Cmd constructors
 // (`Cmd.define`) and the effect half of its shape is DERIVED (ADR 0014): `C` is
@@ -1799,6 +1799,9 @@ export function defineMachine<
 // generic-parameter constraint, so `S` stays unconstrained at the signature and
 // the public `Parameters<typeof defineMachine<NonDiscriminatedS, ...>>` pattern
 // skips this overload (update becomes `never`) instead of failing.
+//
+// `C` comes from the table. Inferring it from `init` as well would turn a
+// mistyped Cmd there into a Cmd of the machine's own.
 export function defineMachine<
   S,
   M extends { _tag: string },
@@ -1806,7 +1809,7 @@ export function defineMachine<
   U extends Sub,
   Ctx,
 >(
-  m: Omit<Machine<S, M, C, U, Ctx>, "update"> & {
+  m: Omit<Machine<S, M, NoInfer<C>, U, Ctx>, "update"> & {
     // `[S]` tuple-wrap disables distributive conditional behavior — see
     // the comment on `Machine.update` for why distribution is wrong here.
     update: [S] extends [{ _tag: string }] ? Transitions<S, M, C> : never;
