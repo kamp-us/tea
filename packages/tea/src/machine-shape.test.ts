@@ -5,6 +5,7 @@ import {
   describeMachine,
   type Reducer,
   type Transitions,
+  tryApplyCell,
 } from "./index";
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -84,6 +85,50 @@ describe("describeMachine — transitions form", () => {
       busy: ["cancel", "tick"],
     });
     expect(shape.msgs).toEqual(["start", "cancel", "tick"]);
+  });
+});
+
+describe("describeMachine — a hidden row", () => {
+  const cell = (s: unknown) => [s, []] as const;
+  const late = { value: { toString: cell }, enumerable: false };
+
+  it("is listed with its cells, in declaration order", () => {
+    const update = Object.defineProperty({ idle: {} }, "late", late);
+    expect(describeMachine({ update })).toEqual({
+      form: "transitions",
+      msgs: ["toString"],
+      states: ["idle", "late"],
+      accepts: { idle: [], late: ["toString"] },
+    });
+  });
+
+  it("is enough on its own to make a transitions table", () => {
+    const update = Object.defineProperty({}, "late", late);
+    expect(describeMachine({ update })).toEqual({
+      form: "transitions",
+      msgs: ["toString"],
+      states: ["late"],
+      accepts: { late: ["toString"] },
+    });
+  });
+});
+
+describe("describeMachine — an entry that is no row", () => {
+  it("is not a state, as dispatch says it has no row", () => {
+    const update = { open: {}, closed: null, count: 1 };
+    const machine = { update, __form: "transitions" as const };
+    expect(describeMachine(machine)).toEqual({
+      form: "transitions",
+      msgs: [],
+      states: ["open"],
+      accepts: { open: [] },
+    });
+    const why = (tag: string) => {
+      const r = tryApplyCell(machine, { _tag: tag }, { _tag: "go" });
+      return r._tag === "Err" ? r.error.message : "ran";
+    };
+    expect(why("closed")).toContain('table has no "closed" row.');
+    expect(why("open")).toContain('Check the "open" row');
   });
 });
 

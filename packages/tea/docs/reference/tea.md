@@ -237,9 +237,15 @@ function absurd(x: never): never
 ### `acceptedTypes`
 
 ```ts
-function acceptedTypes<S>(
-  machine: { __form?: UpdateForm; update: object },
-  state: S,
+function acceptedTypes<
+  S,
+  T extends InspectedTable = InspectedTable,
+  State = unknown,
+>(
+  machine: T & (InspectedTable | {
+    init?: (...args: never) => readonly [State, unknown];
+  }),
+  state: StateArg<S, T, State>,
 ): readonly string[]
 ```
 
