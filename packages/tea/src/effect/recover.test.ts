@@ -154,7 +154,26 @@ const B = { request: "B", commit: "C" };
 const send =
   (service: BuildService, propose?: "accept" | "refuse"): Plan["send"] =>
   async (cmd) =>
-    service.start(buildKey(cmd), cmd, propose);
+    service.start(buildKey(cmd), cmd, { propose });
+type Ask = Extract<Plan["recovery"], { _tag: "query" }>["ask"];
+/** Reads only: an absence may still be a request on its way. */
+const reading =
+  (service: BuildService): Ask =>
+  async (cmd) => {
+    const answer = service.find(buildKey(cmd), cmd);
+    return answer
+      ? { _tag: "settled", answer }
+      : { _tag: "unknown", why: "not found" };
+  };
+/** Closes the earlier transports off when there is no outcome to give. */
+const closing =
+  (service: BuildService): Ask =>
+  async (cmd) => {
+    const answer = service.findOrClose(buildKey(cmd), cmd);
+    return answer === "closed"
+      ? { _tag: "cannot_land" }
+      : { _tag: "settled", answer };
+  };
 const receipt = (send: Plan["send"]): Plan => ({
   send,
   recovery: { _tag: "receipt" },
@@ -242,7 +261,7 @@ for (const [engine, boot] of [
       it("the first refusal stands when a later attempt would be accepted", async () => {
         const service = new BuildService();
         const journal = memoryJournal();
-        service.start(buildKey(A), A, "refuse");
+        service.start(buildKey(A), A, { propose: "refuse" });
         await dies(boot, journal, service, "before", { _tag: "ask", ...A });
         const live = await boot(journal, receipt(send(service, "accept")));
         await live.idle();
@@ -283,7 +302,7 @@ for (const [engine, boot] of [
     describe("query: the receiver can say what happened", () => {
       const asking = (
         service: BuildService,
-        ask: Extract<Plan["recovery"], { _tag: "query" }>["ask"],
+        ask: Ask,
         withinMs?: number,
       ): Plan => ({
         send: send(service),
@@ -294,15 +313,7 @@ for (const [engine, boot] of [
         const service = new BuildService();
         const journal = memoryJournal();
         await dies(boot, journal, service, "after", { _tag: "ask", ...A });
-        const live = await boot(
-          journal,
-          asking(service, async (cmd) => {
-            const answer = service.find(buildKey(cmd));
-            return answer
-              ? { _tag: "settled", answer }
-              : { _tag: "unknown", why: "not found" };
-          }),
-        );
+        const live = await boot(journal, asking(service, reading(service)));
         await live.idle();
         expect(live.getState()).toMatchObject({
           applied: 1,
@@ -314,31 +325,100 @@ for (const [engine, boot] of [
         expect(await surviving(journal)).toEqual([]);
       });
 
-      it("sends again only once the receiver has closed the earlier attempt off", async () => {
+      it.each([
+        "before",
+        "after",
+      ] as const)("a closed transport that turns up %s the fresh one builds nothing, and request A:2 is another request", async (when) => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        const old = service.transport(buildKey(A));
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        const A2 = { request: "A:2", commit: "C" };
+        service.start(buildKey(A2), A2);
+        const late = () => service.start(buildKey(A), A, { transport: old });
+        const live = await boot(journal, {
+          send: async (cmd) => {
+            if (when === "before" && cmd.request === "A")
+              expect(late).toThrow("closed off");
+            return service.start(buildKey(cmd), cmd);
+          },
+          recovery: { _tag: "query", ask: closing(service) },
+        });
+        await live.idle();
+        expect(live.getState()).toMatchObject({
+          applied: 1,
+          requests: { A: { status: "built b2" } },
+        });
+        // The same input under the same key: the original receipt, not a build.
+        if (when === "after")
+          expect(late()).toEqual(Outcome.ok({ build: "b2" }));
+        expect(service.writes).toEqual(["A:2/C", "A/C"]);
+        expect(live.reports).toEqual([]);
+        await live.dispatch({ _tag: "ask", ...A2 });
+        await live.idle();
+        expect(live.getState().requests["A:2"]?.status).toBe("built b1");
+        expect(service.writes).toEqual(["A:2/C", "A/C"]);
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
+      });
+
+      it("a restart that dies on the fresh transport has that one closed too, and the third builds once", async () => {
         const service = new BuildService();
         const journal = memoryJournal();
         await dies(boot, journal, service, "before", { _tag: "ask", ...A });
-        const fresh = (cmd: BuildInput) => `${buildKey(cmd)}:2`;
-        const live = await boot(journal, {
-          send: async (cmd) => service.start(fresh(cmd), cmd),
-          recovery: {
-            _tag: "query",
-            ask: async (cmd) => {
-              const found = service.findOrClose(buildKey(cmd));
-              return found === "closed"
-                ? { _tag: "cannot_land" }
-                : { _tag: "settled", answer: found };
-            },
+        let second = 0;
+        void boot(journal, {
+          send: async (cmd) => {
+            second = service.transport(buildKey(cmd));
+            return never();
           },
+          recovery: { _tag: "query", ask: closing(service) },
         });
+        await vi.waitFor(() => expect(second).toBe(2));
+        const live = await boot(journal, asking(service, closing(service)));
         await live.idle();
-        expect(live.getState().requests.A?.status).toBe("built b1");
-        // The first process's request turns up late, and the service refuses it.
-        expect(service.start(buildKey(A), A)).toEqual(
-          Outcome.err({ _tag: "conflict" }),
-        );
+        for (const transport of [1, second])
+          expect(service.start(buildKey(A), A, { transport })).toEqual(
+            Outcome.ok({ build: "b1" }),
+          );
         expect(service.writes).toEqual(["A/C"]);
+        expect(live.getState()).toMatchObject({
+          applied: 1,
+          requests: { A: { status: "built b1" } },
+        });
         await live.stop();
+      });
+
+      it.each([
+        ["accept", "find", reading, "built b1"],
+        ["refuse", "find", reading, "refused"],
+        ["accept", "findOrClose", closing, "built b1"],
+        ["refuse", "findOrClose", closing, "refused"],
+      ] as const)("another commit under a request with a first %s: %s answers conflict, and the corrected commit gets the original receipt", async (propose, _method, ask, original) => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        service.start(buildKey(A), A, { propose });
+        await dies(boot, journal, service, "before", {
+          _tag: "ask",
+          request: "A",
+          commit: "D",
+        });
+        const live = await boot(journal, asking(service, ask(service)));
+        await live.idle();
+        expect(live.getState().requests.A).toMatchObject({
+          commit: "D",
+          status: "conflict",
+        });
+        expect(service.attempts).toBe(1);
+        await live.dispatch({ _tag: "ask", ...A });
+        await live.idle();
+        expect(live.getState()).toMatchObject({
+          applied: 2,
+          requests: { A: { commit: "C", status: original } },
+        });
+        expect(service.writes).toEqual(propose === "accept" ? ["A/C"] : []);
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
       });
 
       it.each([
@@ -562,6 +642,37 @@ describe("the receiver", () => {
     );
     expect(service.start(buildKey(A), A)).toEqual(first);
     expect(service.writes).toEqual(["A/C"]);
+  });
+
+  it("every read compares the input, before the first outcome and after a refusal", () => {
+    const service = new BuildService();
+    const key = buildKey(A);
+    const D = { ...A, commit: "D" };
+    const conflict = Outcome.err({ _tag: "conflict" });
+    expect([service.find(key, A), service.find(key, D)]).toEqual([
+      undefined,
+      undefined,
+    ]);
+    // Closing claims the key for its input, and gives it no outcome.
+    expect(service.findOrClose(key, A)).toBe("closed");
+    const mismatched = () => [
+      service.find(key, D),
+      service.findOrClose(key, D),
+      service.start(key, D),
+    ];
+    expect(mismatched()).toEqual([conflict, conflict, conflict]);
+    expect(service.find(key, A)).toBeUndefined();
+    // A mismatched close closed nothing.
+    expect(service.transport(key)).toBe(2);
+    const refused = service.start(key, A, { propose: "refuse" });
+    expect(refused).toEqual(Outcome.err({ _tag: "refused" }));
+    expect(mismatched()).toEqual([conflict, conflict, conflict]);
+    expect([
+      service.find(key, A),
+      service.findOrClose(key, A),
+      service.start(key, A),
+    ]).toEqual([refused, refused, refused]);
+    expect(service.writes).toEqual([]);
   });
 });
 

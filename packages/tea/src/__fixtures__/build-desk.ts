@@ -1,7 +1,8 @@
 /**
  * A build desk whose one outside write is "start a build", and the build service
  * it writes to. The service is an in-process fake that keeps what a real one
- * would: under one key, the canonical input and the first outcome, in one step.
+ * would: under one key, the canonical input, the first outcome and which transports
+ * are closed off, in one step.
  *
  * `writes`, `attempts` and the desk's own `applied` are counted apart, because a
  * restart is only right when the three can differ: many attempts, one write, one
@@ -134,50 +135,90 @@ export type BuildOutcome =
   | { readonly _tag: "Ok"; readonly value: { readonly build: string } }
   | { readonly _tag: "Err"; readonly error: { readonly _tag: Refused } };
 
-/** The receiver. Every method is one atomic step, as a real one's transaction is. */
+/** What the receiver keeps under one business key. */
+interface Kept {
+  /** The canonical input the key stands for, fixed by the first call that claims it. */
+  readonly input: string;
+  /** The first outcome; `undefined` while every transport so far was closed off. */
+  readonly outcome: BuildOutcome | undefined;
+  /** Transports up to this one can no longer land. */
+  readonly closed: number;
+}
+
+const canonical = ({ request, commit }: BuildInput) =>
+  JSON.stringify([request, commit]);
+const conflict: BuildOutcome = Outcome.err({ _tag: "conflict" });
+
+/**
+ * The receiver. Every method is one atomic step, as a real one's transaction is,
+ * and every one that reads a key compares the input the key stands for.
+ */
 export class BuildService {
   /** Builds really started. */
   readonly writes: string[] = [];
   /** Requests that reached the service, whatever it answered. */
   attempts = 0;
-  private readonly kept = new Map<
-    string,
-    { readonly input: string; readonly outcome: BuildOutcome } | "closed"
-  >();
+  private readonly kept = new Map<string, Kept>();
 
-  /** Take a build once under `key`; `propose` says what a first acceptance is. */
+  /**
+   * The transport a send made now travels on. It is a number beside the business
+   * key, never part of it, so a fresh one still names the same operation.
+   */
+  transport(key: string): number {
+    return (this.kept.get(key)?.closed ?? 0) + 1;
+  }
+
+  /**
+   * Take a build once under `key`; `propose` says what a first acceptance is. An
+   * outcome the key already has answers every transport. A closed transport that
+   * finds none is not taken and is no outcome, so it throws.
+   */
   start(
     key: string,
-    { request, commit }: BuildInput,
-    propose: "accept" | "refuse" = "accept",
+    input: BuildInput,
+    {
+      propose = "accept",
+      transport = this.transport(key),
+    }: {
+      readonly propose?: "accept" | "refuse";
+      readonly transport?: number;
+    } = {},
   ): BuildOutcome {
     this.attempts += 1;
-    const canonical = JSON.stringify([request, commit]);
-    const kept = this.kept.get(key);
-    if (kept === "closed") return Outcome.err({ _tag: "conflict" });
-    if (kept !== undefined)
-      return kept.input === canonical
-        ? kept.outcome
-        : Outcome.err({ _tag: "conflict" });
+    const known = this.find(key, input);
+    if (known !== undefined) return known;
+    const closed = this.kept.get(key)?.closed ?? 0;
+    if (transport <= closed)
+      throw new Error(`transport ${transport} for "${key}" was closed off`);
     const outcome: BuildOutcome =
       propose === "accept"
         ? Outcome.ok({ build: `b${this.writes.length + 1}` })
         : Outcome.err({ _tag: "refused" });
-    if (propose === "accept") this.writes.push(`${request}/${commit}`);
-    this.kept.set(key, { input: canonical, outcome });
+    if (propose === "accept")
+      this.writes.push(`${input.request}/${input.commit}`);
+    this.kept.set(key, { input: canonical(input), outcome, closed });
     return outcome;
   }
 
-  /** Read only. `undefined` says nothing about a request still on its way. */
-  find(key: string): BuildOutcome | undefined {
+  /**
+   * The first outcome for this input, or `conflict` when the key stands for another
+   * one. Read only: `undefined` says nothing about a request still on its way.
+   */
+  find(key: string, input: BuildInput): BuildOutcome | undefined {
     const kept = this.kept.get(key);
-    return kept === "closed" ? undefined : kept?.outcome;
+    if (kept === undefined) return undefined;
+    return kept.input === canonical(input) ? kept.outcome : conflict;
   }
 
-  /** The first outcome, or, in the same step, a refusal of every later arrival. */
-  findOrClose(key: string): BuildOutcome | "closed" {
-    const kept = this.kept.get(key) ?? "closed";
-    this.kept.set(key, kept);
-    return kept === "closed" ? kept : kept.outcome;
+  /** What `find` says, or, in the same step, every transport so far closed off. */
+  findOrClose(key: string, input: BuildInput): BuildOutcome | "closed" {
+    const known = this.find(key, input);
+    if (known !== undefined) return known;
+    this.kept.set(key, {
+      input: canonical(input),
+      outcome: undefined,
+      closed: this.transport(key),
+    });
+    return "closed";
   }
 }

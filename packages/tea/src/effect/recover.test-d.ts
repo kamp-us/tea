@@ -135,7 +135,7 @@ const both = effect.run(machine, {
         withinMs: 5_000,
         ask: (cmd) =>
           Effect.gen(function* () {
-            const answer = (yield* Lookup).find(buildKey(cmd));
+            const answer = (yield* Lookup).find(buildKey(cmd), cmd);
             return answer === undefined
               ? { _tag: "unknown" as const, why: "not found" }
               : { _tag: "settled" as const, answer };
