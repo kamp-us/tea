@@ -238,14 +238,21 @@ type LatestHandlers = {
 /**
  * A handler table whose every cell is looked up on `current()` at the moment it
  * is read, so `run` — which reads a cell per Cmd / per Sub start — always sees
- * the latest render's handler without the runtime being rebuilt.
+ * the latest render's handler without the runtime being rebuilt. It lists the
+ * latest render's keys too, so `run` can ask about each cell before it starts.
  */
 function latestTable(current: () => object | undefined): object {
+  const cell = (type: PropertyKey): unknown =>
+    (current() as Record<PropertyKey, unknown> | undefined)?.[type];
   return new Proxy(
     {},
     {
-      get: (_target, type) =>
-        (current() as Record<PropertyKey, unknown> | undefined)?.[type],
+      get: (_target, type) => cell(type),
+      ownKeys: () => Reflect.ownKeys(current() ?? {}),
+      getOwnPropertyDescriptor: (_target, type) =>
+        Object.hasOwn(current() ?? {}, type)
+          ? { configurable: true, enumerable: true, value: cell(type) }
+          : undefined,
     },
   );
 }

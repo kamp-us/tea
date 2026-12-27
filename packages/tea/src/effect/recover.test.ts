@@ -1,0 +1,660 @@
+/**
+ * What a restart does with work it may already have sent, through the public
+ * `run` of both engines. The receiver is an in-process fake that keeps its key,
+ * input and first outcome in one step (`__fixtures__/build-desk`).
+ *
+ * A process that dies is a run whose handler never returns and whose `stop()`
+ * gives up on it: nothing it does later reaches the log (ADR 0025).
+ */
+import { Context, Effect, Scope } from "effect";
+import { describe, expect, it, vi } from "vitest";
+import {
+  type BuildInput,
+  type BuildOutcome,
+  BuildService,
+  buildKey,
+  type Desk,
+  type DeskMsg,
+  deskMachine,
+  deskStore,
+  type Refused,
+  type StartBuild,
+} from "../__fixtures__/build-desk";
+import { defineMachine, logLedger, Outcome } from "../index";
+import type { Journal } from "../internal/journal";
+import { memoryJournal } from "../mem";
+import * as promise from "../promise";
+import * as effect from "./index";
+
+type Answer = promise.RecoveryAnswer<
+  Outcome<{ build: string }, { _tag: Refused }>
+>;
+/** One engine-neutral cell: what it sends, and how it recovers. */
+interface Plan {
+  readonly send: (cmd: StartBuild) => Promise<BuildOutcome>;
+  readonly recovery:
+    | { readonly _tag: "repeat" }
+    | { readonly _tag: "receipt" }
+    | { readonly _tag: "hold" }
+    | {
+        readonly _tag: "query";
+        readonly withinMs?: number;
+        readonly ask: (
+          cmd: BuildInput,
+          signal?: AbortSignal,
+        ) => Promise<Answer>;
+      };
+}
+interface Live {
+  readonly dispatch: (msg: DeskMsg) => Promise<void>;
+  readonly getState: () => Desk;
+  readonly idle: () => Promise<void>;
+  readonly stop: () => Promise<void>;
+  readonly reports: unknown[];
+}
+type Boot = (journal: Journal, plan: Plan, retries?: number) => Promise<Live>;
+
+const HOLD = "look the key up on the build service's own page";
+
+const unasked = (tag: "repeat" | "receipt" | "hold") =>
+  (
+    ({
+      repeat: { _tag: "repeat" },
+      receipt: { _tag: "receipt", key: buildKey },
+      hold: { _tag: "hold", key: buildKey, check: HOLD },
+    }) as const
+  )[tag];
+
+const bootPromise: Boot = async (journal, plan, retries) => {
+  const reports: unknown[] = [];
+  const { recovery } = plan;
+  const live = await promise.run(deskMachine(retries), {
+    store: deskStore(journal),
+    disposeTimeoutMs: 5,
+    onError: (error) => void reports.push(error),
+    interpret: {
+      start_build: promise.recover(
+        plan.send,
+        recovery._tag === "query"
+          ? {
+              _tag: "query",
+              key: buildKey,
+              withinMs: recovery.withinMs ?? 1_000,
+              ask: (cmd, _ctx, signal) => recovery.ask(cmd, signal),
+            }
+          : unasked(recovery._tag),
+      ),
+    },
+  }).ready;
+  return {
+    dispatch: (msg) => live.dispatchOnce(msg),
+    getState: live.getState,
+    idle: live.idle,
+    stop: live.stop,
+    reports,
+  };
+};
+
+/** The Effect cell reads its transport from a service, so `R` is on the path. */
+class Transport extends Context.Service<Transport, Plan>()("Transport") {}
+
+const bootEffect: Boot = async (journal, plan, retries) => {
+  const reports: unknown[] = [];
+  const { recovery } = plan;
+  const scope = Scope.makeUnsafe();
+  const live = await Effect.runPromise(
+    Effect.gen(function* () {
+      const handle = yield* effect.run(deskMachine(retries), {
+        store: deskStore(journal),
+        disposeTimeoutMs: 5,
+        onError: (error) => void reports.push(error),
+        interpret: {
+          start_build: effect.recover(
+            (cmd) =>
+              Effect.gen(function* () {
+                const { send } = yield* Transport;
+                const outcome = yield* Effect.promise(() => send(cmd));
+                return outcome._tag === "Ok"
+                  ? outcome.value
+                  : yield* Effect.fail(outcome.error);
+              }),
+            recovery._tag === "query"
+              ? {
+                  _tag: "query",
+                  key: buildKey,
+                  withinMs: recovery.withinMs ?? 1_000,
+                  ask: (cmd) =>
+                    Effect.gen(function* () {
+                      const { recovery } = yield* Transport;
+                      if (recovery._tag !== "query") throw new Error("no ask");
+                      return yield* Effect.tryPromise((signal) =>
+                        recovery.ask(cmd, signal),
+                      );
+                    }),
+                }
+              : unasked(recovery._tag),
+          ),
+        },
+      });
+      return yield* handle.ready;
+    }).pipe(Scope.provide(scope), Effect.provideService(Transport, plan)),
+  );
+  return {
+    dispatch: (msg) => Effect.runPromise(live.dispatchOnce(msg)),
+    getState: live.getState,
+    idle: () => Effect.runPromise(live.idle()),
+    stop: () => Effect.runPromise(live.stop()),
+    reports,
+  };
+};
+
+const never = () => new Promise<never>(() => {});
+const A = { request: "A", commit: "C" };
+const B = { request: "B", commit: "C" };
+const send =
+  (service: BuildService, propose?: "accept" | "refuse"): Plan["send"] =>
+  async (cmd) =>
+    service.start(buildKey(cmd), cmd, propose);
+const receipt = (send: Plan["send"]): Plan => ({
+  send,
+  recovery: { _tag: "receipt" },
+});
+const surviving = async (journal: Journal) =>
+  logLedger(await deskStore(journal).readLog())
+    .surviving()
+    .map(({ id, effect }) => ({ id, request: effect.request }));
+const notices = (live: Live) =>
+  live.reports.filter(
+    (r): r is promise.UnresolvedDeliveryNotice =>
+      r instanceof promise.UnresolvedDeliveryNotice,
+  );
+
+/** Run until the process dies inside the handler, before or after the service took it. */
+async function dies(
+  boot: Boot,
+  journal: Journal,
+  service: BuildService,
+  when: "before" | "after",
+  msg?: DeskMsg,
+) {
+  let entered = false;
+  const plan = receipt(async (cmd) => {
+    if (when === "after") service.start(buildKey(cmd), cmd);
+    entered = true;
+    return never();
+  });
+  // A wake re-hands the work inside boot, so `ready` never comes either.
+  void boot(journal, plan).then((live) => {
+    if (msg) void live.dispatch(msg).catch(() => {});
+  });
+  await vi.waitFor(() => expect(entered).toBe(true));
+  // The process is gone: this run is never touched again.
+}
+
+for (const [engine, boot] of [
+  ["promise", bootPromise],
+  ["effect", bootEffect],
+] as const)
+  describe(`${engine}: work a restart may already have sent`, () => {
+    describe("receipt: the receiver keeps the key, the input and its first outcome", () => {
+      it("dies before acceptance: one build, one applied answer", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        expect(service.writes).toEqual([]);
+        const live = await boot(journal, receipt(send(service)));
+        await live.idle();
+        expect(live.getState()).toMatchObject({
+          applied: 1,
+          requests: { A: { status: "built b1" } },
+        });
+        expect([service.writes, service.attempts]).toEqual([["A/C"], 1]);
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
+      });
+
+      it("dies three times after acceptance: four attempts, one build, one applied answer; B builds C again", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "after", { _tag: "ask", ...A });
+        await dies(boot, journal, service, "after");
+        await dies(boot, journal, service, "after");
+        expect([service.writes, service.attempts]).toEqual([["A/C"], 3]);
+        expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+        // Another process, another transport, the same key.
+        const live = await boot(journal, receipt(send(service)));
+        await live.idle();
+        expect(live.getState()).toMatchObject({
+          applied: 1,
+          requests: { A: { status: "built b1" } },
+        });
+        expect([service.writes, service.attempts]).toEqual([["A/C"], 4]);
+        await live.dispatch({ _tag: "ask", ...B });
+        await live.idle();
+        expect(live.getState()).toMatchObject({
+          applied: 2,
+          requests: { A: { status: "built b1" }, B: { status: "built b2" } },
+        });
+        expect(service.writes).toEqual(["A/C", "B/C"]);
+        await live.stop();
+      });
+
+      it("the first refusal stands when a later attempt would be accepted", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        service.start(buildKey(A), A, "refuse");
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        const live = await boot(journal, receipt(send(service, "accept")));
+        await live.idle();
+        expect(live.getState().requests.A).toMatchObject({
+          status: "refused",
+          reported: 1,
+        });
+        expect(service.writes).toEqual([]);
+        await live.stop();
+      });
+
+      it("a receiver that is down at the restart: the operation stays owed by key, and fresh work and the run go on", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "after", { _tag: "ask", ...A });
+        const live = await boot(
+          journal,
+          receipt(async (cmd) => {
+            if (cmd.request === "A") throw new Error("ECONNREFUSED");
+            return service.start(buildKey(cmd), cmd);
+          }),
+        );
+        await live.dispatch({ _tag: "ask", ...B });
+        await live.idle();
+        expect(live.getState().requests).toMatchObject({
+          A: { status: "waiting", reported: 0 },
+          B: { status: "built b2" },
+        });
+        expect(notices(live)).toMatchObject([
+          { operation: "start_build", delivery: 1, key: "build:A" },
+        ]);
+        expect(String(live.reports[0])).toContain("ECONNREFUSED");
+        await live.stop();
+        expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+      });
+    });
+
+    describe("query: the receiver can say what happened", () => {
+      const asking = (
+        service: BuildService,
+        ask: Extract<Plan["recovery"], { _tag: "query" }>["ask"],
+        withinMs?: number,
+      ): Plan => ({
+        send: send(service),
+        recovery: { _tag: "query", ask, withinMs },
+      });
+
+      it("applies the original receipt without another attempt", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "after", { _tag: "ask", ...A });
+        const live = await boot(
+          journal,
+          asking(service, async (cmd) => {
+            const answer = service.find(buildKey(cmd));
+            return answer
+              ? { _tag: "settled", answer }
+              : { _tag: "unknown", why: "not found" };
+          }),
+        );
+        await live.idle();
+        expect(live.getState()).toMatchObject({
+          applied: 1,
+          requests: { A: { status: "built b1" } },
+        });
+        expect([service.writes, service.attempts]).toEqual([["A/C"], 1]);
+        expect(live.reports).toEqual([]);
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
+      });
+
+      it("sends again only once the receiver has closed the earlier attempt off", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        const fresh = (cmd: BuildInput) => `${buildKey(cmd)}:2`;
+        const live = await boot(journal, {
+          send: async (cmd) => service.start(fresh(cmd), cmd),
+          recovery: {
+            _tag: "query",
+            ask: async (cmd) => {
+              const found = service.findOrClose(buildKey(cmd));
+              return found === "closed"
+                ? { _tag: "cannot_land" }
+                : { _tag: "settled", answer: found };
+            },
+          },
+        });
+        await live.idle();
+        expect(live.getState().requests.A?.status).toBe("built b1");
+        // The first process's request turns up late, and the service refuses it.
+        expect(service.start(buildKey(A), A)).toEqual(
+          Outcome.err({ _tag: "conflict" }),
+        );
+        expect(service.writes).toEqual(["A/C"]);
+        await live.stop();
+      });
+
+      it.each([
+        [
+          "a racing absence",
+          "not found, and it may still arrive",
+          async () => ({
+            _tag: "unknown" as const,
+            why: "not found, and it may still arrive",
+          }),
+        ],
+        [
+          "a failed query",
+          "asking the receiver failed",
+          async () => {
+            throw new Error("503");
+          },
+        ],
+        ["a timeout", "did not answer within 20 ms", never],
+        [
+          "an answer that is not one",
+          "does not say what happened",
+          async () => ({ _tag: "ok" }) as unknown as Answer,
+        ],
+      ])("%s: X stays unknown on both restarts while a new Y builds once", async (_name, why, ask) => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        const first = await boot(journal, asking(service, ask, 20));
+        await first.idle();
+        expect(notices(first)).toHaveLength(1);
+        await first.stop();
+
+        const second = await boot(journal, asking(service, ask, 20));
+        await second.dispatch({ _tag: "ask", request: "Y", commit: "D" });
+        await second.idle();
+        expect(second.getState()).toMatchObject({
+          applied: 1,
+          requests: {
+            A: { status: "waiting", reported: 0 },
+            Y: { status: "built b1" },
+          },
+        });
+        expect([service.writes, service.attempts]).toEqual([["Y/D"], 1]);
+        expect(notices(second)).toMatchObject([
+          {
+            operation: "start_build",
+            key: "build:A",
+            why: expect.stringContaining(why),
+            nextCheck: "the next restart asks the receiver again",
+          },
+        ]);
+        await second.stop();
+        expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+      });
+
+      it("a question still out does not hold up new work, and stop() does not wait for it", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        let gaveUp = false;
+        const live = await boot(
+          journal,
+          asking(
+            service,
+            (_cmd, signal) => {
+              signal?.addEventListener("abort", () => {
+                gaveUp = true;
+              });
+              return never();
+            },
+            60_000,
+          ),
+        );
+        await live.dispatch({ _tag: "ask", request: "Y", commit: "D" });
+        await vi.waitFor(() =>
+          expect(live.getState().requests.Y?.status).toBe("built b1"),
+        );
+        expect(gaveUp).toBe(false);
+        await live.stop();
+        expect(gaveUp).toBe(true);
+        expect(notices(live)).toMatchObject([{ key: "build:A" }]);
+      });
+
+      it("a cancel that folds while the question is out confirms the delivery, and sends nothing", async () => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+        let answer: (value: Answer) => void = () => {};
+        const live = await boot(
+          journal,
+          asking(
+            service,
+            () =>
+              new Promise<Answer>((resolve) => {
+                answer = resolve;
+              }),
+          ),
+        );
+        await live.dispatch({ _tag: "cancel", request: "A" });
+        answer({ _tag: "cannot_land" });
+        await live.idle();
+        expect(service.attempts).toBe(0);
+        expect(live.getState().requests.A?.status).toBe("cancelled");
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
+      });
+    });
+
+    it("hold: reports the key and the check, never sends again, and lets new work through", async () => {
+      const service = new BuildService();
+      const journal = memoryJournal();
+      await dies(boot, journal, service, "after", { _tag: "ask", ...A });
+      const plan: Plan = { send: send(service), recovery: { _tag: "hold" } };
+      await (await boot(journal, plan)).stop();
+      const live = await boot(journal, plan);
+      await live.dispatch({ _tag: "ask", ...B });
+      await live.idle();
+      expect(service.writes).toEqual(["A/C", "B/C"]);
+      expect(service.attempts).toBe(2);
+      expect(notices(live)).toMatchObject([
+        { key: "build:A", nextCheck: HOLD },
+      ]);
+      await live.stop();
+      expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+    });
+
+    it("work a restart commits for the first time is a first send, even for a cell that holds", async () => {
+      const service = new BuildService();
+      const journal = memoryJournal();
+      const plan: Plan = { send: send(service), recovery: { _tag: "hold" } };
+      await (await boot(journal, plan)).stop();
+      // The process died between admission and fold: the message is on the log, unapplied.
+      const seeded = deskStore(journal);
+      await seeded.appendMessage({
+        _tag: "message",
+        id: JSON.stringify(["caller", "a"]),
+        at: 1,
+        msg: { _tag: "ask", ...A },
+      });
+      const live = await boot(journal, plan);
+      await live.idle();
+      expect(service.writes).toEqual(["A/C"]);
+      expect(live.reports).toEqual([]);
+      expect(live.getState().requests.A?.status).toBe("built b1");
+      await live.stop();
+    });
+
+    it("work whose cancel folded before the restart is confirmed without a question or a send", async () => {
+      const service = new BuildService();
+      const journal = memoryJournal();
+      await dies(boot, journal, service, "before", { _tag: "ask", ...A });
+      await deskStore(journal).appendMessage({
+        _tag: "message",
+        id: JSON.stringify(["caller", "c"]),
+        at: 1,
+        msg: { _tag: "cancel", request: "A" },
+      });
+      const ask = vi.fn(never);
+      const live = await boot(journal, {
+        send: send(service),
+        recovery: { _tag: "query", ask },
+      });
+      await live.idle();
+      expect([ask.mock.calls.length, service.attempts]).toEqual([0, 0]);
+      expect(live.reports).toEqual([]);
+      await live.stop();
+      expect(await surviving(journal)).toEqual([]);
+    });
+
+    it("a missing reply is not a reported failure: zero retries still redelivers, and a reported `busy` spends the budget", async () => {
+      const service = new BuildService();
+      const journal = memoryJournal();
+      const lost = await boot(
+        journal,
+        receipt(async (cmd) => {
+          service.start(buildKey(cmd), cmd);
+          throw new Error("connection reset");
+        }),
+        0,
+      );
+      await lost.dispatch({ _tag: "ask", ...A });
+      await lost.idle();
+      expect(lost.getState()).toMatchObject({
+        applied: 0,
+        requests: { A: { status: "waiting", reported: 0 } },
+      });
+      await lost.stop();
+      const live = await boot(journal, receipt(send(service)), 0);
+      await live.idle();
+      expect(live.getState().requests.A).toMatchObject({
+        status: "built b1",
+        reported: 0,
+      });
+      await live.stop();
+
+      for (const [retries, sends] of [
+        [0, 1],
+        [2, 3],
+      ] as const) {
+        const busy = vi.fn(async () => Outcome.err({ _tag: "busy" as const }));
+        const run = await boot(memoryJournal(), receipt(busy), retries);
+        await run.dispatch({ _tag: "ask", ...A });
+        await run.idle();
+        expect(busy).toHaveBeenCalledTimes(sends);
+        expect(run.getState().requests.A).toMatchObject({
+          status: "busy",
+          reported: sends,
+        });
+        await run.stop();
+      }
+    });
+  });
+
+describe("the receiver", () => {
+  it("one key: changed input conflicts, and the corrected input still gets the original receipt", () => {
+    const service = new BuildService();
+    const first = service.start(buildKey(A), A);
+    expect(service.start(buildKey(A), { ...A, commit: "D" })).toEqual(
+      Outcome.err({ _tag: "conflict" }),
+    );
+    expect(service.start(buildKey(A), A)).toEqual(first);
+    expect(service.writes).toEqual(["A/C"]);
+  });
+});
+
+describe("one integration, two callers", () => {
+  // The integration owns the send, the key and the evidence. A caller writes one word.
+  const buildsOn = (service: BuildService) =>
+    promise.recover(
+      async (cmd: StartBuild) => service.start(buildKey(cmd), cmd),
+      { _tag: "receipt", key: buildKey },
+    );
+
+  it("two machines share the declared cell and the receiver's receipts", async () => {
+    const service = new BuildService();
+    const start_build = buildsOn(service);
+    const desks = await Promise.all(
+      [memoryJournal(), memoryJournal()].map(
+        (journal) =>
+          promise.run(deskMachine(), {
+            store: deskStore(journal),
+            interpret: { start_build },
+          }).ready,
+      ),
+    );
+    for (const live of desks) await live.dispatch({ _tag: "ask", ...A });
+    expect(desks.map((live) => live.getState().requests.A?.status)).toEqual([
+      "built b1",
+      "built b1",
+    ]);
+    expect([service.writes, service.attempts]).toEqual([["A/C"], 2]);
+    for (const live of desks) await live.stop();
+  });
+});
+
+describe("a restart tells no false start", () => {
+  it("a hand-written cell: the receiver's receipt is folded, its handler is not called and nothing is published as started", async () => {
+    type Msg =
+      | { readonly _tag: "go" }
+      | { readonly _tag: "sent"; readonly at: string };
+    type Post = { readonly _tag: "post"; readonly note: string };
+    const { z } = await import("zod");
+    const { eventSourcedStore } = await import("../persistence");
+    const machine = defineMachine({
+      types: { model: {} as { at: string }, msg: {} as Msg, cmd: {} as Post },
+      init: () => [{ at: "" }, []],
+      update: {
+        go: (s) => [s, [{ _tag: "post", note: "n1" }]],
+        sent: (_s, m) => [{ at: m.at }, []],
+      },
+    });
+    const journal = memoryJournal();
+    const store = () =>
+      eventSourcedStore(journal, {
+        state: z.object({ at: z.string() }),
+        message: z.discriminatedUnion("_tag", [
+          z.object({ _tag: z.literal("go") }),
+          z.object({ _tag: z.literal("sent"), at: z.string() }),
+        ]),
+        command: z.object({ _tag: z.literal("post"), note: z.string() }),
+      });
+    const lost = await promise.run(machine, {
+      store: store(),
+      onError: () => {},
+      interpret: {
+        post: promise.recover(
+          async (): Promise<Msg> => {
+            throw new Error("connection reset");
+          },
+          { _tag: "repeat" },
+        ),
+      },
+    }).ready;
+    // A hand-written Cmd's throw still rejects its own dispatch.
+    await expect(lost.dispatch({ _tag: "go" })).rejects.toThrow("reset");
+    await lost.stop();
+
+    const handler = vi.fn(async (): Promise<Msg> => ({ _tag: "go" }));
+    const live = await promise.run(machine, {
+      store: store(),
+      interpret: {
+        post: promise.recover(handler, {
+          _tag: "query",
+          key: (cmd) => cmd.note,
+          withinMs: 1_000,
+          ask: async (cmd) => ({
+            _tag: "settled",
+            answer: { _tag: "sent", at: `noon ${cmd.note}` },
+          }),
+        }),
+      },
+    }).ready;
+    await live.idle();
+    expect(live.getState()).toEqual({ at: "noon n1" });
+    expect(handler).not.toHaveBeenCalled();
+    await live.stop();
+  });
+});

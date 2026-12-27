@@ -43,6 +43,12 @@ import {
   type Postable,
   startLoop,
 } from "../internal/engine/loop";
+import {
+  choiceOf,
+  type LoggedCells,
+  type LoopRecovery,
+  refuseUndeclaredRecovery,
+} from "../internal/engine/recovery";
 import { failHandler } from "../internal/engine/store-session";
 import { subGateOf } from "../internal/engine/sub-gate";
 import type {
@@ -369,9 +375,13 @@ export function run<
   I extends EffectInterpret<M, C> = EffectInterpret<M, C, never>,
   B extends EffectSubscribe<M, U> = EffectSubscribe<M, U, never>,
   E extends { _tag: string } = never,
+  // `true` when the store's own type says it keeps a log.
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
-  opts: EffectRunOptions<S, M, C, U, Ctx, E, I, B>,
+  opts: EffectRunOptions<S, M, C, U, Ctx, E, I, B> & {
+    readonly store?: { readonly logged?: Logged };
+  } & LoggedCells<Logged, NoInfer<C>>,
 ): Effect.Effect<
   EffectBootingRun<S, M, E, CellErrors<C, I>>,
   never,
@@ -380,9 +390,15 @@ export function run<
   return Effect.gen(function* () {
     // A defect, before the run's scope exists, so nothing is loaded or saved.
     // It reads the caller's own `onError`: the loop only ever sees the wrapped one.
-    yield* Effect.sync(() =>
-      refuseFencedRunWithoutSink(opts.store, opts.onError),
-    );
+    yield* Effect.sync(() => {
+      refuseFencedRunWithoutSink(opts.store, opts.onError);
+      refuseUndeclaredRecovery(
+        opts.store,
+        (opts as { interpret?: Readonly<Record<string, unknown>> }).interpret ??
+          {},
+        machine.cmds ?? [],
+      );
+    });
     const services = yield* Effect.context<
       InterpretServices<I> | SubscribeServices<B>
     >();
@@ -482,6 +498,23 @@ function start<
       settle(cell, cmd, withAnswers(ctx, dispatch));
   }
 
+  // The cell's choice, its `ask` run on a fiber the loop's limit interrupts.
+  function recoveryFor(type: string): LoopRecovery | undefined {
+    const choice = choiceOf<(cmd: unknown) => Effect.Effect<unknown, unknown>>(
+      interpret[type],
+    );
+    if (choice?._tag !== "query") return choice;
+    const { ask } = choice;
+    return {
+      ...choice,
+      ask: async (cmd, _ctx, signal) => {
+        const exit = await runEffect(ask(cmd), { signal });
+        if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+        return exit.value;
+      },
+    };
+  }
+
   // The Cause the run's own Scope closes with when a Sub fails: the Stream's own
   // when a Stream failed, else the runner's throw as a defect.
   let subFailure: Cause.Cause<unknown> | undefined;
@@ -522,6 +555,7 @@ function start<
     runnerFor,
     gate: subGateOf(opts),
     handlerFor,
+    recoveryFor,
     store: opts.store,
     boot: opts.boot,
     ctx: (opts.ctx ?? {}) as Ctx,

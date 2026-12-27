@@ -24,6 +24,12 @@ import {
   type Postable,
   startLoop,
 } from "../internal/engine/loop";
+import {
+  choiceOf,
+  type LoggedCells,
+  type LoopRecovery,
+  refuseUndeclaredRecovery,
+} from "../internal/engine/recovery";
 import { subGateOf } from "../internal/engine/sub-gate";
 import type {
   Dispose,
@@ -226,7 +232,8 @@ export interface Run<
  *
  * Throws at once, before anything is loaded, when the store is fenced at runtime
  * and no `onError` was passed, even when the store is typed plain `Store<S>`
- * (ADR 0031).
+ * (ADR 0031), and when the store keeps a log and a Cmd handler does not say how
+ * it recovers (see `recover`).
  */
 export function run<
   S,
@@ -235,9 +242,13 @@ export function run<
   U extends Sub,
   Ctx,
   E extends { _tag: string } = never,
+  // `true` when the store's own type says it keeps a log.
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
-  opts: PromiseRunOptions<S, M, C, U, Ctx, E>,
+  opts: PromiseRunOptions<S, M, C, U, Ctx, E> & {
+    readonly store?: { readonly logged?: Logged };
+  } & LoggedCells<Logged, NoInfer<C>>,
 ): BootingRun<S, M, E> {
   // Thrown here, before the loop starts, so nothing is loaded or saved.
   refuseFencedRunWithoutSink(opts.store, opts.onError);
@@ -247,6 +258,10 @@ export function run<
   // for a miswired consumer.
   const interpretMap = ((opts as { interpret?: Interpret<M, C, Ctx> })
     .interpret ?? {}) as Readonly<Record<string, LoopHandler<M> | undefined>>;
+
+  // `cancellation` on a log store is refused below, whatever the cells declare.
+  if (opts.cancellation === undefined)
+    refuseUndeclaredRecovery(opts.store, interpretMap, machine.cmds ?? []);
 
   // The runner for a Sub type: the one handed to `run` in `subscribe`, else
   // the engine's built-in of that name (#270 — a user entry overrides a
@@ -276,6 +291,9 @@ export function run<
     runnerFor,
     gate: subGateOf(opts),
     handlerFor: (type) => interpretMap[type],
+    // The Promise engine's `ask` is already the form the loop calls.
+    recoveryFor: (type): LoopRecovery | undefined =>
+      choiceOf(interpretMap[type]),
     store: opts.store,
     boot: opts.boot,
     // `ctx` is conditionally optional (see `CtxArg`); default the nullish case

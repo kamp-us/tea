@@ -91,6 +91,13 @@ import type { AnswerDecision } from "../persistence/durable-log/operations";
 import { refusalMessage } from "../persistence/durable-log/refusals";
 import { deepEqual } from "../persistence/trace-replay";
 import { type InstalledStateRead, installedState } from "./installed-state";
+import {
+  type LoopRecovery,
+  parseAnswer,
+  type RecoveryAnswer,
+  RecoveryUndeclaredError,
+  UnresolvedDeliveryNotice,
+} from "./recovery";
 import { restore } from "./restore";
 import { handlerFailed, keptAnswer, storeSession } from "./store-session";
 import type { SubAdmission } from "./sub-gate";
@@ -241,6 +248,11 @@ export interface LoopConfig<S, M extends { _tag: string }, C, Ctx> {
    */
   readonly gate?: SubAdmission;
   readonly handlerFor: (type: string) => LoopHandler<M> | undefined;
+  /**
+   * What the cell for this Cmd type declares about a restart (`./recovery`).
+   * Read on a logged run only, off the same cell `handlerFor` answers.
+   */
+  readonly recoveryFor: (type: string) => LoopRecovery | undefined;
   readonly store: Store<S> | undefined;
   /**
    * `"restored"` (ADR 0039): this start is a wake, not a new process. With a
@@ -614,6 +626,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     ordinal: number;
     readonly detached: Promise<unknown>[];
     readonly admissions: Promise<unknown>[];
+    /** The receiver's own first outcome, in place of the handler's return. */
+    readonly receipt: { readonly answer: unknown } | undefined;
   }
   let invocation: Invocation | undefined;
   let refused = false;
@@ -1074,6 +1088,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   // for a miswired consumer.
   function callHandler(cmd: C, dispatch: HandlerDispatch<M>): Promise<unknown> {
     const { _tag: type } = cmd as { _tag: string };
+    if (invocation?.receipt !== undefined)
+      return Promise.resolve(invocation.receipt.answer);
     const handler = config.handlerFor(type);
     if (handler === undefined) {
       if (session && invocation) invocation.failed = true;
@@ -1153,6 +1169,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   async function runDeliveries(
     owed: readonly { readonly id: DeliveryId; readonly effect: C | null }[],
     recoveredState?: S,
+    // Set for work an earlier activation may have sent; `receipt` when the receiver
+    // answered for it, so its handler is not called.
+    again?: { readonly receipt?: { readonly answer: unknown } },
   ): Promise<void> {
     for (const { id, effect } of owed) {
       if (gate === "abandoned" || session?.poisoned() || storeClosed) return;
@@ -1174,6 +1193,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         await session.write((store) => store.confirmEffect(id));
         continue;
       }
+      const recovery = recoveryOf(effect);
       const own: Invocation = {
         id,
         failed: false,
@@ -1182,6 +1202,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         ordinal: 0,
         detached: [],
         admissions: [],
+        receipt: again?.receipt,
       };
       // A caller-chosen `part` names the answer's id; without one the id
       // follows send order, and a returned single Msg is answer 0.
@@ -1213,7 +1234,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         turn.folded.catch(reportUndelivered);
         return turn.admitted;
       };
-      if (recoveredState !== undefined) {
+      // An answer the receiver already gave starts nothing, so no start is reported.
+      if (recoveredState !== undefined && own.receipt === undefined) {
         for (const ext of extensions)
           ext.recoveredDelivery?.(effect, recoveredState);
         if (!canCompleteDelivery()) return;
@@ -1242,9 +1264,182 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           if (!own.failed && !own.owed && canCompleteDelivery())
             await session?.write((store) => store.confirmEffect(id));
         })();
-        detachInFlight(completion);
+        detachInFlight(
+          again === undefined
+            ? completion
+            : completion.finally(() => {
+                if (own.failed)
+                  unresolved(
+                    { id, effect },
+                    recovery.key,
+                    "it was handed out again and no reply came back",
+                    "the next restart hands it out again as its cell declares",
+                  );
+              }),
+        );
       }
     }
+  }
+
+  /**
+   * What the Cmd's cell declares, with the operation's key. Throws, before the
+   * handler is called, for a cell that declares nothing (one `run` could not see at
+   * start, or one a later render swapped in) and for a key that is not a string to
+   * look up. A Cmd with no cell stays owed as before.
+   */
+  function recoveryOf(cmd: C): {
+    readonly choice?: LoopRecovery;
+    readonly key?: string;
+  } {
+    const { _tag: type } = cmd as { _tag: string };
+    const choice = config.recoveryFor(type);
+    if (choice === undefined) {
+      if (config.handlerFor(type) === undefined) return {};
+      throw new RecoveryUndeclaredError([type]);
+    }
+    if (choice._tag === "repeat") return { choice };
+    const key: unknown = choice.key(cmd as never);
+    if (typeof key !== "string" || key === "")
+      throw new Error(
+        `@kampus/tea: recover's \`key\` for "${type}" gave no key, so the operation could not be looked up again. It was not sent`,
+      );
+    return { choice, key };
+  }
+
+  /** Say that an operation is still owed, by its key and what would settle it. */
+  function unresolved(
+    delivery: { readonly id: DeliveryId; readonly effect: C },
+    key: string | undefined,
+    why: string,
+    nextCheck: string,
+    cause?: unknown,
+  ): void {
+    report(
+      new UnresolvedDeliveryNotice(
+        (delivery.effect as { _tag: string })._tag,
+        delivery.id,
+        key,
+        why,
+        nextCheck,
+        cause === undefined ? undefined : { cause },
+      ),
+      "interpret",
+    );
+  }
+
+  // The questions out to receivers. `stop()` ends them, so it never waits one out.
+  const asking = new Set<(why: string) => void>();
+  const STOPPED = "the run stopped before the receiver's answer was used";
+
+  /**
+   * Ask the receiver, for at most `withinMs`. A failure, the limit, a stop and an
+   * answer that is not one are all the same thing: not known.
+   */
+  async function askReceiver(
+    choice: Extract<LoopRecovery, { _tag: "query" }>,
+    effect: C,
+  ): Promise<RecoveryAnswer<unknown> & { readonly cause?: unknown }> {
+    if (gate !== "open") return { _tag: "unknown", why: STOPPED };
+    const ended = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let give: ((why: string) => void) | undefined;
+    try {
+      return await new Promise((resolve) => {
+        give = (why) => {
+          resolve({ _tag: "unknown", why });
+          ended.abort();
+        };
+        asking.add(give);
+        timer = setTimeout(
+          give,
+          choice.withinMs,
+          `the receiver did not answer within ${choice.withinMs} ms`,
+        );
+        // In a `then`, so an `ask` that throws outright is a failed question too.
+        Promise.resolve()
+          .then(() => choice.ask(effect as never, handlerCtx, ended.signal))
+          .then(
+            (raw) => resolve(parseAnswer(raw)),
+            (cause) =>
+              resolve({
+                _tag: "unknown",
+                why: "asking the receiver failed",
+                cause,
+              }),
+          );
+      });
+    } finally {
+      clearTimeout(timer);
+      if (give !== undefined) asking.delete(give);
+    }
+  }
+
+  /**
+   * Settle what an earlier activation may already have sent (`offered`), each as
+   * its cell declares. Resolves to the send to make once fresh work is out, if
+   * there is one. Fresh work never waits here: a held operation costs a report,
+   * and a question runs off the queue.
+   */
+  async function redeliver(
+    offered: OwedEffect<C>,
+    at: S,
+  ): Promise<(() => Promise<void>) | undefined> {
+    const [{ id, effect }] = restored([offered], at) as [
+      { id: DeliveryId; effect: C | null },
+    ];
+    // The State no longer asks for it: `runDeliveries` confirms it.
+    if (effect === null) {
+      await runDeliveries([{ id, effect }], at);
+      return undefined;
+    }
+    const { choice, key } = recoveryOf(effect);
+    if (choice?._tag === "hold") {
+      unresolved(
+        { id, effect },
+        key,
+        "it may have been sent, and its cell says never to send it again",
+        choice.check,
+      );
+      return undefined;
+    }
+    if (choice?._tag !== "query")
+      return () => runDeliveries([{ id, effect }], at, {});
+    detachInFlight(
+      askReceiver(choice, effect).then((answer) => {
+        if (answer._tag === "unknown") {
+          unresolved(
+            { id, effect },
+            key,
+            answer.why,
+            "the next restart asks the receiver again",
+            answer.cause,
+          );
+          return;
+        }
+        // Back on the one queue, against the State of that moment: a cancel that
+        // folded while the question was out is what `restore` reads there.
+        const turn = tail.then(async () => {
+          if (gate !== "open") {
+            unresolved(
+              { id, effect },
+              key,
+              STOPPED,
+              "the next restart asks the receiver again",
+            );
+            return;
+          }
+          const now = state as S;
+          await runDeliveries(
+            restored([offered], now),
+            now,
+            answer._tag === "settled" ? { receipt: answer } : {},
+          );
+        });
+        tail = turn.catch((error) => reportHandlerFailure(error, "interpret"));
+        return tail;
+      }),
+    );
+    return undefined;
   }
 
   // The logged twin of `commit`'s tail. A run `stop()` gave up on (ADR 0025) starts no Sub
@@ -1255,8 +1450,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     next: S,
     msg: M | undefined,
     owed: readonly OwedEffect<C>[],
-    recovering = false,
+    // Present on a wake: what the log already owed before this activation, so an
+    // earlier one may have sent it. `owed` is then only what this boot committed.
+    offered?: readonly OwedEffect<C>[],
   ): Promise<void> {
+    const recovering = offered !== undefined;
     state = next;
     saveStatus = { _tag: "saved" };
     reconcileSubs();
@@ -1270,7 +1468,31 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         cmds = handed.flatMap(({ effect }) =>
           effect === null ? [] : [effect],
         );
+      const again: (() => Promise<void>)[] = [];
+      // A cell that cannot say its key leaves that one operation owed; the rest go on.
+      const alone = async (use: () => unknown): Promise<void> => {
+        try {
+          await use();
+        } catch (error) {
+          if (session?.poisoned()) throw error;
+          reportHandlerFailure(error, "interpret");
+        }
+      };
+      for (const delivery of offered ?? [])
+        await alone(async () => {
+          const send = await redeliver(delivery, next);
+          if (send !== undefined) again.push(send);
+        });
       await runDeliveries(handed, recovering ? next : undefined);
+      // A re-sent handler's throw still ends the boot, once every other delivery
+      // has had its turn.
+      const thrown: unknown[] = [];
+      for (const run of again)
+        await run().catch((error) => {
+          if (session?.poisoned()) throw error;
+          thrown.push(error);
+        });
+      if (thrown.length > 0) throw thrown[0];
     } finally {
       for (const callback of commitCallbacks) callback(msg, next, cmds);
     }
@@ -1528,11 +1750,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       }
       state = replayApplied(recovered.state, recovered.replay, config.reduce);
       // Pending sources can owe new work; hand it out only after all sources are consumed.
-      const surviving = [...recovered.owed];
+      const fresh: OwedEffect<C>[] = [];
       for (const source of recovered.pending)
-        surviving.push(...(await stepLogged(source, true)));
+        fresh.push(...(await stepLogged(source, true)));
       admitReady();
-      await publishLogged(state, undefined, surviving, true);
+      await publishLogged(state, undefined, fresh, recovered.owed);
       return;
     }
     // `storeless` is null exactly when a store was handed over.
@@ -1733,6 +1955,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     if (inFlight.size > 0) {
       report(new RuntimeDiscardedError(inFlight.size), "discard");
     }
+    for (const give of [...asking]) give(STOPPED);
     // Drain in-flight work, up to `disposeTimeoutMs`. The gate refuses the
     // follow-ups those handlers return, so the tail ends once each handler
     // has returned; a handler that never returns is what the limit is for
