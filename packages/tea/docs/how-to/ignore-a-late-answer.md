@@ -198,8 +198,17 @@ const sameText: ReplyCheck = (field, ask): field is Waiting =>
 ```
 
 Attempt 3 fails. Then attempt 1's old success arrives and replaces that failure.
-With the outcomes reversed, an old failure replaces the newest results. The text
-cannot tell the two attempts apart, so check the attempt instead:
+With the outcomes reversed, an old failure replaces the newest results. Checking
+that the field still waits fixes both of those orders:
+
+```ts
+const sameTextWaiting: ReplyCheck = (field, ask): field is Waiting =>
+  field._tag === "waiting" && field.query === ask.query;
+```
+
+It fails when attempt 1 answers while attempt 3 is still waiting. The old reply
+ends the newer wait, and attempt 3's own reply is then ignored. The text cannot
+tell the two attempts apart, so check the attempt instead:
 
 ```ts
 export const isCurrent: ReplyCheck = (field, ask): field is Waiting =>
@@ -406,16 +415,22 @@ node --experimental-strip-types live-search-walk.ts
 ```
 
 Copy the files first, because Node does not strip types under `node_modules`.
-Each arrow goes from the State after attempt 3's reply to the State after
-attempt 1's:
+Each arrow goes from the State after the first reply to the State after the
+second:
 
 ```text
 tea, team, tea, then 3 failed and 1 found
   text alone         failed (unavailable) -> found (tea from attempt 1)
+  text and waiting   failed (unavailable) -> failed (unavailable)
   field and attempt  failed (unavailable) -> failed (unavailable)
 tea, team, tea, then 3 found and 1 failed
   text alone         found (tea from attempt 3) -> failed (unavailable)
+  text and waiting   found (tea from attempt 3) -> found (tea from attempt 3)
   field and attempt  found (tea from attempt 3) -> found (tea from attempt 3)
+tea, team, tea, then 1 found and 3 found
+  text alone         found (tea from attempt 1) -> found (tea from attempt 3)
+  text and waiting   found (tea from attempt 1) -> found (tea from attempt 1)
+  field and attempt  waiting (no reply) -> found (tea from attempt 3)
 stuck row: waiting, 1 read still on
 submit: found (tea from the service)
 live: found (tea from the service)

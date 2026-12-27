@@ -16,15 +16,24 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   type Field,
+  type Find,
   type LiveMsg,
+  liveRunners,
   liveSearch,
   type Search,
 } from "../../../examples/live-search";
-import { countedRunners, heldService, quiet } from "./live-search-service";
+import {
+  countDispatches,
+  heldService,
+  quiet,
+} from "../../__fixtures__/held-service";
 
 (
   globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
+
+const countedRunners = (find: Find) =>
+  countDispatches("search_service", liveRunners(find));
 
 let root: Root;
 let container: HTMLDivElement;

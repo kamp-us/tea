@@ -31,10 +31,10 @@ import {
   submitSearch,
 } from "../examples/live-search";
 import {
-  countedRunners,
+  countDispatches,
   heldService,
   quiet,
-} from "./docs/how-to/live-search-service";
+} from "./__fixtures__/held-service";
 import {
   cacheDir,
   PKG_ROOT,
@@ -322,7 +322,10 @@ describe("live: the Sub's life", () => {
   /** A live run on the example's own runners, checked against `replay`. */
   async function live(store?: Store<Search>) {
     const service = heldService();
-    const { subscribe, dispatched } = countedRunners(service.find);
+    const { subscribe, dispatched } = countDispatches(
+      "search_service",
+      liveRunners(service.find),
+    );
     const rt = await run(liveSearch, {
       subscribe,
       ...(store === undefined ? {} : { store }),
@@ -676,6 +679,35 @@ describe("examples/live-search-walk.ts", () => {
       attempt: 3,
     });
     expect(after(walk.byText, 6).title._tag).toBe(first);
+  });
+
+  it("needs the attempt, not just the wait, when attempt 1 answers first", () => {
+    const reply = (attempt: number): Reply => ({
+      _tag: "found",
+      ask: ask(attempt, "tea"),
+      results: [`attempt ${attempt}`],
+    });
+    const ends = (machine: typeof liveSearch, ...replies: Reply[]) =>
+      replay(machine, {
+        msgs: [edited("tea"), edited("team"), edited("tea"), ...replies],
+        ctx: undefined,
+      }).state.title;
+
+    // Once attempt 3 has answered, the wait is over and both rules agree.
+    expect(ends(walk.byTextWaiting, reply(3), reply(1))).toEqual(
+      ends(liveSearch, reply(3), reply(1)),
+    );
+    // While attempt 3 waits, attempt 1 ends its wait and its reply is lost.
+    expect(ends(walk.byTextWaiting, reply(1), reply(3))).toMatchObject({
+      results: ["attempt 1"],
+    });
+    expect(ends(liveSearch, reply(1))).toMatchObject({
+      _tag: "waiting",
+      attempt: 3,
+    });
+    expect(ends(liveSearch, reply(1), reply(3))).toMatchObject({
+      results: ["attempt 3"],
+    });
   });
 
   it("keeps a one-sided row outside the promise", () => {

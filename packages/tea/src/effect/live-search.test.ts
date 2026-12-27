@@ -16,7 +16,7 @@ import {
   type SearchServiceSub,
   submitSearch,
 } from "../../examples/live-search";
-import { heldService, quiet } from "../docs/how-to/live-search-service";
+import { heldService, quiet } from "../__fixtures__/held-service";
 import { replay, type Store } from "../index";
 import { memoryStore } from "../mem";
 

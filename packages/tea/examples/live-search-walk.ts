@@ -47,6 +47,13 @@ const sameText: ReplyCheck = (field, ask): field is Waiting =>
 // #endregion same-text
 export const byText = liveWith(sameText);
 
+// Still wrong: attempt 1 has the same text as the attempt that is waiting.
+// #region same-text-waiting
+const sameTextWaiting: ReplyCheck = (field, ask): field is Waiting =>
+  field._tag === "waiting" && field.query === ask.query;
+// #endregion same-text-waiting
+export const byTextWaiting = liveWith(sameTextWaiting);
+
 const edit = (query: string): LiveMsg => ({
   _tag: "user_edited",
   field: "title",
@@ -64,13 +71,16 @@ const fails = (attempt: number): Reply => ({
   reason: "unavailable",
 });
 
-for (const [latest, first] of [
+const said = (reply: Reply) => `${reply.ask.attempt} ${reply._tag}`;
+for (const [first, second] of [
   [fails(3), lands(1)],
   [lands(3), fails(1)],
+  [lands(1), lands(3)],
 ] as const) {
-  console.log(`tea, team, tea, then 3 ${latest._tag} and 1 ${first._tag}`);
+  console.log(`tea, team, tea, then ${said(first)} and ${said(second)}`);
   for (const [name, machine] of [
     ["text alone       ", byText],
+    ["text and waiting ", byTextWaiting],
     ["field and attempt", liveSearch],
   ] as const) {
     const after = (...replies: Reply[]) =>
@@ -78,7 +88,7 @@ for (const [latest, first] of [
         replay(machine, { msgs: [...edits, ...replies], ctx: undefined }).state
           .title,
       );
-    console.log(`  ${name}  ${after(latest)} -> ${after(latest, first)}`);
+    console.log(`  ${name}  ${after(first)} -> ${after(first, second)}`);
   }
 }
 

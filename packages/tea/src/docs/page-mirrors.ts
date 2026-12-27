@@ -427,7 +427,11 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
         "manual",
         "defined",
       ),
-      ...regions("examples/live-search-walk.ts", "same-text"),
+      ...regions(
+        "examples/live-search-walk.ts",
+        "same-text",
+        "same-text-waiting",
+      ),
       ...regions(
         "examples/live-search.ts",
         "reply-check",
