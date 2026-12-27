@@ -73,6 +73,16 @@ function freshRun() {
       readdirSync(join(dir, "journal")).map((name) =>
         readFileSync(join(dir, "journal", name), "utf8"),
       ),
+    /** Cut the log's last frames, as a process that died before writing them. */
+    cut: (frames: number): string[] => {
+      const [name = "", ...others] = readdirSync(join(dir, "journal"));
+      expect(others).toEqual([]);
+      const file = join(dir, "journal", name);
+      const all = readFileSync(file, "utf8").trimEnd().split("\n");
+      const gone = all.splice(-frames);
+      writeFileSync(file, `${all.join("\n")}\n`);
+      return gone.map((frame) => JSON.parse(JSON.parse(frame)[0]).record._tag);
+    },
     handlers: () => lines("handler-calls"),
     listeners: () => lines("listener-starts"),
     writes: () => lines("receiver-writes"),
@@ -84,7 +94,11 @@ function printed(stdout: string, heading: string) {
   const block = stdout.split(`${heading}:\n`)[1] ?? "";
   const value = (label: string) =>
     block.match(new RegExp(`^ {2}${label} +(.*)$`, "m"))?.[1];
-  return { state: value("state"), owed: value("owed") };
+  return {
+    state: value("state"),
+    owed: value("owed"),
+    counts: value("so far"),
+  };
 }
 
 describe(
@@ -106,6 +120,9 @@ describe(
       expect(look.stderr).toBe("");
       const first = printed(look.stdout, "first look");
       expect(first.owed).toBe("note-2, note-3, text-1");
+      expect(first.counts).toBe(
+        "4 commands, 4 handler calls, 1 listener starts, 3 receiver writes",
+      );
       expect(printed(look.stdout, "second look")).toEqual(first);
       expect(look.stdout).toContain("journal unchanged: true");
       expect(run.journal()).toEqual(journal);
@@ -133,6 +150,9 @@ describe(
         },
       });
       expect(after.owed).toBe("text-1");
+      expect(after.counts).toBe(
+        "4 commands, 7 handler calls, 2 listener starts, 4 receiver writes",
+      );
       expect(run.handlers().slice(4)).toEqual(["note-2", "note-3", "text-1"]);
       expect(run.listeners()).toHaveLength(2);
       expect(run.writes()).toEqual(["note-1", "note-2", "text-1", "note-3"]);
@@ -146,7 +166,10 @@ describe(
     it("fails on a note written twice, though State reads the same", () => {
       const good = freshRun();
       good.call("start");
-      const right = printed(good.call("wake").stdout, "after the wake");
+      const { state, owed } = printed(
+        good.call("wake").stdout,
+        "after the wake",
+      );
 
       const run = freshRun();
       run.call("start");
@@ -155,7 +178,10 @@ describe(
         "false ?",
       );
       const wake = run.call("wake", blind);
-      expect(printed(wake.stdout, "after the wake")).toEqual(right);
+      expect(printed(wake.stdout, "after the wake")).toMatchObject({
+        state,
+        owed,
+      });
       expect(run.writes().filter((key) => key === "note-2")).toHaveLength(2);
       expect(wake.status).toBe(1);
       expect(wake.stderr).toContain("written twice: note-2");
@@ -167,6 +193,53 @@ describe(
       const wake = run.call("wake", broken("tried.has(id)", "false"));
       expect(wake.status).toBe(1);
       expect(wake.stderr).toContain("written twice: note-2, text-1");
+    });
+
+    // `text-1` is answered, and the process dies before its confirmation is logged.
+    const answered = () =>
+      broken('"text-1": "process dies before the reply"', "");
+    const receiptOf = (state = "null") => JSON.parse(state).receipts["text-1"];
+
+    it.each([
+      { receipt: "applied", gone: ["confirmed"], seen: "receipt-text-1" },
+      { receipt: "waiting", gone: ["applied", "confirmed"], seen: null },
+    ])("confirms a text whose receipt was $receipt when the process died, and calls no handler", ({
+      gone,
+      seen,
+    }) => {
+      const run = freshRun();
+      expect(run.call("start", answered()).status).toBe(0);
+      expect(run.cut(gone.length)).toEqual(gone);
+      const look = printed(run.call("inspect").stdout, "first look");
+      expect(look.owed).toBe("note-2, note-3, text-1");
+      expect(receiptOf(look.state)).toBe(seen);
+
+      const wake = run.call("wake");
+      expect(wake.stderr).toBe("");
+      expect(wake.status).toBe(0);
+      const after = printed(wake.stdout, "after the wake");
+      expect(receiptOf(after.state)).toBe("receipt-text-1");
+      expect(after.owed).toBe("nothing");
+      expect(after.counts).toBe(
+        "4 commands, 6 handler calls, 2 listener starts, 4 receiver writes",
+      );
+      expect(run.handlers().slice(4)).toEqual(["note-2", "note-3"]);
+      expect(run.writes()).toEqual(["note-1", "note-2", "text-1", "note-3"]);
+
+      // Confirmed for good: the next wake only listens.
+      expect(run.call("wake").status).toBe(0);
+      expect(run.handlers()).toHaveLength(6);
+      expect(run.writes()).toHaveLength(4);
+    });
+
+    it("leaves that text owed for ever when restore ignores its receipt", () => {
+      const run = freshRun();
+      run.call("start", answered());
+      run.cut(1);
+      const wake = run.call("wake", broken("? null : cmd", "? cmd : cmd"));
+      const after = printed(wake.stdout, "after the wake");
+      expect(receiptOf(after.state)).toBe("receipt-text-1");
+      expect(after.owed).toBe("text-1");
     });
 
     it("refuses to start over a run, or to wake one that is not there", () => {

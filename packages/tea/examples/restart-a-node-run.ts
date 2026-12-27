@@ -14,19 +14,28 @@ const request = z.object({
   to: z.enum(["notes", "phone"]),
   text: z.string(),
 });
-/** Hand one request to a receiver, which answers with its receipt. */
-const deliver = Cmd.define("deliver", {
-  input: request,
-  ok: z.string(),
-  err: [],
-});
-
 const stateSchema = z.object({
   open: z.boolean(),
   rings: z.number(),
   /** Each request's receipt, or `null` while there is no answer. */
   receipts: z.record(z.string(), z.string().nullable()),
 });
+/** Hand one request to a receiver, which answers with its receipt. */
+const deliver = Cmd.define("deliver", {
+  input: request,
+  ok: z.string(),
+  err: [],
+  loggedCmd: {
+    keep: (cmd) => cmd,
+    // A new request has no receipt yet, so it runs. On a wake, an owed one whose
+    // receipt is in State lost only its confirmation: `null` confirms it unrun.
+    restore: (cmd, state) => {
+      const receipt = stateSchema.safeParse(state).data?.receipts[cmd.key];
+      return typeof receipt === "string" ? null : cmd;
+    },
+  },
+});
+
 const command = request.extend({ _tag: z.literal("deliver") });
 /** Every Msg the log can hold: the desk's own, then the answers to `deliver`. */
 const message = z.discriminatedUnion("_tag", [

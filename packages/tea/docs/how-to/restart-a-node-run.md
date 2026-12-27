@@ -4,8 +4,8 @@ Your Node process died part way through some work. You want to see where the run
 stopped, start it again, and not write anything twice.
 
 Keep the run in a log with `fileJournal`. After a restart, `logState` reads its
-[State](../glossary.md#model) and `logLedger` lists the work with no confirmed
-answer. Both only read. `run` is the call that acts: it starts the
+[State](../glossary.md#model) and `logLedger` lists the work not yet
+confirmed. Both only read. `run` is the call that acts: it starts the
 [Sub](../glossary.md#sub) runners, then hands that work to your
 [handler](../glossary.md#handler) again.
 
@@ -13,7 +13,7 @@ answer. Both only read. `run` is the call that acts: it starts the
 
 - `fileJournal` is `experimental`, although `@kampus/tea/node` is `stable`: it can
   change in any release, so the install below pins an exact version.
-  `eventSourcedStore` is `experimental` too.
+  `eventSourcedStore` and `loggedCmd` are `experimental` too.
 - One process at a time may run a log. A plain `fileJournal(dir)` takes no lock,
   and two writers can corrupt the history. If a second one can start, pass
   `{ fenced: true }` to both `fileJournal` and `eventSourcedStore`, with an
@@ -70,19 +70,28 @@ const request = z.object({
   to: z.enum(["notes", "phone"]),
   text: z.string(),
 });
-/** Hand one request to a receiver, which answers with its receipt. */
-const deliver = Cmd.define("deliver", {
-  input: request,
-  ok: z.string(),
-  err: [],
-});
-
 const stateSchema = z.object({
   open: z.boolean(),
   rings: z.number(),
   /** Each request's receipt, or `null` while there is no answer. */
   receipts: z.record(z.string(), z.string().nullable()),
 });
+/** Hand one request to a receiver, which answers with its receipt. */
+const deliver = Cmd.define("deliver", {
+  input: request,
+  ok: z.string(),
+  err: [],
+  loggedCmd: {
+    keep: (cmd) => cmd,
+    // A new request has no receipt yet, so it runs. On a wake, an owed one whose
+    // receipt is in State lost only its confirmation: `null` confirms it unrun.
+    restore: (cmd, state) => {
+      const receipt = stateSchema.safeParse(state).data?.receipts[cmd.key];
+      return typeof receipt === "string" ? null : cmd;
+    },
+  },
+});
+
 const command = request.extend({ _tag: z.literal("deliver") });
 /** Every Msg the log can hold: the desk's own, then the answers to `deliver`. */
 const message = z.discriminatedUnion("_tag", [
@@ -330,15 +339,22 @@ if (chosen) await chosen();
 else console.log("usage: restart.ts start | inspect | wake");
 ```
 
-For work that was already owed, the handler cannot tell "never sent" from "sent,
-and the reply was lost". It decides by what the receiver can tell it:
+The log takes an answer in steps: it logs the answer, applies it to State, then
+confirms the request. A process can die between them, so a request can be owed
+although its receipt is already logged. `loggedCmd.restore` in step 1 catches
+that: `run` applies every logged answer first, then asks `restore` about each owed
+request, and `null` confirms it without calling the handler.
 
-| What the log says | What the receiver says | What the handler does |
+With no receipt, the handler cannot tell "never sent" from "sent, and the reply was
+lost". It decides by what the receiver can tell it:
+
+| What the log holds | What the receiver says | What the wake does |
 | --- | --- | --- |
-| Confirmed: an answer is logged | Not asked | It is not called |
-| Owed | It has the key | Keeps that receipt, writes nothing |
-| Owed | It does not have the key | Writes it |
-| Owed | It cannot be asked | Returns `owed()`, writes nothing |
+| Confirmed | Not asked | Nothing |
+| Owed, receipt logged | Not asked | Confirms it, calls no handler |
+| Owed, no receipt | It has the key | Keeps that receipt, writes nothing |
+| Owed, no receipt | It does not have the key | Writes it |
+| Owed, no receipt | It cannot be asked | Leaves it owed, writes nothing |
 
 The lookup only helps if the first request is no longer on its way. If yours can
 still arrive late, use a receiver that refuses a repeated key itself.
@@ -409,8 +425,9 @@ after the wake:
   so far    4 commands, 7 handler calls, 2 listener starts, 4 receiver writes
 ```
 
-- The bell answers first. Its listener starts before any owed work is handed
-  out, and its Msg is in State while `text-1` is still owed.
+- The bell's listener starts promptly, before any owed work is handed out. Its
+  first Msg is folded after the handlers already handed out, so it is in State
+  while `text-1` is still owed.
 - Three handler calls made one receiver write, for `note-3`.
 - `text-1` stays owed. Every later wake calls its handler again and sends nothing.
   Once a person has checked the phone, record the answer as
@@ -421,9 +438,8 @@ The program counts commands, handler calls and receiver writes apart, because a
 second write of `note-2` would leave State exactly as it is here. It throws
 `written twice` if any key is written again.
 
-The engine runs handlers one at a time, and folds a listener's Msg after the ones
-already handed out. Keep a handler short, or return `owed()`, so it does not hold
-up what the listener hears.
+The engine runs handlers one at a time. Keep a handler short, or return `owed()`,
+so it does not hold up what the listener hears.
 
 Delete the run when you are done:
 
@@ -442,7 +458,7 @@ passing it straight to `run` is refused:
 ```
 
 ```text
-restart.ts(162,5): error TS2322: Type 'Journal' is not assignable to type 'Store<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | UnfencedStore<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | undefined'.
+restart.ts(171,5): error TS2322: Type 'Journal' is not assignable to type 'Store<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | UnfencedStore<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | undefined'.
 ```
 
 Wrap it as `openLog` does: `eventSourcedStore(journal, { state, message, command })`.
