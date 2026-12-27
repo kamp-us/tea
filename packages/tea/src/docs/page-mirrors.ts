@@ -468,6 +468,7 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
         "convert",
       ),
       ...regions("src/docs/how-to/declare-recovery.test.ts", "recovery"),
+      { file: "examples/save-note.ts" },
     ],
     only: true,
   },
