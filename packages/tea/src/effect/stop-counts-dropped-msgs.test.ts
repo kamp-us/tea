@@ -20,7 +20,7 @@ import {
 } from "../index";
 import { memoryStore } from "../mem";
 import { run as runPromise } from "../promise";
-import { run as runEffect, Stopped, tell as tellEffect } from "./index";
+import { run as runEffect, Stopped } from "./index";
 
 const SECRET = "a-host-secret";
 
@@ -93,7 +93,7 @@ interface Started {
   release(): void;
   /** Settles with the error it was refused with, or `"folded"`. */
   dispatch(msg: Msg): Promise<unknown>;
-  tell(msg: Msg): string;
+  send(msg: Msg): string;
   stop(): Promise<void>;
   state(): Model;
   /** Whatever a host does last. */
@@ -157,7 +157,7 @@ const start: Record<
       work,
       release: held.release,
       dispatch: (msg) => outcome(runtime.dispatchOnce(msg)),
-      tell: (msg) => runtime.send(msg),
+      send: (msg) => runtime.send(msg),
       stop: () => runtime.stop(),
       state: () => runtime.getState(),
       close: () => runtime.stop(),
@@ -203,7 +203,7 @@ const start: Record<
         Effect.runPromiseExit(runtime.dispatchOnce(msg)).then((exit) =>
           Exit.isSuccess(exit) ? "folded" : Cause.squash(exit.cause),
         ),
-      tell: (msg) => Effect.runSync(tellEffect(machine, runtime, msg)),
+      send: (msg) => Effect.runSync(runtime.send(msg)),
       stop: () => Effect.runPromise(runtime.stop()),
       state: () => runtime.getState(),
       close: () => Effect.runPromise(Scope.close(scope, Exit.void)),
@@ -275,9 +275,9 @@ describe.each(
     await run.close();
   });
 
-  it("counts Msgs handed over with `send` or `tell`, which holds no promise", async () => {
+  it("counts Msgs handed over with `send`, which holds no promise", async () => {
     const run = await startStuck(engine, "never");
-    for (const msg of twentyItems()) expect(run.tell(msg)).toBe("queued");
+    for (const msg of twentyItems()) expect(run.send(msg)).toBe("queued");
 
     await run.stop();
 
@@ -286,7 +286,7 @@ describe.each(
     await run.close();
   });
 
-  it("counts `dispatch` and `send` or `tell` together, and each of three runs stopped at once counts only its own", async () => {
+  it("counts `dispatch` and `send` together, and each of three runs stopped at once counts only its own", async () => {
     const lines: Record<ItemType, number>[] = [
       { alpha: 1000, beta: 1, gamma: 40 },
       { alpha: 3, beta: 500, gamma: 2 },
@@ -300,7 +300,7 @@ describe.each(
         for (let n = 0; n < count; n++) {
           const msg = item(type as ItemType);
           if (n % 2 === 0) void runs[i]?.dispatch(msg);
-          else runs[i]?.tell(msg);
+          else runs[i]?.send(msg);
         }
       }
     }
@@ -369,7 +369,7 @@ describe.each(
     const waiting = held
       .filter((_, i) => i % 2 === 0)
       .map((m) => run.dispatch(m));
-    for (const msg of held.filter((_, i) => i % 2 === 1)) run.tell(msg);
+    for (const msg of held.filter((_, i) => i % 2 === 1)) run.send(msg);
     await settleWork();
 
     await run.stop();
@@ -403,7 +403,7 @@ describe.each(
   it("a stop() that finishes inside the limit reports no notice, and every Msg folds", async () => {
     const run = await startStuck(engine, "held");
     const items = twentyItems();
-    for (const msg of items) run.tell(msg);
+    for (const msg of items) run.send(msg);
 
     const stopped = run.stop();
     run.release();
@@ -416,7 +416,7 @@ describe.each(
 
   it("the notice carries Msg types and counts, and no payload", async () => {
     const run = await startStuck(engine, "never");
-    for (const msg of twentyItems()) run.tell(msg);
+    for (const msg of twentyItems()) run.send(msg);
 
     await run.stop();
 

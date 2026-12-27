@@ -354,9 +354,9 @@ export interface DriveFailureProbe {
 export const post: unique symbol = Symbol("kampus-tea.post");
 
 /**
- * What `send` on the Promise engine and `tell` on the Effect engine answer, at
- * once, about the Msg they were handed. It says where the Msg stands at that
- * moment and nothing about how it ends.
+ * What a ready run's `send` answers, at once, about the Msg it was handed, the
+ * same on both engines. It says where the Msg stands at that moment and nothing
+ * about how it ends.
  *
  *   - `"queued"`: the Msg is on the receiver's line. It has not been handled.
  *   - `"stopped"`: the receiver is stopping or has stopped, so the Msg is not on

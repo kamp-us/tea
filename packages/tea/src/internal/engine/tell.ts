@@ -1,31 +1,19 @@
 /**
- * What the Promise engine's `Run.send` and the Effect engine's `tell` both call
- * (ADR 0029, item 5), so what each answer means cannot drift between them. It
- * reads the machine's accepted Msgs for the loop, which holds the gate and the
- * State but not the cell table.
+ * What a ready run's `send` calls on both engines (ADR 0053), so what each answer
+ * means cannot drift between them. It reads the machine's accepted Msgs for the
+ * loop, which holds the gate and the State but not the cell table.
  */
 
 import { acceptedTypes } from "../../pure/core";
 import { type Postable, post, type TellAnswer } from "./loop";
 
-/**
- * Hand `msg` to the run behind `runtime`. `send` passes the run it is bound to.
- * The Effect `tell` asks for a type that carries the `post` symbol, so a handle
- * that did not come from `run` reaches this only through a cast. It is refused
- * here, loudly: it has no line to put a Msg on.
- */
+/** Hand `msg` to `run`, the one `send` is bound to. `machine` is what it runs. */
 export function tellRun<S, M extends { _tag: string }>(
   machine: Parameters<typeof acceptedTypes>[0],
-  runtime: object,
+  run: Postable<S, M>,
   msg: M,
 ): TellAnswer {
-  const postable = (runtime as Partial<Postable<S, M>>)[post];
-  if (postable === undefined) {
-    throw new Error(
-      "@kampus/tea: `tell` needs a run handle from `run`; this object has no line to post to.",
-    );
-  }
-  return postable(msg, (state) =>
+  return run[post](msg, (state) =>
     acceptedTypes(machine, state).includes(msg._tag),
   );
 }

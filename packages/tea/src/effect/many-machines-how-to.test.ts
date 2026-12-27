@@ -8,7 +8,7 @@
  * entry and tells the parent, closing the parent stops every worker, and a
  * notice the parent's State has no cell for is dropped instead of failing.
  * The process tree does host work between the fork and the run, and an
- * interrupt or a failure there leaves no entry behind. `spawn` and `tell`
+ * interrupt or a failure there leaves no entry behind. `spawn` and `stop`
  * themselves are tested in `children.test.ts`.
  *
  * It lives under `src/effect/` because it imports `effect`, which only this

@@ -5,8 +5,8 @@ import `run` from `@kampus/tea/effect`. The machine file is the one the Promise
 engine runs, unchanged: see
 [Run a machine on the Promise engine](./run-on-the-promise-engine.md).
 
-This page runs one machine. To run several under a parent, use `spawn`, `tell`
-and `stop` from the same entry: see
+This page runs one machine. To run several under a parent, use `spawn` and `stop`
+from the same entry and the booted run's `send`: see
 [Run many machines under one parent](./run-many-machines.md).
 
 The agent layer runs on the Promise engine, not this one. `defineAgent` from

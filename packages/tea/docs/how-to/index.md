@@ -41,8 +41,8 @@ guides use are each defined in the [glossary](../glossary.md).
   services from your Layers, and interruption when the scope closes.
 - [Run many machines under one parent](./run-many-machines.md) — start each
   [child](../glossary.md#child) with `spawn` from the Effect [engine](../glossary.md#engine), keep your own table of live
-  children, stop one with `stop`, and tell the parent when one stops with
-  `tell`, with no supervisor from tea.
+  children, stop one with `stop`, and notify the parent when one stops with its
+  run's `send`, with no supervisor from tea.
 - [Make a machine durable and crash-recoverable](./make-durable.md) — if your
   storage can append atomically and read in order, write a `Journal` and use
   `eventSourcedStore` for a crash-safe log whose owed work survives. If you only

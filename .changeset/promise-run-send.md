@@ -25,4 +25,4 @@ worker.send(msg);
 - A handle cast past its type (`{} as Run<S, M>`) throws JavaScript's `TypeError` at the call, where `tell` threw "`tell` needs a run handle from `run`".
 - `send` checks the State, not the shape of the Msg. Validate a Msg from outside the program before you send it.
 
-`tell` on `@kampus/tea/effect` is unchanged.
+`tell` leaves `@kampus/tea/effect` in the same release, for the same `send`.

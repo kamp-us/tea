@@ -39,7 +39,7 @@ import {
   type RunHandle,
   type RunOptions,
 } from "../runtime-types";
-import type { EffectBootingRun, EffectRun } from "./handle";
+import type { EffectBootingRun, EffectRuntime } from "./handle";
 import {
   type EffectInterpret,
   type EffectSubscribe,
@@ -158,8 +158,9 @@ type StartRun = (
   opts: unknown,
 ) => Effect.Effect<unknown, never, Scope.Scope>;
 
-/** The run `run` builds: the Effect handle, which also carries the line and the installed State. */
-type Target<S, M extends { _tag: string }> = EffectRun<S, M> &
+/** What `run` yields: the booting handle, which also carries the line and the installed State. */
+type Target<S, M extends { _tag: string }> = EffectRuntime<S, M> &
+  Postable<S, M> &
   InstalledStateRead<S>;
 
 /**
