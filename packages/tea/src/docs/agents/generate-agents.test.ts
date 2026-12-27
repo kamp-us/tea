@@ -55,6 +55,15 @@ function renderIndex(): string {
     .join("\n");
 }
 
+/** What to call, members included, and how: both indexes print it whole. */
+function useCell({ use, instead }: Rule): string {
+  const names = use
+    .split(", ")
+    .map((name) => `\`${name}\``)
+    .join(", ");
+  return instead ? `${names}. Replaces ${instead}` : names;
+}
+
 /** Each symbol's own tier, or the one tier they share. */
 function tierCell(rule: Rule, from: ReferenceInputs): string {
   const symbols = recommendedSymbols(rule, from);
@@ -112,14 +121,10 @@ function renderAgents(from: ReferenceInputs = inputs): string {
     "",
     "| When | Use | From | Tier | Page |",
     "| --- | --- | --- | --- | --- |",
-    ...from.recommendations.map((r) => {
-      const use = r.use
-        .split(", ")
-        .map((name) => `\`${name}\``)
-        .join(", ");
-      const instead = r.instead ? `. Replaces ${r.instead}` : "";
-      return `| ${r.when} | ${use}${instead} | \`${r.from}\` | ${tierCell(r, from)} | ${answerCell(r, from, (path) => path)} |`;
-    }),
+    ...from.recommendations.map(
+      (r) =>
+        `| ${r.when} | ${useCell(r)} | \`${r.from}\` | ${tierCell(r, from)} | ${answerCell(r, from, (path) => path)} |`,
+    ),
     "",
     "## Docs index",
     "",
@@ -150,8 +155,8 @@ function renderReadme(readme: string, from: ReferenceInputs = inputs): string {
     "The tier is the symbol's own, which can differ from its import's: see [what each tier promises](./explanation/export-tiers.md).",
     LEGEND,
     "",
-    "| Task | Import | Tier | Answer |",
-    "| --- | --- | --- | --- |",
+    "| Task | Use | Import | Tier | Answer |",
+    "| --- | --- | --- | --- | --- |",
     ...from.recommendations.map((r) => {
       const names = recommendedSymbols(r, from)
         .map((s) => `${s.typeOnly ? "type " : ""}${s.name}`)
@@ -159,7 +164,7 @@ function renderReadme(readme: string, from: ReferenceInputs = inputs): string {
       const answer = answerCell(r, from, (path) =>
         path.replace(/^docs\//, "./"),
       );
-      return `| <a id="${r.id}"></a>${r.when} | \`import { ${names} } from "${r.from}";\` | ${tierCell(r, from)} | ${answer} |`;
+      return `| <a id="${r.id}"></a>${r.when} | ${useCell(r)} | \`import { ${names} } from "${r.from}";\` | ${tierCell(r, from)} | ${answer} |`;
     }),
     "",
     END,
@@ -341,10 +346,14 @@ describe("coding agent guide", { timeout: 60_000 }, () => {
       const [agents, readme] = await committed();
       const when = "Keep one ticket in one SQL row";
       const file = "examples/recommended/fixture.ts";
+      const use = "rowStore.member";
+      const instead = "a second writer; pass { fenced: false }";
       const changed: ReferenceInputs = {
         ...inputs,
         recommendations: rules.map((r: Rule) =>
-          r.id === "one-sql-row" ? { ...r, when, example: file } : r,
+          r.id === "one-sql-row"
+            ? { ...r, when, use, instead, example: file }
+            : r,
         ),
         // Printed as text: running it would throw.
         examples: new Map([
@@ -356,7 +365,13 @@ describe("coding agent guide", { timeout: 60_000 }, () => {
         "AGENTS.md",
         "docs/README.md",
       ]);
-      expect(rowWith(renderAgents(changed), when)).toContain("`rowStore`");
+      for (const index of [
+        renderAgents(changed),
+        renderReadme(readme, changed),
+      ])
+        expect(rowWith(index, when)).toContain(
+          `| \`rowStore.member\`. Replaces ${instead} |`,
+        );
       expect(rowWith(renderReadme(readme, changed), when)).toContain(
         'import { rowStore } from "@kampus/tea/persistence";',
       );

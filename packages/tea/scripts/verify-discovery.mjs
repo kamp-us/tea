@@ -118,11 +118,12 @@ export function verifyDiscovery(project) {
 
   const rows = [
     ...read("docs/README.md").matchAll(
-      /^\| <a id="([^"]+)"><\/a>(.+?) \| `(import .+?;)` \| (.+?) \| (.+) \|$/gm,
+      /^\| <a id="([^"]+)"><\/a>(.+?) \| (.+?) \| `(import .+?;)` \| (.+?) \| (.+) \|$/gm,
     ),
-  ].map(([, id, when, statement, tier, answer]) => ({
+  ].map(([, id, when, use, statement, tier, answer]) => ({
     id,
     when,
+    use,
     statement,
     tier,
     answer,
@@ -131,8 +132,10 @@ export function verifyDiscovery(project) {
 
   const agents = read("AGENTS.md").split("\n");
   const programs = new Map();
-  for (const { id, when, tier, answer } of rows) {
-    const agentRow = agents.find((line) => line.startsWith(`| ${when} | `));
+  for (const { id, when, use, tier, answer } of rows) {
+    const agentRow = agents.find((line) =>
+      line.startsWith(`| ${when} | ${use} | `),
+    );
     assert.ok(agentRow?.includes(` | ${tier} | `), `${id}: the indexes differ`);
     for (const [, label, target, anchor, steps] of answer.matchAll(
       /\[([^\]]+)\]\(\.\/([^)#]+)(?:#([^)]+))?\)(?: \(steps 1–(\d+)\))?/g,
