@@ -100,6 +100,9 @@ import {
 } from "./store-session";
 import type { SubAdmission } from "./sub-gate";
 
+/** Owed work ready for its handler; `null` is a kept Cmd whose def restored none. */
+type HandedWork<C> = { readonly id: DeliveryId; readonly effect: C | null };
+
 // === The extension points ===
 
 /** A fold's result: the next State and the Cmds it emits. */
@@ -639,6 +642,16 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     string,
     { admitted: Promise<void>; folded: Promise<void> }
   >();
+  /**
+   * The log position of the last message this run has consumed. Messages are consumed in log
+   * order, so one the log already kept is still pending exactly when it stands after this.
+   */
+  let consumed = 0;
+  /**
+   * What a message's step committed and never handed out, because the read before a handout
+   * was refused. It stays owed on the log; a repeat of the message goes on from here.
+   */
+  const unstarted = new Map<string, readonly HandedWork<C>[]>();
   let admitReady!: () => void;
   let refuseAdmission!: (error: unknown) => void;
   const admissionReady = new Promise<void>((resolve, reject) => {
@@ -1158,12 +1171,21 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   }
 
   async function runDeliveries(
-    owed: readonly { readonly id: DeliveryId; readonly effect: C | null }[],
+    owed: readonly HandedWork<C>[],
     recoveredState?: S,
+    sourceId?: string,
   ): Promise<void> {
-    for (const { id, effect } of owed) {
+    for (const [at, { id, effect }] of owed.entries()) {
       if (gate === "abandoned" || session?.poisoned() || storeClosed) return;
-      if (!session || !(await session.owes(id))) continue;
+      if (!session) return;
+      let owes: boolean;
+      try {
+        owes = await session.owes(id);
+      } catch (error) {
+        if (sourceId !== undefined) unstarted.set(sourceId, owed.slice(at));
+        throw error;
+      }
+      if (!owes) continue;
       if (!canCompleteDelivery()) return;
       if (effect === null) {
         if (recoveredState === undefined) {
@@ -1270,7 +1292,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   // hear what the log holds (#311, #695).
   async function publishLogged(
     next: S,
-    msg: M | undefined,
+    source: LogMessage<M> | undefined,
     owed: readonly OwedEffect<C>[],
     recovering = false,
   ): Promise<void> {
@@ -1287,9 +1309,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         cmds = handed.flatMap(({ effect }) =>
           effect === null ? [] : [effect],
         );
-      await runDeliveries(handed, recovering ? next : undefined);
+      await runDeliveries(handed, recovering ? next : undefined, source?.id);
     } finally {
-      for (const callback of commitCallbacks) callback(msg, next, cmds);
+      for (const callback of commitCallbacks) callback(source?.msg, next, cmds);
     }
   }
 
@@ -1365,8 +1387,15 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     }
     // Where the store wrote a State, continue from the State a wake would decode.
     state = committed.state === undefined ? next : committed.state;
-    if (!recovering) await publishLogged(state, source.msg, committed.owed);
+    if (!recovering) await publishLogged(state, source, committed.owed);
     return committed.owed;
+  }
+
+  /** Hand out what a refused read kept a message's step from starting, if anything. */
+  async function resume(sourceId: string): Promise<void> {
+    const rest = unstarted.get(sourceId) ?? [];
+    unstarted.delete(sourceId);
+    await runDeliveries(rest, undefined, sourceId);
   }
 
   function admitLogged(
@@ -1381,9 +1410,24 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       // its host whether this owner may: `admitted` waits for that alone, and `folded` for
       // the first fold too. Neither takes a turn on the tail, which another Cmd may hold.
       const repeat = session?.repeat;
-      if (repeat === undefined) return existing;
-      const admitted = existing.admitted.then(repeat);
-      const folded = admitted.then(() => existing.folded);
+      if (repeat === undefined && !unstarted.has(inputId)) return existing;
+      const admitted =
+        repeat === undefined
+          ? existing.admitted
+          : existing.admitted.then(repeat);
+      const folded = admitted.then(async () => {
+        const first = existing.folded;
+        try {
+          return await first;
+        } catch (error) {
+          // A failed turn is shared as it ended, unless a refused read left its work unstarted.
+          if (existing.folded === first) {
+            if (!unstarted.has(inputId) || gate !== "open") throw error;
+            existing.folded = enqueueStep(msg, origin, () => resume(inputId));
+          }
+          return existing.folded;
+        }
+      });
       // `stop()` waits for the check, as it does for a queued save.
       const checked = admitted
         .catch(() => {})
@@ -1447,8 +1491,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       const ack = await appended;
       // `appended: false` is either a repeat the log already applied, or a won retry:
       // the first write landed, its answer was lost, and the message is still pending.
-      if (ack.appended || (await session.pending(inputId)))
-        await stepLogged(ack.entry.record);
+      // No read tells them apart: one refused here would leave a message the next one
+      // cannot be committed past.
+      if (!ack.appended && ack.entry.seq <= consumed) return resume(inputId);
+      consumed = ack.entry.seq;
+      await stepLogged(ack.entry.record);
     });
     const turn = { admitted, folded };
     turns.set(inputId, turn);
@@ -1555,6 +1602,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         await publishLogged(state, undefined, result.owed);
         return;
       }
+      // Everything on the log now is consumed below, before any admission.
+      consumed = recovered.version;
       state = replayApplied(recovered.state, recovered.replay, config.reduce);
       // Pending sources can owe new work; hand it out only after all sources are consumed.
       const surviving = [...recovered.owed];

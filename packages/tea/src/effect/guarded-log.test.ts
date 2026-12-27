@@ -39,6 +39,7 @@ type Work = ReturnType<typeof work>;
 type Model = readonly number[];
 type Msg =
   | { readonly _tag: "go"; readonly n: number }
+  | { readonly _tag: "pair" }
   | { readonly _tag: "step"; readonly value: number }
   | Settled<typeof work>;
 const go = (n: number): Msg => ({ _tag: "go", n });
@@ -50,8 +51,13 @@ const machine = defineMachine({
   init: (loaded) => [loaded ?? [], []],
   update: {
     go: (s, m) => [s, [work({ n: m.n })]],
+    pair: (s) => [s, [work({ n: 1 }), work({ n: 2 })]],
     step: (s, m) => [[...s, m.value], []],
-    work_ok: (s, m) => [[...s, m.value], []],
+    // 77 asks for one more.
+    work_ok: (s, m) => [
+      [...s, m.value],
+      m.value === 77 ? [work({ n: 7 })] : [],
+    ],
     work_err: (s) => [s, []],
   },
 });
@@ -686,7 +692,8 @@ describe.each(["promise", "effect"] as const)("%s engine", (engine) => {
       expect(calls.n).toBe(before);
     }
     held.at.owner = "A";
-    await live.dispatch(step(0), { id: "m1" });
+    // One id is known by its window alone, and one by the message the log still holds.
+    for (const id of ["m1", "m3"]) await live.dispatch(step(0), { id });
     await live.dispatch(step(4), { id: "m4" });
     expect(live.state()).toEqual([1, 2, 3, 4]);
     held.at.owner = "nobody";
@@ -729,6 +736,290 @@ describe.each(["promise", "effect"] as const)("%s engine", (engine) => {
         refuseNew ? [1] : [1, 9],
       );
     }
+  });
+
+  for (const kind of ["the store's view", "a store with no view"] as const)
+    it(`${kind}: a retried append whose reply was lost folds in order, whatever read is refused after it`, async () => {
+      for (const lost of [1, 2, 3]) {
+        const inner = memoryJournal({ fenced: true });
+        const at = { appends: 0, armed: false, refused: 0 };
+        const journal: FencedJournal = {
+          ...inner,
+          appendFenced: async (...args) => {
+            const ack = await inner.appendFenced(...args);
+            at.appends += 1;
+            // The birth, then an admission and a commit for each input.
+            if (at.appends !== 2 * lost) return ack;
+            at.armed = true;
+            return {
+              _tag: "journal_io",
+              operation: "append",
+              message: "the acknowledgement was lost",
+              uncertain: true,
+            };
+          },
+        };
+        // The lease is found gone after an operation that wrote nothing, once.
+        const guard: LogGuard = async (operation) => {
+          let before = at.appends;
+          const result = await operation().catch(() => {
+            before = Number.NaN;
+            return operation();
+          });
+          if (at.armed && at.appends === before) {
+            at.armed = false;
+            at.refused += 1;
+            throw new LeaseLost("a read");
+          }
+          return result;
+        };
+        const base = open(
+          journal,
+          kind === "the store's view" ? guard : undefined,
+        );
+        const store =
+          kind === "the store's view"
+            ? base
+            : {
+                ...withoutView(base),
+                readLog: () => guard(() => base.readLog()),
+                appendMessage: (m: Parameters<Store["appendMessage"]>[0]) =>
+                  guard(() => base.appendMessage(m)),
+              };
+        const live = await boot(store, async () => 9);
+        const failed: unknown[] = [];
+        for (const n of [1, 2, 3])
+          failed.push(
+            rootCause(
+              await failure(live.dispatch(step(n), { id: `input-${n}` })),
+            ),
+          );
+        expect(failed).toEqual([undefined, undefined, undefined]);
+        expect(live.state()).toEqual([1, 2, 3]);
+        await live.stop();
+        expect(await messages(inner)).toEqual([1, 2, 3].map(step));
+        expect(await logState(machine, open(inner))).toEqual([1, 2, 3]);
+      }
+    });
+
+  it("a refused commit after a retried append is a failed write: the writes end, and the next owner folds in order", async () => {
+    const inner = memoryJournal({ fenced: true });
+    const held = lease();
+    let appends = 0;
+    const journal: FencedJournal = {
+      ...inner,
+      appendFenced: async (...args) => {
+        const ack = await inner.appendFenced(...args);
+        appends += 1;
+        if (appends !== 2) return ack;
+        return {
+          _tag: "journal_io",
+          operation: "append",
+          message: "the acknowledgement was lost",
+          uncertain: true,
+        };
+      },
+    };
+    const live = await boot(
+      open(journal, (operation) =>
+        held.guard(async () => {
+          const before = appends;
+          const result = await operation().catch(operation);
+          if (appends === 2 && before === 1) held.at.owner = "B";
+          return result;
+        }),
+      ),
+      async () => 9,
+    );
+    for (const n of [1, 2]) {
+      expect(
+        rootCause(await failure(live.dispatch(step(n), { id: `m${n}` }))),
+      ).toBeInstanceOf(LeaseLost);
+      held.at.owner = "A";
+    }
+    await failure(live.stop());
+    expect(await messages(inner)).toEqual([step(1)]);
+    const next = await boot(open(inner), async () => 9);
+    await next.dispatch(step(2), { id: "m2" });
+    await next.stop();
+    expect(next.state()).toEqual([1, 2]);
+  });
+
+  /** Refuses the first guarded operation after the commit that follows `arm`. */
+  const refusedDelivery = async (cell: Cell) => {
+    const inner = memoryJournal({ fenced: true });
+    const { journal, calls } = counted(inner);
+    const held = lease();
+    const at = { armed: false, next: false };
+    const watched: FencedJournal = {
+      ...journal,
+      appendFenced: async (stream, records, expected) => {
+        const ack = await journal.appendFenced(stream, records, expected);
+        if (at.armed && records[0].includes('"_tag":"applied"')) {
+          at.armed = false;
+          at.next = true;
+        }
+        return ack;
+      },
+    };
+    const guard: LogGuard = async (operation) => {
+      if (at.next) held.at.owner = "nobody";
+      at.next = false;
+      return held.guard(operation);
+    };
+    const live = await boot(open(watched, guard), cell);
+    return { inner, calls, held, at, live };
+  };
+
+  it("work refused after its commit stays owed; a repeat runs it once, and a stale owner's does not", async () => {
+    const ran: number[] = [];
+    const { inner, calls, held, at, live } = await refusedDelivery(
+      async (cmd) => {
+        ran.push(cmd.n);
+        return cmd.n * 10;
+      },
+    );
+    at.armed = true;
+    const once = { id: "one" };
+    expect(rootCause(await failure(live.dispatch(go(1), once)))).toEqual(
+      new LeaseLost("nobody"),
+    );
+    const owing = async () =>
+      logLedger(await open(inner).readLog()).surviving().length;
+    expect([ran, await owing()]).toEqual([[], 1]);
+
+    const before = calls.n;
+    held.at.owner = "B";
+    expect(rootCause(await failure(live.dispatch(go(1), once)))).toEqual(
+      new LeaseLost("B"),
+    );
+    expect([ran, calls.n]).toEqual([[], before]);
+
+    held.at.owner = "A";
+    await live.dispatch(step(5), { id: "two" });
+    expect(live.state()).toEqual([5]);
+    // Two repeats together share one delivery.
+    await Promise.all([live.dispatch(go(1), once), live.dispatch(go(1), once)]);
+    await live.dispatch(go(1), once);
+    expect(ran).toEqual([1]);
+    expect(live.state()).toEqual([5, 10]);
+    expect(await owing()).toBe(0);
+    await live.stop();
+    expect(await logState(machine, open(inner))).toEqual([5, 10]);
+  });
+
+  it("an answer from outside, repeated, runs the work its refused read left owed", async () => {
+    const ran: number[] = [];
+    const { inner, held, at, live } = await refusedDelivery(async (cmd) => {
+      ran.push(cmd.n);
+      return cmd.n === 1 ? owed() : cmd.n * 10;
+    });
+    await live.dispatch(go(1));
+    const [left] = logLedger(await open(inner).readLog()).surviving();
+    if (left === undefined) throw new Error("nothing is owed");
+    const answer = () =>
+      live.dispatch(work.ok(left.effect, 77, 0), { answerTo: left.id });
+    at.armed = true;
+    expect(rootCause(await failure(answer()))).toBeInstanceOf(LeaseLost);
+    expect(ran).toEqual([1]);
+    held.at.owner = "A";
+    await answer();
+    await answer();
+    expect(ran).toEqual([1, 7]);
+    expect(live.state()).toEqual([77, 70]);
+    expect(logLedger(await open(inner).readLog()).surviving()).toEqual([]);
+    await live.stop();
+  });
+
+  it("a repeat hands out only the work that never started, and a wake does when nobody repeats", async () => {
+    for (const repeats of [true, false]) {
+      const inner = memoryJournal({ fenced: true });
+      const ran: number[] = [];
+      let appends = 0;
+      let armed = true;
+      const cell: Cell = async (cmd) => {
+        ran.push(cmd.n);
+        return cmd.n * 10;
+      };
+      const live = await boot(
+        open(
+          {
+            ...inner,
+            appendFenced: (...args) => {
+              appends += 1;
+              return inner.appendFenced(...args);
+            },
+          },
+          // Once the first Cmd has run, the next read, the second Cmd's, finds the lease gone.
+          async (operation) => {
+            const before = appends;
+            const result = await operation();
+            if (armed && ran.length === 1 && appends === before) {
+              armed = false;
+              throw new LeaseLost("nobody");
+            }
+            return result;
+          },
+        ),
+        cell,
+      );
+      const pair: Msg = { _tag: "pair" };
+      const first = await failure(live.dispatch(pair, { id: "p" }));
+      expect(rootCause(first)).toBeInstanceOf(LeaseLost);
+      await live.idle();
+      expect(ran).toEqual([1]);
+      expect(live.state()).toEqual([10]);
+      if (repeats) {
+        await live.dispatch(pair, { id: "p" });
+        await live.stop();
+      } else {
+        await live.stop();
+        const next = await boot(open(inner), cell);
+        await next.idle();
+        await next.stop();
+      }
+      expect(ran).toEqual([1, 2]);
+      expect(await logState(machine, open(inner))).toEqual([10, 20]);
+      expect(logLedger(await open(inner).readLog()).surviving()).toEqual([]);
+    }
+  });
+
+  it("a Cmd a cell was already handed is not handed out again, whether it left it owed or failed", async () => {
+    const ran: number[] = [];
+    let armed = true;
+    let appends = 0;
+    const inner = memoryJournal({ fenced: true });
+    const live = await boot(
+      open(
+        {
+          ...inner,
+          appendFenced: (...args) => {
+            appends += 1;
+            return inner.appendFenced(...args);
+          },
+        },
+        async (operation) => {
+          const before = appends;
+          const result = await operation();
+          if (armed && ran.length === 1 && appends === before) {
+            armed = false;
+            throw new LeaseLost("nobody");
+          }
+          return result;
+        },
+      ),
+      async (cmd) => {
+        ran.push(cmd.n);
+        if (cmd.n === 1) return owed();
+        throw new Error("the cell failed");
+      },
+    );
+    const again = () => failure(live.dispatch({ _tag: "pair" }, { id: "p" }));
+    expect(rootCause(await again())).toBeInstanceOf(LeaseLost);
+    for (let i = 0; i < 2; i++) expect(await again()).toBeUndefined();
+    expect(ran).toEqual([1, 2]);
+    expect(logLedger(await open(inner).readLog()).surviving()).toHaveLength(2);
+    await live.stop();
   });
 
   it("a caller's repeated id is shared by the owner and refused to a stale one", async () => {

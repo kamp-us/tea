@@ -138,7 +138,7 @@ async function drive(
 
 const three = [{ n: 1 }, { n: 2 }, { n: 3 }];
 
-// Without the view the engine folds `readLog()` to tell a won retry from a repeat (#1072).
+// The engine tells a won retry from a repeat by its log position, with or without the view (#1072).
 describe.each([
   { kind: "the store's view", view: true },
   { kind: "a custom store with no view", view: false },

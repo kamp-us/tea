@@ -81,12 +81,6 @@ export function storeSession<S, M, C>(
         () => tail.then(() => view.admitted(inputId)),
         "durable log could not be read",
       ),
-    // Behind every write already queued, so a source folded just before is already settled.
-    pending: (inputId: string) =>
-      refusing(
-        () => tail.then(() => view.pending(inputId)),
-        "durable log could not be read",
-      ),
     write,
     /** Admit a message. A refused repeat of one the log keeps wrote nothing, and fails alone. */
     append: (message: LogMessage<M>) =>
