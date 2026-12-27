@@ -168,7 +168,8 @@ export type Outcome<Ok, E> =
   | { readonly _tag: "Ok"; readonly value: Ok }
   | { readonly _tag: "Err"; readonly error: E };
 
-const owedBrand: unique symbol = Symbol("tea.owed");
+// Shared, so that a tool built by another installed copy hands work over too.
+const owedBrand: unique symbol = Symbol.for("@kampus/tea:owed") as never;
 
 /** A logged Cmd handed to an external owner without completing its delivery. */
 export type Owed = { readonly _tag: "Owed"; readonly [owedBrand]: true };
@@ -181,6 +182,15 @@ const owedReturn: Owed = Object.freeze({
 /** End this logged invocation without a Msg or automatic delivery confirmation. */
 export function owed(): Owed {
   return owedReturn;
+}
+
+/** Whether a handler returned what {@link owed} gives, from this copy of tea or another. */
+export function isOwed(returned: unknown): returned is Owed {
+  return (
+    typeof returned === "object" &&
+    returned !== null &&
+    (returned as Partial<Owed>)[owedBrand] === true
+  );
 }
 
 /**

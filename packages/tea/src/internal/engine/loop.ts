@@ -67,8 +67,8 @@ import {
   desiredSubs,
   detachWork,
   followUps,
+  isOwed,
   type Owed,
-  owed,
 } from "../../pure/core";
 import type {
   DispatchOptions,
@@ -1196,7 +1196,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         return undefined;
       },
     } satisfies Record<"Returned" | Owed["_tag"], () => unknown>;
-    return rows[returned === owed() ? "Owed" : "Returned"]();
+    return rows[isOwed(returned) ? "Owed" : "Returned"]();
   }
 
   // The innermost interpret step: call the Cmd's handler, if one is wired. A
@@ -1325,10 +1325,26 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         await confirm(id);
         continue;
       }
-      const recovery = recoveryOf(effect);
+      let recovery: ReturnType<typeof recoveryOf>;
+      try {
+        recovery = recoveryOf(effect);
+      } catch (error) {
+        const facts = undeclared({ id, effect }, error);
+        if (again) {
+          await leaveOwed(...facts);
+          continue;
+        }
+        // A handler's failure, whose drive would otherwise wait for an answer to it.
+        stand({ id, effect }, notice(...facts));
+        failedHandler(error);
+        throw error;
+      }
       const outcomes = logged?.outcomes(effect);
       const reading = again && recovery.choice?._tag === "receipt";
-      const kept = again ? await keptAnswers(id) : undefined;
+      const kept = again
+        ? await keptOrOwed({ id, effect }, recovery.key)
+        : undefined;
+      if (again && kept === undefined) continue;
       if (
         kept !== undefined &&
         !reading &&
@@ -1616,12 +1632,33 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       throw new RecoveryUndeclaredError([type]);
     }
     if (choice._tag === "repeat") return { choice };
-    const key: unknown = choice.key(cmd as never);
-    if (typeof key !== "string" || key === "")
-      throw new Error(
-        `@kampus/tea: recover's \`key\` for "${type}" gave no key, so the operation could not be looked up again. It was not sent`,
+    const refusal = (what: string, cause?: unknown) =>
+      new Error(
+        `@kampus/tea: recover's \`key\` for "${type}" ${what}, so the operation could not be looked up again. Nothing was sent on this attempt`,
+        cause === undefined ? undefined : { cause },
       );
+    let key: unknown;
+    try {
+      key = choice.key(cmd as never);
+    } catch (cause) {
+      throw refusal(`threw: ${describeError(cause)}`, cause);
+    }
+    if (typeof key !== "string" || key === "") throw refusal("gave no key");
     return { choice, key };
+  }
+
+  /** What to say of a delivery whose cell {@link recoveryOf} could not read. */
+  function undeclared(
+    delivery: { readonly id: DeliveryId; readonly effect: C },
+    error: unknown,
+  ): Parameters<typeof notice> {
+    return [
+      delivery,
+      undefined,
+      describeError(error),
+      "correct what its cell declares; the next restart reads it again",
+      (error as Partial<Error> | null)?.cause ?? error,
+    ];
   }
 
   // The operations this run knows are owed and is not working on. A drive that finds
@@ -1700,6 +1737,29 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     }
   }
 
+  /**
+   * {@link keptAnswers}, or `undefined` once an unreadable log is reported: without the
+   * first answer nothing can be compared with it, so the delivery stays owed.
+   */
+  async function keptOrOwed(
+    delivery: { readonly id: DeliveryId; readonly effect: C },
+    key: string | undefined,
+  ): Promise<KeptAnswers<M> | undefined> {
+    try {
+      return await keptAnswers(delivery.id);
+    } catch (error) {
+      if (session?.poisoned()) throw error;
+      unresolved(
+        delivery,
+        key,
+        "the answers the log keeps for it could not be read, so nothing was sent or settled",
+        "read this notice's cause; the next restart reads the log again",
+        error instanceof StoreRefusedError ? (error.cause ?? error) : error,
+      );
+      return undefined;
+    }
+  }
+
   const ASKS_AGAIN = "the next restart asks the receiver again";
 
   /**
@@ -1749,13 +1809,15 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   ): Promise<void> {
     const { id, effect } = delivery;
     if (!session || !(await session.owes(id)) || !canCompleteDelivery()) return;
+    const kept = await keptOrOwed(delivery, key);
+    if (kept === undefined) return;
     try {
       const minted =
         logged === undefined ? record : logged.recorded(effect, record);
       await admitRead(
         id,
         effect,
-        await keptAnswers(id),
+        kept,
         followUps<M>(minted),
         !Array.isArray(minted),
       );
@@ -1865,13 +1927,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     try {
       declared = recoveryOf(effect);
     } catch (cause) {
-      unresolved(
-        { id, effect },
-        undefined,
-        describeError(cause),
-        "correct what its cell declares; the next restart reads it again",
-        cause,
-      );
+      unresolved(...undeclared({ id, effect }, cause));
       return undefined;
     }
     const { choice, key } = declared;

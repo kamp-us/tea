@@ -296,7 +296,7 @@ export const programCell = <In, Out, Err>(
             const part = ++parts;
             const contract = contracts[tool];
             const input = canonical(contract.input, raw);
-            // `kept` can lose an answer a checkpoint has covered, so its
+            // `kept` finds only what was saved for this delivery, so its
             // `undefined` is no proof the work is undone. Ask the Model too.
             const kept = yield* answers.kept(part);
             const saved =

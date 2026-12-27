@@ -21,6 +21,7 @@ import type {
   JournalRead,
   JournalRefusal,
 } from "../journal";
+import { answeredBy, answerHistory } from "./durable-log/answer-history";
 import {
   type CheckpointMetadata,
   checkpointState,
@@ -276,7 +277,10 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   };
   const admittedAs = (id: string): Admission<M> | null => {
     const place = readModel.places.get(id);
-    return place === undefined ? null : admissionAt(place.admission);
+    return (
+      (place === undefined ? null : admissionAt(place.admission)) ??
+      history.find(id)
+    );
   };
   const sourceCommitAt = (seq: number | null): SourceCommit<S, M, C> | null => {
     const record = seq === null ? undefined : readModel.rows.get(seq)?.record;
@@ -444,13 +448,24 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     projection = emptyProjection();
     readModel = emptyModel();
     stored = emptyStored();
+    floor = { at: 0, high: 0 };
     checkpoints?.clear();
   };
   const trim = (
     through: number,
     keep: ReadonlySet<number>,
-    settled: StoredAnchor["settled"],
+    { settled, high }: StoredAnchor,
   ): void => {
+    history.dropped(
+      (function* () {
+        for (const { admission } of readModel.places.values()) {
+          const row = admissionAt(admission);
+          if (admission < through && row !== null) yield row;
+        }
+      })(),
+      through,
+    );
+    floor = { at: through, high };
     readModel.settled = new Map(settled.map(({ id, seq }) => [id, seq]));
     const gone = (seq: number) => seq < through && !keep.has(seq);
     for (const seq of readModel.rows.keys())
@@ -467,6 +482,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   };
   const install = (a: DecodedAnchor<M, C>, version: number): void => {
     projection = requireVerb(installAnchor<S, M, C>(a, version));
+    floor = { at: version + 1, high: a.high };
     readModel.appliedCount = a.applied;
     readModel.settled = new Map(a.settled.map(({ id, seq }) => [id, seq]));
     a.pending.forEach((admission, i) => {
@@ -509,6 +525,25 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     if (result._tag !== "read") edge(result);
     return result as JournalRead;
   };
+  /** The checkpoint this view starts at, or 0 for one that holds the log from its birth. */
+  let floor = { at: 0, high: 0 };
+  const history = answerHistory<M>({
+    journal,
+    read: (after, limit) =>
+      inspect(async () => {
+        const result = await journal.read(key, after, limit);
+        if (result._tag !== "read") return edge(result);
+        return result.entries;
+      }),
+    decode: (entry) => {
+      const { row } = requireValue(decodeFrame(entry.record, options));
+      if (row.record._tag !== "message" || row.seq !== entry.seq)
+        throw new Error(`The log's frame ${entry.seq} is out of order`);
+      return { seq: row.seq, record: row.record };
+    },
+    floor: () => floor,
+    owes: (id) => projection.owed.some((entry) => entry.id === id),
+  });
   const read = async (): Promise<void> => {
     if (loaded) return;
     try {
@@ -731,7 +766,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
         checkpointWanted = false;
         checkpointAt = newest;
         if (recovery === "anchored")
-          trim(newest, new Set(checkpoint.anchor.pending), stamped.settled);
+          trim(newest, new Set(checkpoint.anchor.pending), stamped);
       }
       return prepareResponse(written);
     } catch (error) {
@@ -743,16 +778,24 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   };
 
   // Keep these reads in the same serial slot as mutations, so preview and write share the index.
+  const reads = durableViewOf<S, M, C>((use) =>
+    serial(async () => {
+      await read();
+      return use({
+        projection,
+        admitted: (id) => admittedAs(id)?.record ?? null,
+      });
+    }),
+  );
   const view: DurableView<S, M, C> = {
-    ...durableViewOf<S, M, C>((use) =>
-      serial(async () => {
-        await read();
-        return use({
-          projection,
-          admitted: (id) => admittedAs(id)?.record ?? null,
-        });
-      }),
-    ),
+    ...reads,
+    admitted: async (inputId) => {
+      const held = await reads.admitted(inputId);
+      const delivery = held === null ? answeredBy(inputId) : undefined;
+      if (delivery === undefined || !history.lost(delivery)) return held;
+      await history.load(delivery);
+      return structuredClone(history.find(inputId)?.record ?? null);
+    },
     // Inspect in a fresh anchored view without invalidating the writer's fence.
     // The guard runs once, here, and in the writer's slot, so it never overlaps itself.
     retained: (msg) => {
@@ -813,6 +856,12 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       );
     },
     async appendMessage(message) {
+      // One answer to a delivery handed out again meets the first, however old that is.
+      const delivery = answeredBy(message.id);
+      if (delivery !== undefined && history.looked(delivery)) {
+        if (!loaded) await serial(read);
+        if (history.lost(delivery)) await history.load(delivery);
+      }
       return serial(() => mutate({ _tag: "append_message", message }));
     },
     async commitStep(step) {

@@ -800,7 +800,9 @@ returns nothing or `[]` says there is no result, and is done.
 The log may already keep an answer to the work, if the process stopped just after it was
 written. The first answer always stands. The two are compared whole, as your store's `message`
 schema keeps them: a longer list or one more field it keeps is another answer, and a field it
-drops is no difference. On `receipt` and `query`, one that contradicts it is not
+drops is no difference. Its age does not matter: for work older than the newest checkpoint, a
+wake reads two records for each checkpoint since the work was issued, and then the answer. If
+they cannot be read, nothing is sent and the work is reported as still owed. On `receipt` and `query`, one that contradicts it is not
 folded, and the work stays owed. On `repeat`, and after `cannot_land`, there is nothing to
 compare before the send, so the work is not sent over an answer its handler returned.
 

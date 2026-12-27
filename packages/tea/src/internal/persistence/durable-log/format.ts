@@ -56,7 +56,10 @@ export type DurableView<S, M, C> = {
   recoverCurrent?(): Promise<Recovery<S, M, C>>;
   owes(id: DeliveryId): Promise<boolean>;
   answer(id: DeliveryId, inputId: string): Promise<AnswerDecision<C>>;
-  /** The message the log keeps under this input id, inside the repeat window. */
+  /**
+   * The message the log keeps under this input id, inside the repeat window. An answer to a
+   * delivery still owed is found however old it is.
+   */
   admitted(inputId: string): Promise<LogMessage<M> | null>;
   /**
    * Run the store's guard over nothing. Only a guarded store has it: the engine calls it

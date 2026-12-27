@@ -64,7 +64,7 @@ import type {
   Sub,
   TimerSub,
 } from "../pure/core";
-import { applyCellOrIgnore, Outcome, type Owed, owed } from "../pure/core";
+import { applyCellOrIgnore, isOwed, Outcome, type Owed } from "../pure/core";
 import type {
   CtxArg,
   Runtime,
@@ -311,7 +311,7 @@ export function settleCellExit(
   const result = exit.value as Result.Result<unknown, unknown>;
   if (defined) {
     return Result.isSuccess(result)
-      ? result.success === owed()
+      ? isOwed(result.success)
         ? result.success
         : Outcome.ok(result.success)
       : Outcome.err(result.failure);

@@ -49,6 +49,8 @@ const STATE_BYTES = 16 * 1024;
 const RECORDS_PER_TRANSITION = 3;
 /** Records held, or read, for a log that has run any length: the tail since a checkpoint, plus slack. */
 const TAIL = RECORDS_PER_TRANSITION * EVERY + 10;
+/** Three owed jobs, one for every 50 ticks of two steps each, are this many checkpoints old at most. */
+const LINKS = Math.ceil((3 * 50 * 2) / EVERY);
 
 const work = Cmd.define("work", {
   input: z.object({}),
@@ -129,8 +131,9 @@ const machine = () =>
 function spied(inner: Journal) {
   const tally = { reads: 0, entries: 0, bytes: 0, appends: 0, logRecords: 0 };
   const journal: Journal = {
-    async read(stream, after) {
-      const result = await inner.read(stream, after);
+    ranged: inner.ranged,
+    async read(stream, after, limit) {
+      const result = await inner.read(stream, after, limit);
       tally.reads += 1;
       if (result._tag === "read")
         for (const entry of result.entries) {
@@ -272,11 +275,13 @@ describe.each(["memory", "file", "do"] as const)(
           }),
         );
         // A wake reads the newest record (it says where the checkpoint is), then the checkpoint and
-        // the records after it, and writes nothing.
-        expect(reader.tally.reads).toBe(3);
-        expect(reader.tally.entries).toBeLessThanOrEqual(2 + TAIL);
+        // the records after it, and writes nothing. Before a job is sent again its kept answer
+        // is looked for, two records for each checkpoint back to the one before the oldest job.
+        const back = 2 * (LINKS + 1);
+        expect(reader.tally.reads).toBeLessThanOrEqual(3 + LINKS + 1);
+        expect(reader.tally.entries).toBeLessThanOrEqual(2 + TAIL + back);
         expect(reader.tally.bytes).toBeLessThanOrEqual(
-          (2 + TAIL) * 2 * STATE_BYTES,
+          (2 + TAIL + back) * 2 * STATE_BYTES,
         );
         expect(reader.tally.appends).toBe(0);
         expect(cold.held().records).toBeLessThanOrEqual(TAIL);

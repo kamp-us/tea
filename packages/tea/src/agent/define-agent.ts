@@ -9,7 +9,7 @@
  * kernel `run`. Each hidden thing is a named helper below.
  */
 
-import { type Machine, owed, type Subscribe } from "../index";
+import type { Machine, Subscribe } from "../index";
 import { deadlines } from "../internal/call-slice";
 import {
   alreadyHandedOut,
@@ -24,7 +24,7 @@ import {
 import type { deadline } from "../internal/resilience/deadline";
 import { driveToDone, run } from "../promise";
 import { MsgType } from "../protocol";
-import { cmdEdgeOf, type Interpret } from "../pure/core";
+import { cmdEdgeOf, type Interpret, isOwed } from "../pure/core";
 import type { RetryPolicy } from "../retry-backoff";
 import {
   type BootingRuntime,
@@ -1308,7 +1308,7 @@ function withToolErrorHook<T extends AnyToolDef>(
   for (const [type, handler] of Object.entries(handlers)) {
     const hooked: Handler = async (cmd, ctx) => {
       const returned = await handler(cmd, ctx);
-      if (returned === owed()) return returned;
+      if (isOwed(returned)) return returned;
       // The cell returns an outcome (ADR 0021); minting it here only READS
       // it. The engine mints the returned outcome itself, once, for the fold.
       const msg = cmdEdgeOf(ctx)(cmd, returned);

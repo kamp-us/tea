@@ -369,12 +369,12 @@ describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
       [requested],
       [blank, drafts],
       partOnly,
-      snapshotEvery === 1 ? [] : owing,
+      owing,
     );
     expect(corrected).toEqual({ ...twice, calls: 3 });
-    // The part is gone only where a checkpoint has passed it.
-    const evicted = await recover("import_notes_once", [later], lost, partOnly);
-    expect(evicted.calls).toBe(snapshotEvery === 1 ? 2 : 1);
+    // A checkpoint past the part does not hide it.
+    const passed = await recover("import_notes_once", [later], lost, partOnly);
+    expect(passed.calls).toBe(1);
   });
 });
 

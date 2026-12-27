@@ -48,7 +48,10 @@ it names a place on this run's log, and the receiver has never heard of it.
   where nothing can be compared the work is not sent over it. A kept answer alone never confirms a
   delivery. The two are compared whole, in the form the store's own schema keeps, so a field the schema
   drops is no difference and one it keeps is. A store you wrote yourself does not say what it drops, so there any
-  added field is a difference. The comparison reads by id and never scans the log, so an answer a cell saved under a part
+  added field is a difference. A checkpoint drops the messages settled before it, so for a delivery older
+  than the newest one the store goes back along the checkpoints, whose lists of settled messages name its
+  answers, to the step that issued it. That is one small read a checkpoint, once a wake, and nothing new is written.
+  An answer that cannot be read back leaves the delivery owed and nothing is sent. The comparison reads by id and never scans the log, so an answer a cell saved under a part
   of its own is found under that part only.
 - **A refused message is not a failed write.** The store refuses a message before it writes, and the log
   is as it was. When that message is what a receiver gave back, it proves nothing, so the work stays owed
@@ -64,7 +67,7 @@ it names a place on this run's log, and the receiver has never heard of it.
 - **The first call keeps its meaning, but not without a key.** What a first call returns or throws
   settles it as before, and `owed()` from it is not reported. Its `key` is read before it is sent: a
   key that throws, is empty or is not a string fails that dispatch with nothing sent, because the
-  work could not be looked up later. On a wake the same fault is a notice with no key and the fault as
+  work could not be looked up later. A drive ends on that error at once. On a wake the same fault is a notice with no key and the fault as
   its `cause`, and independent work goes on.
 - **An agent declares it where it is known.** `recovery` on `tool()`; `modelRecovery` on
   `defineAgent` for the model call and the summary. A wrapper given to `.with` declares again

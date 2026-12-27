@@ -793,6 +793,161 @@ describe.each(
   });
 });
 
+const waysToRun = [undefined, 60_000].flatMap((deadlineMs) =>
+  [1, 2].map((toolConcurrency) => ({ deadlineMs, toolConcurrency })),
+);
+/** The names of what it ended with, before a deadline of a minute could. */
+const promptly = async <T>(ended: Promise<T>) => {
+  const from = Date.now();
+  const end = await ended;
+  expect(Date.now() - from).toBeLessThan(10_000);
+  return end;
+};
+
+describe.each(
+  waysToRun,
+)("a tool of another install, deadline $deadlineMs, $toolConcurrency at once", (limits) => {
+  const RECEIPT = { ...HOLD, _tag: "receipt" } as const;
+  const agentOf = (use: Sending, build = tool) =>
+    defineAgent({
+      model: asks(call("c1", "a")),
+      modelRecovery: REPEAT,
+      tools: [sendTool(use, RECEIPT, build)],
+      instructions: "",
+      ...limits,
+    });
+  const another = async (): Promise<{
+    build: typeof tool;
+    owed: typeof owed;
+  }> => {
+    vi.resetModules();
+    const [{ tool: build }, core] = await Promise.all([
+      import("./index"),
+      import("../index"),
+    ]);
+    expect(core.owed).not.toBe(owed);
+    return { build, owed: core.owed };
+  };
+
+  it("its own owed() ends the run at once on the call, by key, and either install then finishes it", async () => {
+    const theirs = await another();
+    for (const finish of [tool, theirs.build]) {
+      const journal = memoryJournal();
+      const reports: unknown[] = [];
+      const { waits, message } = await promptly(
+        wake(
+          agentOf(async () => theirs.owed(), theirs.build),
+          journal,
+          reports,
+        ),
+      );
+      expect(waits).toMatchObject({
+        operation: "send",
+        key: expect.stringMatching(/\/c1$/),
+        nextCheck: expect.stringContaining("answerTo"),
+      });
+      expect(message).toContain(waits?.key);
+      expect(reports).toEqual([]);
+      expect(await owes(journal)).toEqual([[expect.any(Number), "send"]]);
+      const found = agentOf(async () => Outcome.ok("sent"), finish);
+      expect(await wake(found, journal)).toMatchObject({ phase: "done" });
+      expect(await owes(journal)).toEqual([]);
+    }
+  });
+});
+
+it("an object that only looks like owed() is a broken contract, not work handed over", async () => {
+  const agent = defineAgent({
+    model: asks(call("c1", "a")),
+    modelRecovery: REPEAT,
+    tools: [
+      sendTool(
+        async () => ({ _tag: "Owed" }) as unknown as ReturnType<typeof owed>,
+        HOLD,
+      ),
+    ],
+    instructions: "",
+  });
+  await expect(wake(agent, memoryJournal())).rejects.toMatchObject({
+    _tag: "OutcomeContractError",
+  });
+});
+
+describe.each(
+  waysToRun,
+)("a tool whose key cannot be read, deadline $deadlineMs, $toolConcurrency at once", (limits) => {
+  const boom = new Error("no key table");
+  const unreadable: readonly {
+    readonly name: string;
+    readonly key: () => string;
+    readonly why: string;
+    readonly cause: unknown;
+  }[] = [
+    {
+      name: "throws",
+      key: () => {
+        throw boom;
+      },
+      why: "no key table",
+      cause: boom,
+    },
+    { name: "is empty", key: () => "", why: "gave no key", cause: undefined },
+  ];
+  const agentOf = (key: () => string, use: Sending) =>
+    defineAgent({
+      model: asks(call("c1", "a")),
+      modelRecovery: REPEAT,
+      tools: [sendTool(use, { ...HOLD, _tag: "receipt", key })],
+      instructions: "",
+      ...limits,
+    });
+  it.each(
+    unreadable,
+  )("a key that $name ends the first run at once with the operation and the cause, and a restart claims no more than it knows", async ({
+    key,
+    why,
+    cause,
+  }) => {
+    const journal = memoryJournal();
+    const use = vi.fn(async () => Outcome.ok("sent"));
+    const reports: unknown[] = [];
+    const ended = await promptly(
+      wake(agentOf(key, use), journal, reports).catch((e) => e),
+    );
+    expect(ended).toBeInstanceOf(Error);
+    expect(ended.message).toMatch(/"send"/);
+    expect(ended.message).toContain(why);
+    expect(ended.message).toContain("Nothing was sent on this attempt");
+    expect(ended.cause).toBe(cause);
+    expect(reports).toEqual([]);
+    expect(use).not.toHaveBeenCalled();
+    expect(await owes(journal)).toEqual([[expect.any(Number), "send"]]);
+
+    const { waits } = await promptly(wake(agentOf(key, use), journal, reports));
+    expect(waits).toMatchObject({
+      operation: "send",
+      key: undefined,
+      why: expect.stringContaining("on this attempt"),
+    });
+    if (cause !== undefined) expect(waits?.cause).toBe(cause);
+    expect(reports).toEqual([waits]);
+    expect(use).not.toHaveBeenCalled();
+    // The key corrected, the same call goes out once.
+    const good = agentOf(() => "k1", use);
+    expect(await wake(good, journal)).toMatchObject({ phase: "done" });
+    expect(use).toHaveBeenCalledTimes(1);
+    expect(await owes(journal)).toEqual([]);
+  });
+
+  it("a key that can be read changes nothing", async () => {
+    const journal = memoryJournal();
+    const use = vi.fn(async () => Outcome.ok("sent"));
+    const agent = agentOf(() => "k1", use);
+    expect(await wake(agent, journal)).toMatchObject({ phase: "done" });
+    expect(use).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("whose call an owed tool call is", () => {
   it("the same callId in a later turn is another call: the earlier one is confirmed, the later one is held", async () => {
     // Turn 1 asks c1 and is answered; turn 2 asks c1 again and dies with it out.

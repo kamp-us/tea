@@ -22,7 +22,7 @@ import {
   type StartBuild,
   startBuild,
 } from "../__fixtures__/build-desk";
-import { defineMachine, logLedger, Outcome, owed } from "../index";
+import { Cmd, defineMachine, logLedger, Outcome, owed } from "../index";
 import type { Journal } from "../internal/journal";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore, type LogGuard } from "../persistence";
@@ -944,6 +944,7 @@ describe.each([
 ] as const)("%s: a record for a hand-written Cmd", (engine) => {
   type Msg =
     | { readonly _tag: "go" }
+    | { readonly _tag: "next" }
     | {
         readonly _tag: "sent";
         readonly at: string;
@@ -958,15 +959,18 @@ describe.each([
     init: () => [{ at: [] }, []],
     update: {
       go: (s) => [s, [{ _tag: "post", note: "n1" }]],
+      next: (s) => [s, []],
       sent: (s, m) => [{ at: [...s.at, m.at] }, []],
     },
   });
-  const storeOf = (journal: Journal, guard?: LogGuard) =>
+  const storeOf = (journal: Journal, guard?: LogGuard, snapshotEvery = 100) =>
     eventSourcedStore(journal, {
       guard,
+      snapshotEvery,
       state: z.object({ at: z.array(z.string()) }),
       message: z.discriminatedUnion("_tag", [
         z.object({ _tag: z.literal("go") }),
+        z.object({ _tag: z.literal("next") }),
         z.object({
           _tag: z.literal("sent"),
           at: z.string(),
@@ -1375,6 +1379,337 @@ describe.each([
       });
   });
 
+  describe("a kept answer behind checkpoints", () => {
+    const sent = (...ids: Ids[]) =>
+      ({ _tag: "sent", at: `${ids}`, ids }) as const;
+    type Ask = "settled" | "cannot_land";
+    interface Live {
+      readonly next: (times: number) => Promise<void>;
+      readonly at: () => readonly string[];
+      readonly reports: unknown[];
+      readonly calls: () => number;
+      readonly stop: () => Promise<unknown>;
+    }
+    type Send = readonly [Msg, number?];
+    interface Plan {
+      readonly tag: "query" | "receipt" | "repeat";
+      readonly record: unknown;
+      /** What a `receipt` dispatches before it returns `record`. */
+      readonly sends?: readonly Send[];
+      readonly ask?: Ask;
+      readonly every?: number;
+      readonly guard?: LogGuard;
+    }
+    async function open(journal: Journal, plan: Plan): Promise<Live> {
+      const { tag, record, sends = [], ask = "settled" } = plan;
+      const reports: unknown[] = [];
+      let calls = 0;
+      const key = (cmd: Post) => cmd.note;
+      const choice = <A>(asks: A) =>
+        tag === "repeat"
+          ? { _tag: tag }
+          : tag === "receipt"
+            ? { _tag: tag, key }
+            : { _tag: tag, key, withinMs: 1_000, ask: asks };
+      const answer = { _tag: ask, answer: record } as never;
+      const options = {
+        store: storeOf(journal, plan.guard, plan.every),
+        onError: (error: unknown) => void reports.push(error),
+      };
+      if (engine === "promise") {
+        const live = await promise.run(machine, {
+          ...options,
+          interpret: {
+            post: promise.recover(
+              async (_cmd, _ctx, dispatch) => {
+                calls++;
+                for (const [msg, part] of sends)
+                  await (dispatch as (m: Msg, p?: number) => unknown)(
+                    msg,
+                    part,
+                  );
+                return record as Msg;
+              },
+              choice(async () => answer),
+            ),
+          },
+        }).ready;
+        await live.idle();
+        return {
+          next: async (times) => {
+            for (let i = 0; i < times; i++)
+              await live.dispatch({ _tag: "next" });
+          },
+          at: () => live.getState().at,
+          reports,
+          calls: () => calls,
+          stop: () => live.stop(),
+        };
+      }
+      const scope = Effect.runSync(Scope.make());
+      const live = await Effect.runPromise(
+        Effect.gen(function* () {
+          const booting = yield* effect.run(machine, {
+            ...options,
+            interpret: {
+              post: effect.recover(
+                (_cmd: Post, ctx?: unknown) =>
+                  Effect.gen(function* () {
+                    calls++;
+                    const answers = effect.Cmd.answers<Msg>(ctx);
+                    for (const [msg, part] of sends)
+                      yield* answers?.save(msg, part ?? 1) ?? Effect.void;
+                    return record as Msg;
+                  }),
+                choice(() => Effect.succeed(answer)),
+              ),
+            },
+          });
+          const live = yield* booting.ready;
+          yield* live.idle();
+          return live;
+        }).pipe(Scope.provide(scope)),
+      );
+      return {
+        next: async (times) => {
+          for (let i = 0; i < times; i++)
+            await Effect.runPromise(live.dispatch({ _tag: "next" }));
+        },
+        at: () => live.getState().at,
+        reports,
+        calls: () => calls,
+        stop: () => Effect.runPromise(live.stop()),
+      };
+    }
+    const once = async (journal: Journal, plan: Plan, next = 0) => {
+      const live = await open(journal, plan);
+      await live.next(next);
+      await live.stop();
+      return { at: live.at(), reports: live.reports, calls: live.calls() };
+    };
+    const seven = sent(7);
+    const both = sent(7, 8);
+    const pages = [1, 1000].flatMap((every) =>
+      [0, 1, 300].map((next) => ({ every, next })),
+    );
+    const another = {
+      operation: "post",
+      delivery: 1,
+      key: "n1",
+      why: expect.stringContaining("already keeps another"),
+    };
+
+    describe.each(pages)("a checkpoint every $every, $next Msgs on", ({
+      every,
+      next,
+    }) => {
+      it.each([
+        ["query", 0, both, undefined],
+        ["query", 1, both, undefined],
+        ["receipt", 0, both, undefined],
+        ["receipt", 1, both, undefined],
+        // Dispatched, under the part it was kept under and in its order.
+        ["receipt", "part 7", [], [[both, 7]]],
+        ...(engine === "promise"
+          ? [["receipt", 1, [], [[both]]] as const]
+          : []),
+      ] as const)("%s, kept as %s: another answer is not folded, on any wake", async (tag, number, record, sends) => {
+        const journal = await owing(seven, number);
+        const plan = { tag, record, sends: sends as readonly Send[], every };
+        for (const more of [next, next, 0]) {
+          const woken = await once(journal, plan, more);
+          expect(woken.at).toEqual(["7"]);
+          expect(woken.reports).toMatchObject([another]);
+          expect(await owes(journal)).toEqual([1]);
+        }
+      });
+
+      it.each([
+        ["query", 0, seven, undefined],
+        ["query", 1, [seven], undefined],
+        ["receipt", 0, seven, undefined],
+        ["receipt", "part 7", [], [[seven, 7]]],
+      ] as const)("%s, kept as %s: the same answer settles it, folded once", async (tag, number, record, sends) => {
+        const journal = await owing(seven, number);
+        // A first wake that could not tell, with other work behind it.
+        await once(
+          journal,
+          { tag: "query", record: 0, ask: "unknown" as Ask, every },
+          next,
+        );
+        const plan = { tag, record, sends: sends as readonly Send[], every };
+        const woken = await once(journal, plan);
+        expect(woken).toMatchObject({ at: ["7"], reports: [] });
+        expect(await owes(journal)).toEqual([]);
+      });
+
+      it.each([
+        "query",
+        "receipt",
+      ] as const)("%s: with none kept, the answer is folded; no result over a kept one is not", async (tag) => {
+        const none = await owing();
+        const wait = {
+          tag: "query",
+          record: 0,
+          ask: "unknown" as Ask,
+          every,
+        } as const;
+        await once(none, wait, next);
+        expect(await once(none, { tag, record: both, every })).toMatchObject({
+          at: ["7,8"],
+          reports: [],
+        });
+        expect(await owes(none)).toEqual([]);
+
+        const kept = await owing(seven);
+        await once(kept, wait, next);
+        const woken = await once(kept, { tag, record: [], every });
+        expect(woken).toMatchObject({ at: ["7"], reports: [another] });
+        expect(await owes(kept)).toEqual([1]);
+      });
+
+      it.each([
+        ["repeat", undefined],
+        ["query", "cannot_land"],
+      ] as const)("%s %s: a whole answer kept is not sent over", async (tag, ask) => {
+        const journal = await owing(seven);
+        const plan = { tag, ask, record: both, every } as const;
+        for (const more of [next, 0]) {
+          const woken = await once(journal, plan, more);
+          expect(woken).toMatchObject({ at: ["7"], calls: 0 });
+          expect(woken.reports).toMatchObject([{ operation: "post" }]);
+          expect(await owes(journal)).toEqual([1]);
+        }
+      });
+    });
+
+    /** Counts frames read, and can stop answering pages. */
+    const watched = (inner: Journal, ranged: boolean) => {
+      const tally = { reads: 0, entries: 0, failing: false };
+      const journal: Journal = {
+        ...inner,
+        ranged: ranged ? true : undefined,
+        read: async (stream, after, limit) => {
+          tally.reads++;
+          if (tally.failing && limit !== undefined)
+            return {
+              _tag: "journal_io",
+              operation: "read",
+              uncertain: false,
+              message: "disk gone",
+            };
+          const read = await inner.read(
+            stream,
+            after,
+            ranged ? limit : undefined,
+          );
+          if (read._tag === "read") tally.entries += read.entries.length;
+          return read;
+        },
+      };
+      return { journal, tally };
+    };
+
+    it("history that cannot be read sends nothing and leaves that delivery alone owed, by key", async () => {
+      for (const tag of ["query", "receipt", "repeat"] as const) {
+        const journal = await owing(seven);
+        await once(journal, { tag, record: both, every: 1 }, 5);
+        const broken = watched(journal, true);
+        broken.tally.failing = true;
+        const live = await open(broken.journal, {
+          tag,
+          record: both,
+          every: 1,
+        });
+        expect(live.calls()).toBe(0);
+        expect(live.reports).toMatchObject([
+          {
+            _tag: "UnresolvedDeliveryNotice",
+            delivery: 1,
+            key: tag === "repeat" ? undefined : "n1",
+            cause: expect.objectContaining({ message: "disk gone" }),
+          },
+        ]);
+        await live.next(1);
+        await live.stop();
+        expect(live.at()).toEqual(["7"]);
+        expect(await owes(journal)).toEqual([1]);
+      }
+    });
+
+    it("the answers are looked for once, from the checkpoints back to the delivery's own", async () => {
+      const progress = Array.from({ length: 20 }, (_, i) => sent(i));
+      for (const ranged of [true, false]) {
+        const journal = memoryJournal();
+        // A long life before the delivery is issued, and one after it.
+        const early = await open(journal, { tag: "repeat", record: [] });
+        await early.next(400);
+        await early.stop();
+        const lost = await promise.run(machine, {
+          store: storeOf(journal),
+          onError: () => {},
+          interpret: {
+            post: promise.recover(
+              async (_cmd, _ctx, dispatch) => {
+                for (const msg of progress) await dispatch?.(msg);
+                throw new Error("reset");
+              },
+              { _tag: "repeat" },
+            ),
+          },
+        }).ready;
+        await expect(lost.dispatch({ _tag: "go" })).rejects.toThrow("reset");
+        for (let i = 0; i < 400; i++) await lost.dispatch({ _tag: "next" });
+        await lost.stop();
+        const { journal: counting, tally } = watched(journal, ranged);
+        const boot = await open(counting, {
+          tag: "query",
+          record: 0,
+          ask: "unknown" as Ask,
+        });
+        await boot.stop();
+        const base = { ...tally };
+        tally.reads = tally.entries = 0;
+        const woken = await once(counting, { tag: "query", record: progress });
+        expect(woken.reports).toEqual([]);
+        expect(woken.at).toHaveLength(20);
+        expect(await owes(journal)).toEqual([]);
+        // Five checkpoints, two frames each, then the twenty answers' own stretch.
+        expect(tally.reads - base.reads).toBeLessThanOrEqual(5 + 12);
+        if (ranged)
+          expect(tally.entries - base.entries).toBeLessThanOrEqual(10 + 48);
+        else expect(tally.entries - base.entries).toBeLessThan(4_000);
+      }
+    });
+
+    it("each page of history is one guarded operation, and none enters another", async () => {
+      const journal = await owing(seven);
+      await once(journal, { tag: "query", record: both, every: 1 }, 20);
+      const { journal: counting, tally } = watched(journal, true);
+      let inside = 0;
+      const perCall: number[] = [];
+      const guard: LogGuard = async (operation) => {
+        expect(++inside).toBe(1);
+        const before = tally.reads;
+        try {
+          return await operation();
+        } finally {
+          perCall.push(tally.reads - before);
+          inside--;
+        }
+      };
+      const woken = await once(
+        counting,
+        { tag: "query", record: both, every: 1, guard },
+        3,
+      );
+      expect(woken).toMatchObject({ at: ["7"], reports: [another] });
+      // The boot's own read is the largest, as it was.
+      expect(Math.max(...perCall.slice(1))).toBeLessThanOrEqual(1);
+      expect(perCall[0]).toBeLessThanOrEqual(3);
+    });
+  });
+
   describe("all of the answer is compared", () => {
     const sent = (...ids: Ids[]) =>
       ({ _tag: "sent", at: "noon", ids }) as const;
@@ -1573,6 +1908,138 @@ it.each([
   expect(reports).toHaveLength(1);
   expect(reports[0]).toBeInstanceOf(promise.UnresolvedDeliveryNotice);
   expect((reports[0] as Error).cause).toBe(down);
+});
+
+it.each([
+  { _tag: "repeat" },
+  { _tag: "receipt", key: () => "k" },
+  {
+    _tag: "query",
+    key: () => "k",
+    withinMs: 1_000,
+    ask: () => Effect.succeed({ _tag: "cannot_land" } as const),
+  },
+] as const)("effect: a defined Cmd called again ($_tag) that gives another install's owed() stays owed, and is reported", async (choice) => {
+  vi.resetModules();
+  const other = await import("../index");
+  const build = Cmd.define("build", {
+    input: z.object({}),
+    ok: z.string(),
+    err: [],
+  });
+  const machine = defineMachine({
+    types: { model: {} as string[], msg: {} as { _tag: "go" } },
+    cmds: [build],
+    init: () => [[], []],
+    update: {
+      go: (s) => [s, [build({})]],
+      build_ok: (s, m) => [[...s, m.value], []],
+      build_err: (s, m) => [[...s, m.error._tag], []],
+    },
+  });
+  const journal = memoryJournal();
+  const activation = (give: () => unknown, go: boolean) => {
+    const store = eventSourcedStore(journal, {
+      state: z.array(z.string()),
+      message: z.any(),
+      command: z.any(),
+    });
+    const reports: unknown[] = [];
+    return Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const booting = yield* effect.run(machine, {
+            store,
+            onError: (error) => void reports.push(error),
+            interpret: {
+              build: effect.recover(
+                () => Effect.succeed(give() as string),
+                choice,
+              ),
+            },
+          });
+          const live = yield* booting.ready;
+          if (go) yield* live.dispatch({ _tag: "go" });
+          yield* live.idle();
+          return { state: live.getState(), reports };
+        }),
+      ),
+    );
+  };
+  expect(await activation(owed, true)).toEqual({ state: [], reports: [] });
+  const again = await activation(other.owed, false);
+  expect(again.state).toEqual([]);
+  expect(again.reports).toMatchObject([
+    {
+      operation: "build",
+      delivery: 1,
+      why: expect.stringContaining("owed()"),
+    },
+  ]);
+  expect(await activation(() => "b1", false)).toEqual({
+    state: ["b1"],
+    reports: [],
+  });
+});
+
+it("effect: owed() of another install hands the work over, from a defined Cmd and a hand-written one", async () => {
+  vi.resetModules();
+  const other = await import("../index");
+  expect(other.owed).not.toBe(owed);
+  const sending = Cmd.define("sending", {
+    input: z.object({}),
+    ok: z.string(),
+    err: [],
+  });
+  const defined = defineMachine({
+    types: { model: {} as number, msg: {} as { _tag: "go" } },
+    cmds: [sending],
+    init: () => [0, []],
+    update: {
+      go: (s) => [s + 1, [sending({})]],
+      sending_ok: (s) => [s, []],
+      sending_err: (s) => [s, []],
+    },
+  });
+  const byHand = defineMachine({
+    types: {
+      model: {} as number,
+      msg: {} as { _tag: "go" },
+      cmd: {} as { readonly _tag: "sending" },
+    },
+    init: () => [0, []],
+    update: { go: (s) => [s + 1, [{ _tag: "sending" }]] },
+  });
+  for (const machine of [defined, byHand]) {
+    const journal = memoryJournal();
+    const store = eventSourcedStore(journal, {
+      state: z.number(),
+      message: z.any(),
+      command: z.any(),
+    });
+    const reports: unknown[] = [];
+    await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const booting = yield* effect.run(machine as typeof byHand, {
+            store,
+            onError: (error) => void reports.push(error),
+            interpret: {
+              sending: effect.recover(
+                () => Effect.sync(() => other.owed() as never),
+                { _tag: "receipt", key: () => "k" },
+              ),
+            },
+          });
+          const live = yield* booting.ready;
+          yield* live.dispatch({ _tag: "go" });
+          yield* live.idle();
+        }),
+      ),
+    );
+    expect(reports).toEqual([]);
+    expect(logLedger(await store.readLog()).surviving()).toHaveLength(1);
+  }
 });
 
 describe("the receiver", () => {

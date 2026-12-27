@@ -4,10 +4,9 @@
  * the agent core, which is the only caller.
  */
 
-import { owed } from "../index";
 import { carryRecovery } from "../internal/engine/recovery";
 import { oweHandler } from "../internal/engine/store-session";
-import { cmdEdgeOf, detachWorkOf } from "../pure/core";
+import { cmdEdgeOf, detachWorkOf, isOwed } from "../pure/core";
 import type { AnyToolDef, ToolRouter } from "./tool";
 
 /** One interpret cell, erased of its per-tool narrowing. */
@@ -75,7 +74,7 @@ export function fanOutInterpret<T extends AnyToolDef>(
       // are still pending.
       const settled = work.then(async (follow) => {
         await prior;
-        if (follow === owed()) return oweHandler(ctx);
+        if (isOwed(follow)) return oweHandler(ctx);
         const msg = edge(cmd, follow);
         if (msg === undefined || msg === null) return;
         dispatch?.(msg as never);

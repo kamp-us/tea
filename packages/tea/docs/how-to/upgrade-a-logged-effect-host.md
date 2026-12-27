@@ -79,14 +79,14 @@ A handler has two places to look, and they answer different questions:
 
 | Read | What it answers |
 | --- | --- |
-| `Cmd.answers(ctx).kept(part)` | Is there an answer under this `part`, for this delivery, among the records this run still holds? |
+| `Cmd.answers(ctx).kept(part)` | Is there an answer under this `part`, for this delivery, on the log? |
 | `logState(host, store)` | What is the Model now, by a fresh read of the log? |
 
-**`undefined` from `kept` does not mean the work is undone.** Once a checkpoint
-covers an answer, `kept` can lose it, though the Model holds it. With
-`snapshotEvery: 1`, a host stopped after both answers are saved opens again to
-find only the second. With the default of 100 it takes a longer log, so a host
-that trusts `kept` alone passes its tests and then charges somebody twice.
+**`undefined` from `kept` does not mean the work is undone.** It finds an answer to
+work still owed however many checkpoints ago it was saved, but only one saved for
+this delivery. The Model also holds what an earlier delivery of the same request
+did. Up to 0.44 a checkpoint could hide an answer from `kept` too, so a host that
+trusted `kept` alone passed its tests and then charged somebody twice.
 
 So keep each answer in the Model, with the tool and the input it answers, and
 look in both.
@@ -170,7 +170,7 @@ export const programCell = <In, Out, Err>(
             const part = ++parts;
             const contract = contracts[tool];
             const input = canonical(contract.input, raw);
-            // `kept` can lose an answer a checkpoint has covered, so its
+            // `kept` finds only what was saved for this delivery, so its
             // `undefined` is no proof the work is undone. Ask the Model too.
             const kept = yield* answers.kept(part);
             const saved =
