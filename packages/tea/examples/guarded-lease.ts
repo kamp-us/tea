@@ -6,20 +6,28 @@ import { z } from "zod";
 import { downloader, type Msg, type State } from "./downloader";
 
 // #region guard
-/** Your lease: who may drive this run now. tea never reads it. */
+/** Your lease: the one activation that may drive this run now. tea never reads it. */
 export interface Lease {
+  /** Make `token` the holder, in place of any other. */
+  take(token: string): Promise<void>;
   holder(): Promise<string>;
 }
 
 export class LeaseLost extends Error {}
 
-export const heldBy =
-  (lease: Lease, me: string): LogGuard =>
-  async (operation) => {
+/** `token` names one activation and is never used again. */
+export const heldBy = (lease: Lease, token: string): LogGuard => {
+  const check = async () => {
     const holder = await lease.holder();
-    if (holder !== me) throw new LeaseLost(`${holder} drives this run now`);
-    return operation();
+    if (holder !== token) throw new LeaseLost(`${holder} drives this run now`);
   };
+  return async (operation) => {
+    await check();
+    const result = await operation();
+    await check(); // the lease may have moved while the operation ran
+    return result;
+  };
+};
 // #endregion guard
 
 const schemas = {
@@ -40,10 +48,13 @@ const schemas = {
 };
 
 // #region open
-export function openDownload(dir: string, lease: Lease, me: string) {
+/** One activation: it takes the lease under a token of its own, then opens its own store. */
+export async function openDownload(dir: string, lease: Lease) {
+  const token = crypto.randomUUID();
+  await lease.take(token);
   const store: LoggedStore<State, Msg, never> = eventSourcedStore(
     fileJournal(dir, { fenced: true }),
-    { ...schemas, fenced: true, guard: heldBy(lease, me) },
+    { ...schemas, fenced: true, guard: heldBy(lease, token) },
   );
   return {
     boot: () =>

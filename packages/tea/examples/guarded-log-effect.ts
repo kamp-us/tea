@@ -6,7 +6,7 @@
  * reads from the journal, then lets another host take the run over.
  */
 import assert from "node:assert/strict";
-import { type LoggedStore, logState } from "@kampus/tea";
+import { type LoggedStore, logState, StoreConflictError } from "@kampus/tea";
 import { Cmd, type EffectRun, Machine, run } from "@kampus/tea/effect";
 import { memoryJournal } from "@kampus/tea/mem";
 import {
@@ -59,14 +59,22 @@ const schemas = {
   command: tagged<Command>(),
 };
 
-/** The host's ownership rule. tea knows nothing of it. */
+/**
+ * The host's ownership rule; tea knows nothing of it. `token` names one activation and is never
+ * used again. It is not a user, a process or a worker's name: see `takeover` for what those do.
+ */
 class LeaseLost extends Error {}
-const leaseGuard =
-  (lease: { owner: string }, me: string): LogGuard =>
-  async (operation) => {
-    if (lease.owner !== me) throw new LeaseLost(`${lease.owner} owns the run`);
-    return operation();
+const leaseGuard = (lease: { owner: string }, token: string): LogGuard => {
+  const check = () => {
+    if (lease.owner !== token) throw new LeaseLost(`${lease.owner} owns it`);
   };
+  return async (operation) => {
+    check();
+    const result = await operation();
+    check();
+    return result;
+  };
+};
 
 function counted(inner: FencedJournal) {
   const seen = { calls: 0, fromZero: 0, entries: 0 };
@@ -145,7 +153,7 @@ const drive = <A>(
 
 async function cost(kind: Kind, inputs: number) {
   const { journal, seen } = counted(memoryJournal({ fenced: true }));
-  const guard = leaseGuard({ owner: "A" }, "A");
+  const guard = leaseGuard({ owner: "A-1" }, "A-1");
   const phases: Record<string, { fromZero: number; entries: number }> = {};
   let before = { ...seen };
   const phase = (name: string) => {
@@ -217,10 +225,17 @@ for (const inputs of [32, 128]) {
     console.log(`${inputs} inputs, ${kind}: ${JSON.stringify(phases)}`);
 }
 
-/** A holds a warm run, B takes it over and finishes it, then A's cell goes on. */
-async function takeover(kind: Kind, probe: "kept" | "duplicate" | "new") {
+/**
+ * A holds a warm run, B takes it over and finishes it, `last` holds the lease, and A's old cell
+ * goes on. `last` is B itself unless a later activation took the lease back from it.
+ */
+async function takeover(
+  kind: Kind,
+  probe: "kept" | "duplicate" | "new",
+  { a, b, last = b }: { a: string; b: string; last?: string },
+) {
   const shared = memoryJournal({ fenced: true });
-  const lease = { owner: "A" };
+  const lease = { owner: a };
   const { journal, seen } = counted(shared);
   let passed = false;
   let atTakeover = 0;
@@ -232,13 +247,14 @@ async function takeover(kind: Kind, probe: "kept" | "duplicate" | "new") {
       assert.ok(answers);
       yield* answers.save(Step.make({ value: 1 }), 1);
       yield* Effect.promise(async () => {
-        lease.owner = "B";
+        lease.owner = b;
         await drive(
-          open("guarded", shared, leaseGuard(lease, "B")),
+          open("guarded", shared, leaseGuard(lease, b)),
           finish,
           (live) => live.dispatch(Go.make({ n: 2 })),
         );
       });
+      lease.owner = last;
       atTakeover = seen.calls;
       if (probe === "kept") yield* answers.kept(1);
       else
@@ -250,7 +266,7 @@ async function takeover(kind: Kind, probe: "kept" | "duplicate" | "new") {
       return 9;
     });
   await drive(
-    open(kind, journal, leaseGuard(lease, "A")),
+    open(kind, journal, leaseGuard(lease, a)),
     work,
     (live) => Effect.exit(live.dispatch(Go.make({ n: 1 }), { id: "one" })),
     (error) => heard.push(error),
@@ -265,7 +281,7 @@ async function takeover(kind: Kind, probe: "kept" | "duplicate" | "new") {
     let cause = error;
     while (
       cause instanceof Error &&
-      !(cause instanceof LeaseLost) &&
+      !(cause instanceof LeaseLost || cause instanceof StoreConflictError) &&
       cause.cause !== undefined
     )
       cause = cause.cause;
@@ -275,14 +291,44 @@ async function takeover(kind: Kind, probe: "kept" | "duplicate" | "new") {
     passed,
     journalCalls: seen.calls - atTakeover,
     refused: causes.some((cause) => cause instanceof LeaseLost),
+    fenced: causes.some((cause) => cause instanceof StoreConflictError),
   };
 }
 
+const refusedByGuard = {
+  passed: false,
+  journalCalls: 0,
+  refused: true,
+  fenced: false,
+};
 for (const probe of ["kept", "duplicate", "new"] as const) {
-  const guarded = await takeover("guarded", probe);
-  assert.deepEqual(guarded, { passed: false, journalCalls: 0, refused: true });
-  console.log(`B owns the run: A's ${probe} is refused with the host's error`);
+  const tokens = { a: "A-1", b: "B-1" };
+  assert.deepEqual(await takeover("guarded", probe, tokens), refusedByGuard);
+  // Worker A comes back as a new activation: its first activation is still refused.
+  assert.deepEqual(
+    await takeover("guarded", probe, { ...tokens, last: "A-2" }),
+    refusedByGuard,
+  );
+  console.log(`unique tokens: A's stale ${probe} is refused by the guard`);
+
+  // The mistake: worker A comes back under the label its first activation holds, so the
+  // guard takes the stale activation for the new one. Memory still answers it. Only an
+  // append is refused, by the fence, which compares the journal's head and knows no lease.
+  const reused = await takeover("guarded", probe, {
+    a: "A",
+    b: "B",
+    last: "A",
+  });
+  assert.equal(reused.refused, false);
+  assert.equal(reused.passed, probe !== "new");
+  assert.equal(reused.fenced, true);
+  console.log(
+    `reused label: A's stale ${probe} ${reused.passed ? "passes the guard" : "is stopped only by the fence"}`,
+  );
 }
 // The gap a wrapper leaves: the view answers from memory and neither guard hears of it.
-assert.equal((await takeover("spread", "kept")).passed, true);
+assert.equal(
+  (await takeover("spread", "kept", { a: "A-1", b: "B-1" })).passed,
+  true,
+);
 console.log("spread wrapper: A's kept(1) still answers after the takeover");

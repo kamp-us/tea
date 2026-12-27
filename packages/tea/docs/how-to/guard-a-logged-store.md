@@ -10,32 +10,54 @@ the store it returns. You need a logged run first: see
 ## 1. Write the guard
 
 A [`LogGuard`](../reference/persistence.md#LogGuard) is given one store operation. Check
-what you own, then call it and return its result:
+what you own, call it, check again, and return its result:
 
 ```ts
-/** Your lease: who may drive this run now. tea never reads it. */
+/** Your lease: the one activation that may drive this run now. tea never reads it. */
 export interface Lease {
+  /** Make `token` the holder, in place of any other. */
+  take(token: string): Promise<void>;
   holder(): Promise<string>;
 }
 
 export class LeaseLost extends Error {}
 
-export const heldBy =
-  (lease: Lease, me: string): LogGuard =>
-  async (operation) => {
+/** `token` names one activation and is never used again. */
+export const heldBy = (lease: Lease, token: string): LogGuard => {
+  const check = async () => {
     const holder = await lease.holder();
-    if (holder !== me) throw new LeaseLost(`${holder} drives this run now`);
-    return operation();
+    if (holder !== token) throw new LeaseLost(`${holder} drives this run now`);
   };
+  return async (operation) => {
+    await check();
+    const result = await operation();
+    await check(); // the lease may have moved while the operation ran
+    return result;
+  };
+};
 ```
 
-## 2. Pass it beside the fence
+**The token names one activation, and is never used again.** Do not use a user, a process
+name or a worker's label. If worker A loses the run to B and later takes it back under the
+same label, A's first activation holds that label too. The guard cannot tell the two
+apart, and the old activation's `kept` reads and repeated saves are answered from its old
+memory.
+
+**The second check is for authority that can change while an operation runs.** Its refusal
+keeps a result read under a lost lease from being returned. It cannot undo a write: an
+append that landed stays in the log, and the run's next owner applies it. Leave the check
+out only if the lease cannot move during an operation.
+
+## 2. Take the lease with a new token, and keep the fence
 
 ```ts
-export function openDownload(dir: string, lease: Lease, me: string) {
+/** One activation: it takes the lease under a token of its own, then opens its own store. */
+export async function openDownload(dir: string, lease: Lease) {
+  const token = crypto.randomUUID();
+  await lease.take(token);
   const store: LoggedStore<State, Msg, never> = eventSourcedStore(
     fileJournal(dir, { fenced: true }),
-    { ...schemas, fenced: true, guard: heldBy(lease, me) },
+    { ...schemas, fenced: true, guard: heldBy(lease, token) },
   );
   return {
     boot: () =>
@@ -49,9 +71,11 @@ export function openDownload(dir: string, lease: Lease, me: string) {
 }
 ```
 
-The guard decides who should drive the run. The fence still decides who may write: a
-lease can move between your check and the append, and the fenced append then refuses the
-older writer with `StoreConflictError`. Keep both.
+Keep `fenced: true`; the guard and the fence see different things. The fence compares the
+journal's head at an append, so it refuses a writer when another host has written, with
+`StoreConflictError`. It does not notice a lease that changed hands with nothing written
+yet, and it does not see a read from memory at all. The guard sees the lease, and a lease
+can still move between your check and the append.
 
 ## What the guard covers
 
@@ -69,15 +93,16 @@ It runs once for each operation, whatever answers it:
 An error the guard throws before it calls `operation` does no storage work. A direct
 store call rejects with that same error, and the engine's error carries it as its
 `cause`. A refused write ends the activation's writes, as any failed write does: stop the
-run and boot again when you own it.
+run, and to drive it again open a new store under a new token.
 
 One store's operations run one at a time, so a lock that cannot be taken twice is safe.
-Do not call the store from its own guard: it would wait for itself. The guard may call
-`operation` again after it fails, to retry a write that landed but whose reply was lost;
-the store reads the log again and does not write the message twice. Check that you still own the run before each retry: a
-`StoreConflictError` can mean another host took it over, and the retry reads the new head
-and would write over that host's fence. Once the guard has
-settled, `operation` refuses, and an operation still running holds the next one back.
+Do not call the guarded store from its own guard, not even to read: it would wait for
+itself. The guard may call `operation` again after it fails, to retry a write that landed
+but whose reply was lost; the store reads the log again and does not write the message
+twice. Check the token again before each retry: a `StoreConflictError` can mean another
+host took the run over, and the retry reads the new head and would write past that host.
+Once the guard has settled, `operation` refuses, and an operation still running holds the
+next one back.
 
 ## The slow path: wrapping the store
 
