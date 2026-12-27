@@ -19,6 +19,7 @@
 // without it.
 import { execFileSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -212,6 +213,42 @@ writeFileSync(
   ].join("\n"),
 );
 run("node", [otelProbe], project);
+
+// ── 5. With `effect` installed, the import example runs from the packed install. ──
+// The example asserts its own results, so a failed one exits non-zero here.
+const manifest = JSON.parse(packedManifest);
+const effectProject = join(work, "effect-consumer");
+mkdirSync(effectProject);
+writeFileSync(
+  join(effectProject, "package.json"),
+  `${JSON.stringify({ name: "tea-effect-consumer", private: true, type: "module" }, null, 2)}\n`,
+);
+run(
+  "npm",
+  [
+    "install",
+    "--no-audit",
+    "--no-fund",
+    join(work, tarball),
+    `effect@${manifest.peerDependencies.effect}`,
+    `zod@${manifest.devDependencies.zod}`,
+  ],
+  effectProject,
+);
+copyFileSync(
+  join(pkgDir, "examples/import-receipt.ts"),
+  join(effectProject, "import-receipt.ts"),
+);
+process.stdout.write(
+  run(
+    "node",
+    ["--experimental-strip-types", "import-receipt.ts"],
+    effectProject,
+  ),
+);
+console.log(
+  "verify-optional-peer-install: examples/import-receipt.ts runs from the packed install",
+);
 
 console.log(
   "verify-optional-peer-install: @kampus/tea/node and /agent import with no `ws` or `@opentelemetry/api` installed; ., /promise, and /testing with no `effect`; /otel imports once `@opentelemetry/api` is",
