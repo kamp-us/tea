@@ -95,8 +95,9 @@ window. That still holds for the store's rows, indexes and stored forms. Beside 
 
 Cleanup happens when a checkpoint is acknowledged, not when a delivery is confirmed. It drops the answers of
 work no longer owed, and all the links if no delivery is followed then. The checkpoint cadence sets no limit on
-this data. It is not written to the log, and a wake starts without it. The rest of 0046 stands: what a
-checkpoint holds, the tail a wake replays and the full read that each `readLog()` makes.
+this data. The log already holds the answers. A fresh store starts without the in-memory copies and links and
+rebuilds them as needed. The rest of 0046 stands: what a checkpoint holds, the tail a wake replays and the
+full read that each `readLog()` makes.
 
 ## What was refused
 
