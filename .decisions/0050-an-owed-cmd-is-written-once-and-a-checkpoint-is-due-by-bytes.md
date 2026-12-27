@@ -83,7 +83,9 @@ logged, as it refuses an `update` that is not pure.
 An agent's brain call is the one def that uses it. It keeps the Cmd as `settledCmd` already
 shaped the settle Msg's copy, with `input.payload` null. `restore` rebuilds the payload when
 `payload` is null and the State's `awaitedId`, the identity the machine drops stale answers by,
-is the id the Cmd carries. A whole Cmd, with a payload, is handed out as written.
+is the id the Cmd carries. A whole Cmd, with a payload, is handed out as written. **The whole-Cmd
+claim is amended for both of an agent's model calls, the brain call and the summary, on
+2026-12-27** ([Amendments](#amendments)): each is handed out only while the State awaits it.
 
 **Is the payload derivable from State for every agent Cmd?** For the brain call, yes while the
 State awaits it: `fireBrainCall` writes the call's identity into `resilience` and nothing in the
@@ -96,7 +98,8 @@ call again and threw its answer away. The compaction call, `compact_run`, is not
 Cmd: it is a plain Cmd whose settle Msgs, `compact_ok` and `compact_err`, carry no Cmd, and
 defining it would rename them in every log. It is written whole, once per summarize attempt, and
 attempts are capped by `maxConsecutiveFailures`, so it adds one transcript per fold and not one
-per turn. Moving it onto a def is a log break for a separate decision.
+per turn. Moving it onto a def is a log break for a separate decision. A wake checks it against
+`awaitedId` too since 2026-12-27 ([Amendments](#amendments)), with its Cmd and its Msgs unchanged.
 
 ### A checkpoint is also due by bytes
 
@@ -167,8 +170,9 @@ handler `{"id":"a","prompt":null,"_tag":"ask"}`.
 ## Consequences
 
 - A log written by 0.42 reads and runs unchanged: its Cmds carry their prompts and are handed
-  out as written. A log written after this change refuses to open on 0.42 once a def has kept a
-  Cmd in it, by protocol 4. Going back is not supported, as in 0049, and now it fails by refusing,
+  out as written. **Amended for both of an agent's model calls on
+  2026-12-27** ([Amendments](#amendments)). A log written after this change refuses to open on 0.42 once a
+  def has kept a Cmd in it, by protocol 4. Going back is not supported, as in 0049, and now it fails by refusing,
   not by asking the model with `null`.
 - A host's `command` schema must accept the kept form. The settle Msg already carries
   `payload: null`, so a schema that accepts that Msg's Cmd accepts this one.
@@ -189,6 +193,14 @@ handler `{"id":"a","prompt":null,"_tag":"ask"}`.
   thing: only the second has a way back.
 - `convertDoLog` opens the stores it writes with both rows off for a bare log, as it did with
   `snapshotEvery`: a checkpoint would store reducer output as a schema's input.
+
+## Amendments
+
+- **2026-12-27 — a whole model call is checked too, the brain call and the summary.** Handing a whole Cmd out as written skipped the check a kept one gets: a run cancelled while its model call was in flight asked the model again on its wake, and dropped the answer. 0.41 and 0.42 wrote both calls whole with an id; since 0.43 the brain call is kept without its prompt. Another def's whole Cmd is still handed out as its own `restore` says.
+  - **A whole brain call that carries an id** is handed out only while the State's `awaitedId` is that id, and then exactly as written: its prompt is not rebuilt. Otherwise `restore` answers `null`, and a wake confirms it without asking the model, as it does a kept one.
+  - **A brain call that carries no id**, as 0.40.1 wrote them, whole or kept, refuses the wake with `StoreRefusedError`. Nothing says whether the State awaits it, and its answer would be dropped for the id it lacks. The engine asks about each Cmd the log owes before it replays or writes anything, so the log keeps its bytes and the call stays owed. This amends [0040](./0040-running-agents-resume-on-wake.md) in part: such a run is not booted.
+  - **The summary, `compact_run`, gets both checks.** It is a model call like the other: a wake asked for a cancelled run's summary again, and for one with no id. `awaitedId` already names it while the State awaits a summary. It has no def and so no `restore`, and giving it one would rename its Msgs in every log. The brain def carries one internal value that answers for both calls, and the engine asks it about a Cmd no def builds. The Cmd is always written whole and runs as written. Any other plain Cmd is handed out as before.
+  - **Reconciling a refused run** goes by the original log, the owed Cmd and its prompt from `logLedger`, and the writer's and the provider's own records. `logUpdates` still reads such a log, but its State is not evidence: `update` now skips an answer that has no id, so a run whose owed prompt holds two turns can show none. The call is never sent again on its own.
 
 ## Records
 

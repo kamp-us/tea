@@ -83,6 +83,7 @@ import {
   QuiescenceTimeoutError,
   RuntimeDiscardedError,
   RuntimeDiscardNotice,
+  StoreRefusedError,
 } from "../../runtime-types";
 import { integer } from "../persistence/durable-log/codec";
 import type { OwedEffect } from "../persistence/durable-log/durable-effects";
@@ -183,11 +184,14 @@ export interface Extension<S, M, C> {
   readonly answer?: (cmd: C, msg: M) => M;
   /**
    * What a logged run writes of an owed Cmd and what it hands the handler: the
-   * def's `loggedCmd`, or the Cmd as it is.
+   * def's `loggedCmd`, or the Cmd as it is. A plain Cmd an agent owns and no
+   * longer waits on is handed out as `null` too (`internal/owed-calls`).
    */
   readonly logged?: {
     readonly keep: (cmd: C) => C;
     readonly restore: (cmd: C, state: S) => C | null;
+    /** Why the machine refuses to run this owed Cmd at all, or `null`. */
+    readonly refusal: (cmd: C) => string | null;
   };
   readonly update?: (next: Step<S, M, C>) => Step<S, M, C>;
   readonly interpret?: (next: InterpretStep<C, M>) => InterpretStep<C, M>;
@@ -1526,6 +1530,13 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         admitReady();
         await publishLogged(state, undefined, result.owed);
         return;
+      }
+      // Before replay and before a waiting message is folded and written: a machine that cannot
+      // run a Cmd the log owes refuses the wake, and the log stays as it was.
+      for (const { id, effect } of recovered.owed) {
+        const reason = logged?.refusal(effect) ?? null;
+        if (reason !== null)
+          throw new StoreRefusedError(`owed delivery ${id} ${reason}`);
       }
       state = replayApplied(recovered.state, recovered.replay, config.reduce);
       // Pending sources can owe new work; hand it out only after all sources are consumed.
