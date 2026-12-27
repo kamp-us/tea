@@ -2,6 +2,8 @@
  * Writes the logs in this directory with a released build of tea, so the format is that
  * build's own. Each is an agent run lost inside a model call, the third unless a number is
  * given. With `summary` that third call is the one that summarizes the two turns before it.
+ * With `rewired` the log is born for one request, and after a restart the host starts the run
+ * for another and loses it in its first call.
  * In `*-cancelled` a cancel was admitted behind that call and never applied. The model and the
  * tool are stubs.
  *
@@ -16,6 +18,7 @@
  *   node write.mjs tea-0.40.1 <this directory>/0.40.1/summary summary
  *   node write.mjs tea-0.42.0 <this directory>/0.42.0/summary summary
  *   node write.mjs tea-0.44.0 <this directory>/0.44.0/summary summary
+ *   node write.mjs tea-0.44.0 <this directory>/0.44.0/rewired rewired
  *
  * Message ids and times differ on each run; the tests read neither.
  */
@@ -25,7 +28,8 @@ import { z } from "zod";
 
 const [writer, out, lost = "3"] = process.argv.slice(2);
 const summarizes = lost === "summary";
-const lostIn = summarizes ? 3 : Number(lost);
+const rewired = lost === "rewired";
+const lostIn = rewired ? 1 : summarizes ? 3 : Number(lost);
 const { agentCancelMsg, defineAgent, tool } = await import(`${writer}/agent`);
 const { fileJournal } = await import(`${writer}/node`);
 const { eventSourcedStore } = await import(`${writer}/persistence`);
@@ -52,7 +56,7 @@ async function write(dir, snapshotEvery, cancelled) {
     enterLost = resolve;
   });
   let calls = 0;
-  const wired = defineAgent({
+  const agent = defineAgent({
     model: async () => {
       calls += 1;
       if (calls === lostIn) {
@@ -70,19 +74,20 @@ async function write(dir, snapshotEvery, cancelled) {
           compaction: { afterTurns: 2, compactWhen: ({ turns }) => turns >= 2 },
         }
       : {}),
-  }).machine("Summarize the documents");
-  const store = eventSourcedStore(fileJournal(dir), {
-    state: anything,
-    message: anything,
-    command: anything,
-    snapshotEvery,
   });
-  const rt = await run(wired.machine, {
-    ...wired,
-    store,
-    ctx: {},
-    onError: () => {},
-  }).ready;
+  const boot = (input) => {
+    const wired = agent.machine(input);
+    const store = eventSourcedStore(fileJournal(dir), {
+      state: anything,
+      message: anything,
+      command: anything,
+      snapshotEvery,
+    });
+    const options = { ...wired, store, ctx: {}, onError: () => {} };
+    return run(wired.machine, options).ready;
+  };
+  if (rewired) await (await boot("X")).stop();
+  const rt = await boot(rewired ? "Y" : "Summarize the documents");
   void rt.dispatch({ _tag: "agent_start", runId: "run-1", at: 1 });
   await inLostCall;
   await pause();
@@ -95,7 +100,8 @@ for (const [name, snapshotEvery] of [
   ["long-tail", 1_000],
 ]) {
   await write(join(out, `${name}-active`), snapshotEvery, false);
-  await write(join(out, `${name}-cancelled`), snapshotEvery, true);
+  if (!rewired)
+    await write(join(out, `${name}-cancelled`), snapshotEvery, true);
 }
 // The lost call never returns, so the runs are left where a crash would leave them.
 process.exit(0);

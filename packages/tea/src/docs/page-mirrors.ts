@@ -440,6 +440,7 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
         "fence",
         "second-writer",
         "guard",
+        "old-agent-log",
         "convert",
       ),
     ],

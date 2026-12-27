@@ -1176,9 +1176,9 @@ interface DefinedAgent<T extends AnyToolDef, D = never> {
    * same `runId`, no tool re-run — and one already `done` resolves as it is.
    * A resumed run keeps the request it was started with, and `input` is not
    * read. A fresh start needs an empty Store: give each distinct run its own.
-   * Check two kinds of old log before you wake them, as `input` is read there: one
-   * where a start replaced another run, and one born before 0.41 whose first start
-   * was never applied (see "Make a machine durable").
+   * Check a log 0.44 or older wrote before you wake it, against your own record of
+   * the request: a wake can answer another one, and nothing refuses it (see "Make a
+   * machine durable").
    *
    * It resolves with DefinedAgentResolvedState — the Model whose `run`
    * slice is narrowed to the ENDED phases, so `(await agent.run(i)).run.runId`

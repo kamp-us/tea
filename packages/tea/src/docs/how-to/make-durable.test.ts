@@ -14,13 +14,22 @@
 // into them would move a marker and break the row this file backs.
 
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  cp,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { downloader, type Msg, type State } from "../../../examples/downloader";
 import { fakeDoSqlStorage } from "../../__fixtures__/do-sql-storage";
 import { fakeDoStorage } from "../../__fixtures__/do-storage";
+import { agentCancelMsg, defineAgent } from "../../agent/index";
 
 import { fileJournal } from "../../node";
 
@@ -214,6 +223,66 @@ function handOff(
 }
 // After dispatch and stop: logLedger(await store.readLog()).surviving()
 // #endregion external-work
+
+// #region old-agent-log
+import type { LogRead } from "@kampus/tea";
+
+type AgentLog = LogRead<
+  { readonly input?: string | null },
+  { readonly _tag: string; readonly runId?: string },
+  unknown
+>;
+type WakeDecision =
+  | { readonly wake: true; readonly input: string }
+  | { readonly wake: false; readonly why: string };
+
+/** `requests`: your own record of each run you asked this log for, `runId` to input. */
+function decideWake(
+  log: AgentLog,
+  requests: ReadonlyMap<string, string>,
+): WakeDecision {
+  const hold = (why: string) => ({ wake: false, why }) as const;
+  const birth = log.records.find(({ record }) => record._tag === "birth");
+  const born =
+    birth?.record._tag === "birth" ? birth.record.state.input : undefined;
+  const checkpoint = log.checkpoints?.at(-1);
+  const toWire = new Set<string>(); // what the starts with no saved input were asked
+  const onLog = new Set<string>();
+  let entered = false; // a start or a cancel came before
+  let current:
+    | { readonly runId: string; readonly original: string }
+    | undefined;
+  let kept = checkpoint?.state.input; // the checkpoint's, until its run is replaced
+
+  for (const { seq, record } of log.records) {
+    if (record._tag !== "message") continue;
+    const { _tag, runId } = record.msg;
+    const first = !entered;
+    if (_tag === "agent_start" || _tag === "agent_cancel") entered = true;
+    if (_tag !== "agent_start" || runId === undefined) continue;
+    if (runId === current?.runId) continue; // a repeated start changes nothing
+    const original = requests.get(runId);
+    if (original === undefined) return hold(`no record of what ${runId} asked`);
+    onLog.add(runId);
+    current = { runId, original };
+    if (checkpoint !== undefined && seq <= checkpoint.through) continue;
+    kept = undefined;
+    // The wake replays or applies this start.
+    if (!first || born === undefined) toWire.add(original);
+    else if (born !== original)
+      return hold(`the wake asks "${born}" for ${runId}, not "${original}"`);
+  }
+
+  for (const runId of requests.keys())
+    if (!onLog.has(runId)) return hold(`${runId} is not on the log`);
+  if (current === undefined) return hold("no run is on the log");
+  if (toWire.size > 1) return hold("its starts were asked different things");
+  if (kept !== undefined && kept !== current.original)
+    return hold(`the checkpoint holds "${kept}" for ${current.runId}`);
+  return { wake: true, input: current.original };
+}
+// Before `run`: decideWake(await store.readLog(), requests)
+// #endregion old-agent-log
 
 // #region convert
 import type { Schema } from "@kampus/tea";
@@ -464,5 +533,172 @@ describe("docs/how-to/make-durable.md — it runs", () => {
     });
     await again.stop();
     sql.dispose();
+  });
+});
+
+describe("the check before a wake of an old agent log", () => {
+  const anything = <T>(): Schema<T> => ({
+    safeParse: (raw: unknown) => ({ success: true, data: raw as T }),
+  });
+  const writers = fileURLToPath(
+    new URL("../../agent/fixtures/written-by-old-writers/", import.meta.url),
+  );
+  const BORN = "Summarize the documents";
+
+  /** A copy of a released writer's log, or of its first `frames`. */
+  async function copyOf(log: string, frames?: number) {
+    const path = await mkdtemp(join(dir, "old-agent-"));
+    await cp(join(writers, log), path, { recursive: true });
+    const file = join(path, (await readdir(path))[0] ?? "");
+    const bytes = () => readFile(file, "utf8");
+    if (frames !== undefined) {
+      const lines = (await bytes()).split("\n").slice(0, frames);
+      await writeFile(file, `${lines.join("\n")}\n`);
+    }
+    const store = () =>
+      eventSourcedStore(fileJournal(path), {
+        state: anything<{ readonly input?: string | null }>(),
+        message: anything<{ readonly _tag: string }>(),
+        command: anything<{ readonly _tag: string }>(),
+        snapshotEvery: 1_000,
+      });
+    return { bytes, store };
+  }
+  type Copy = Awaited<ReturnType<typeof copyOf>>;
+
+  /** Wakes the run for `input`, and answers what its model was asked. */
+  async function wake({ store }: Copy, input: string): Promise<string[]> {
+    const asked: string[] = [];
+    const wired = defineAgent({
+      model: async (messages) => {
+        for (const message of messages)
+          if (message.role === "user") asked.push(String(message.content));
+        return { content: "done", toolCalls: [] };
+      },
+      tools: [],
+      instructions: "Read two documents, then answer.",
+    }).machine(input);
+    const rt = await run(wired.machine, {
+      ...wired,
+      store: store() as never,
+      ctx: {},
+      onError: () => {},
+    }).ready;
+    await rt.idle();
+    await rt.stop();
+    return asked;
+  }
+
+  /** What a host does: decide, and open the log only when the check says so. */
+  async function guarded(copy: Copy, requests: Record<string, string>) {
+    const decision = decideWake(
+      await copy.store().readLog(),
+      new Map(Object.entries(requests)),
+    );
+    return {
+      decision,
+      asked: decision.wake ? await wake(copy, decision.input) : [],
+    };
+  }
+
+  // 0.44 wrote both: born for "X", then a restarted host started the run for "Y".
+  it("wakes a run started for another request than its birth's only from a checkpoint", async () => {
+    const covered = await guarded(
+      await copyOf("0.44.0/rewired/every-step-active"),
+      { "run-1": "Y" },
+    );
+    expect(covered).toEqual({
+      decision: { wake: true, input: "Y" },
+      asked: ["Y"],
+    });
+
+    const log = "0.44.0/rewired/long-tail-active";
+    // Unchecked, the wake asks for the birth's request, whichever one it is given.
+    expect(await wake(await copyOf(log), "Y")).toEqual(["X"]);
+    const copy = await copyOf(log);
+    const before = await copy.bytes();
+    expect(await guarded(copy, { "run-1": "Y" })).toEqual({
+      decision: {
+        wake: false,
+        why: 'the wake asks "X" for run-1, not "Y"',
+      },
+      asked: [],
+    });
+    expect(await copy.bytes()).toBe(before);
+    // The host's own record says "X" too, so the wake is right.
+    expect((await guarded(copy, { "run-1": "X" })).asked).toEqual(["X"]);
+  });
+
+  it("wakes a run whose birth holds the recorded request", async () => {
+    const copy = await copyOf("0.44.0/long-tail-active", 3); // lost in its first call
+    expect(await guarded(copy, { "run-1": BORN })).toEqual({
+      decision: { wake: true, input: BORN },
+      asked: [BORN],
+    });
+  });
+
+  it.each<{ frames: number; requests: Record<string, string>; why: string }>([
+    { frames: 2, requests: {}, why: "no record of what run-1 asked" },
+    {
+      frames: 1,
+      requests: { "run-1": BORN },
+      why: "run-1 is not on the log",
+    },
+    { frames: 1, requests: {}, why: "no run is on the log" },
+  ])("holds the log and touches nothing: $why", async ({
+    frames,
+    requests,
+    why,
+  }) => {
+    const copy = await copyOf("0.44.0/long-tail-active", frames);
+    const before = await copy.bytes();
+    expect(await guarded(copy, requests)).toEqual({
+      decision: { wake: false, why },
+      asked: [],
+    });
+    expect(await copy.bytes()).toBe(before);
+  });
+
+  it("wires the recorded request for an unapplied start over a birth that saved none", async () => {
+    const copy = await copyOf("0.40.1/first-call/long-tail-active", 2);
+    expect(await guarded(copy, { "run-1": "Original" })).toEqual({
+      decision: { wake: true, input: "Original" },
+      asked: ["Original"],
+    });
+  });
+
+  it("wakes replacing starts only for one request they share", async () => {
+    const log = await (await copyOf("0.44.0/long-tail-active", 1))
+      .store()
+      .readLog();
+    const holding = (...msgs: { _tag: string; runId?: string }[]) => ({
+      ...log,
+      records: [
+        ...log.records,
+        ...msgs.map((msg, i) => ({
+          seq: i + 2,
+          record: { _tag: "message" as const, id: `m${i}`, at: i, msg },
+        })),
+      ],
+    });
+    const starting = (runId: string) => ({ _tag: "agent_start", runId });
+    const asks = (requests: Record<string, string>) =>
+      new Map(Object.entries({ a: BORN, ...requests }));
+
+    const three = holding(starting("a"), starting("b"), starting("c"));
+    expect(decideWake(three, asks({ b: "B", c: "C" }))).toEqual({
+      wake: false,
+      why: "its starts were asked different things",
+    });
+    expect(decideWake(three, asks({ b: "B", c: "B" }))).toEqual({
+      wake: true,
+      input: "B",
+    });
+    // A cancel before any start leaves the first start with no request of its own on the log.
+    const cancelled = holding(agentCancelMsg(1), starting("a"));
+    expect(decideWake(cancelled, new Map([["a", "A"]]))).toEqual({
+      wake: true,
+      input: "A",
+    });
   });
 });

@@ -320,9 +320,14 @@ every call. Your `command` schema must accept the kept form, which for the model
 
 Give each distinct agent run its own empty log. `agent.run(input, { store })` needs an
 empty store for a fresh start. The first start on a log uses the input saved at the log's
-birth, whatever the host that wakes it passes. A birth logged before 0.41 saved none, so
-there a first start that is admitted and not yet applied uses the waking host's, and owes
-no call for the refusal above to stop. The lower-level `machine(input)` also accepts
+birth, whatever the host that wakes it passes. Up to 0.44 it used the input of the host that
+dispatched it. If that host wrote the birth with `machine("X")`, stopped, and then started
+the run with `machine("Y")`, the model was asked `"Y"`. A wake that replays that start, or
+first applies it, now asks `"X"`, and passing `"Y"` does not change that. Only a call 0.41 or
+0.42 logged with its prompt still asks `"Y"`, and the turns after it `"X"`. A checkpoint since
+the start keeps `"Y"`. A birth logged before 0.41 saved no input, so there a first start that
+is admitted and not yet applied uses the waking host's, and owes no call for the refusal
+above to stop. The lower-level `machine(input)` also accepts
 a start that replaces what the log holds: an `agent_start` for another `runId`, or the first
 one after a cancel that came before any start. That message carries no input, so a wake that
 replays or first applies it uses the input of the machine doing the waking. For example, run
@@ -336,27 +341,91 @@ process dies before the model answers. The host then wakes the log with `machine
 | no checkpoint, call logged with its prompt (0.41, 0.42) | `"Second"`, and the turns after it `"Third"` |
 | the start of `B` is admitted and not yet applied | `"Third"` |
 
-Tea does not detect this and does not refuse the wake. The automatic refusal above is only
-for a model call already owed with no call id. If an old log holds such a replacing start,
-or a first start not yet applied over a birth with no `input`, check it in your host before
-you wake it, with `agent.run` too:
+Tea detects none of this and does not refuse the wake. The automatic refusal above is only
+for a model call already owed with no call id. Before this version wakes a log an older one
+wrote, with `run` or `agent.run`, check it in your host:
 
-1. Read it with `readLog()`, which writes nothing. In its `records`, list each replacing
-   `agent_start` after the newest of its `checkpoints`, with those admitted and not yet
-   applied. Leave out the log's own first start if the State of its `birth` record has an
-   `input`; if it has none and that start is not yet applied, list it.
+1. Read it with `readLog()`, which writes nothing. In its `records`, list each `agent_start`
+   after the newest of its `checkpoints`, the first start too, with those admitted and not
+   yet applied.
 2. Match each `runId` to the input your own authoritative records say it was given. Do not
    take it from the current configuration, or from the State `logUpdates` shows.
-3. Wake with that original input, through `machine(input)`, only if it is the right one for
-   every start you listed. One input cannot serve two that were given different ones.
-4. If any of this is unclear, keep the log's original bytes and do not wake it until you
-   have reconciled it.
+3. For the log's first start, compare that input with the `input` in the State of the `birth`
+   record. If they differ, hold the log: no input you pass repairs it. If the birth has no
+   `input`, or the start replaces what the log holds, wake with the original through
+   `machine(input)`, only if it is the right one for every such start. One input cannot serve
+   two that were given different ones.
+4. If a record is missing or disagrees with the log, or a run you asked for is not on it, hold
+   the log: do not open it with `run`, keep its original bytes, and reconcile it first.
 
-Keep `compactWhen` answering the same for a run in progress, too. A wake replays the turns
-since the newest checkpoint with the predicate deployed now. If it now asks for a summary
+This function makes that decision. Nothing calls it for you:
+
+```ts
+import type { LogRead } from "@kampus/tea";
+
+type AgentLog = LogRead<
+  { readonly input?: string | null },
+  { readonly _tag: string; readonly runId?: string },
+  unknown
+>;
+type WakeDecision =
+  | { readonly wake: true; readonly input: string }
+  | { readonly wake: false; readonly why: string };
+
+/** `requests`: your own record of each run you asked this log for, `runId` to input. */
+function decideWake(
+  log: AgentLog,
+  requests: ReadonlyMap<string, string>,
+): WakeDecision {
+  const hold = (why: string) => ({ wake: false, why }) as const;
+  const birth = log.records.find(({ record }) => record._tag === "birth");
+  const born =
+    birth?.record._tag === "birth" ? birth.record.state.input : undefined;
+  const checkpoint = log.checkpoints?.at(-1);
+  const toWire = new Set<string>(); // what the starts with no saved input were asked
+  const onLog = new Set<string>();
+  let entered = false; // a start or a cancel came before
+  let current:
+    | { readonly runId: string; readonly original: string }
+    | undefined;
+  let kept = checkpoint?.state.input; // the checkpoint's, until its run is replaced
+
+  for (const { seq, record } of log.records) {
+    if (record._tag !== "message") continue;
+    const { _tag, runId } = record.msg;
+    const first = !entered;
+    if (_tag === "agent_start" || _tag === "agent_cancel") entered = true;
+    if (_tag !== "agent_start" || runId === undefined) continue;
+    if (runId === current?.runId) continue; // a repeated start changes nothing
+    const original = requests.get(runId);
+    if (original === undefined) return hold(`no record of what ${runId} asked`);
+    onLog.add(runId);
+    current = { runId, original };
+    if (checkpoint !== undefined && seq <= checkpoint.through) continue;
+    kept = undefined;
+    // The wake replays or applies this start.
+    if (!first || born === undefined) toWire.add(original);
+    else if (born !== original)
+      return hold(`the wake asks "${born}" for ${runId}, not "${original}"`);
+  }
+
+  for (const runId of requests.keys())
+    if (!onLog.has(runId)) return hold(`${runId} is not on the log`);
+  if (current === undefined) return hold("no run is on the log");
+  if (toWire.size > 1) return hold("its starts were asked different things");
+  if (kept !== undefined && kept !== current.original)
+    return hold(`the checkpoint holds "${kept}" for ${current.runId}`);
+  return { wake: true, input: current.original };
+}
+// Before `run`: decideWake(await store.readLog(), requests)
+```
+
+Keep the `compaction` options compatible with a run in progress, too: `compactWhen`, and
+`keepTurns`, which also decides whether a fold is worth making. A wake replays the turns
+since the newest checkpoint with the options deployed now. If they now ask for a summary
 where the run asked for a turn, or the reverse, the run no longer awaits the call the log
 owes: the wake confirms that call without making it, and makes no other. If the run had
-already applied an answer the predicate now makes it ignore, the wake is refused with
+already applied an answer the options now make it ignore, the wake is refused with
 `StoreRefusedError` and the log is unchanged. In the first case `agent.run` then
 asks again for what the run awaits. A host that calls `run` itself is left with a run that is
 `running` and owes nothing, until it dispatches `agent_boot`. A checkpoint after the decision
