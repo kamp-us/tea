@@ -1,6 +1,7 @@
 // Writes the logs beside this file with the published 0.40.1 package. Each host
 // is killed after its service accepts the charge and before the answer is saved,
-// so the log holds the reservation and says nothing of the charge.
+// so the log holds the reservation and says nothing of the charge. The two
+// `finished` hosts are left to end.
 //
 // It reaches no network service: the "receiver" is a file, `receiver.json`.
 // Run a copy outside this workspace, with the package it is pinned to:
@@ -34,11 +35,23 @@ const cases = {
   },
   "no-key": { shape: "bare", snapshotEvery: 100, key: () => null },
   "no-key-checkpointed": { shape: "bare", snapshotEvery: 1, key: () => null },
+  finished: {
+    shape: "named",
+    snapshotEvery: 100,
+    key: (n) => `old-${n}`,
+    ends: true,
+  },
+  "finished-no-key-checkpointed": {
+    shape: "bare",
+    snapshotEvery: 1,
+    key: () => null,
+    ends: true,
+  },
 };
 
 const input = { sku: "tea", cents: 900 };
 
-async function host(dir, { shape, snapshotEvery, key }) {
+async function host(dir, { shape, snapshotEvery, key, ends }) {
   const records = join(dir, "receiver.json");
   const act = (n, tool, asked, value) =>
     Effect.sync(() => {
@@ -52,7 +65,7 @@ async function host(dir, { shape, snapshotEvery, key }) {
         exit: { _tag: "ok", value },
       });
       writeFileSync(records, `${JSON.stringify(held, null, 2)}\n`);
-      if (n === 2) kill(pid, "SIGKILL");
+      if (n === 2 && !ends) kill(pid, "SIGKILL");
       return value;
     });
   const start =
@@ -84,6 +97,10 @@ async function host(dir, { shape, snapshotEvery, key }) {
           { ...s, answers: [...s.answers, answer] },
           [],
         ],
+        finished: ({ answers: _, ...s }, { exit }) => [
+          { ...s, _tag: "done", exit },
+          [],
+        ],
       },
     },
   });
@@ -96,17 +113,27 @@ async function host(dir, { shape, snapshotEvery, key }) {
   });
   const program = (_cmd, ctx) =>
     Effect.gen(function* () {
+      const save = (part, tool, asked, value) =>
+        Cmd.answers(ctx).save(
+          {
+            _tag: "answered",
+            part,
+            tool,
+            ...(shape === "named" && { input: asked }),
+            exit: { _tag: "ok", value },
+          },
+          part,
+        );
       const sku = { sku: input.sku };
-      const value = yield* act(1, "reserve", sku, { hold: "tea#1" });
-      const answer = {
-        _tag: "answered",
-        part: 1,
-        tool: "reserve",
-        ...(shape === "named" && { input: sku }),
-        exit: { _tag: "ok", value },
+      const held = yield* act(1, "reserve", sku, { hold: "tea#1" });
+      yield* save(1, "reserve", sku, held);
+      const cents = { cents: input.cents };
+      const paid = yield* act(2, "charge", cents, { receipt: "r1:900" });
+      yield* save(2, "charge", cents, paid);
+      return {
+        _tag: "finished",
+        exit: { _tag: "ok", value: { ...held, ...paid } },
       };
-      yield* Cmd.answers(ctx).save(answer, 1);
-      yield* act(2, "charge", { cents: input.cents }, { receipt: "r1:900" });
     });
   await Effect.runPromise(
     Effect.gen(function* () {
@@ -129,10 +156,11 @@ else
     // Fails if the case is there: a log is never written over.
     mkdirSync(dir);
     mkdirSync(join(dir, "log"));
-    const { signal, stderr } = spawnSync(
+    const { signal, status, stderr } = spawnSync(
       execPath,
       [fileURLToPath(import.meta.url), resolve(out), name],
       { encoding: "utf8" },
     );
-    if (signal !== "SIGKILL") throw new Error(`${name}: ${stderr}`);
+    if (cases[name].ends ? status !== 0 : signal !== "SIGKILL")
+      throw new Error(`${name}: ${stderr}`);
   }

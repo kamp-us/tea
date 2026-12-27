@@ -13,7 +13,7 @@ import { z } from "zod";
 
 // ── The two outside operations, and the programs that call them ─────────────
 
-interface Tools {
+export interface Tools {
   readonly reserve: {
     readonly input: { sku: string };
     readonly ok: { hold: string };

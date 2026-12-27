@@ -282,24 +282,26 @@ of your own, once per log. Do not put it in the host:
 
 ```ts
 import { isDeepStrictEqual } from "node:util";
+import { logUpdates } from "@kampus/tea";
 import { eventSourcedStore } from "@kampus/tea/persistence";
-import { Effect, Exit as End } from "effect";
+import { Cause, Effect, Exit as End } from "effect";
 import { z } from "zod";
 import {
   type Answer,
   type Call,
   canonical,
   contracts,
+  type Exit,
   exit,
   type HostOptions,
-  type Outside,
+  host,
   openLog,
   type Program,
-  type Request,
   refuse,
   replyOf,
   schemas,
   type Tool,
+  type Tools,
 } from "./saved-answers.mts";
 
 /** What the receiver's records, and whoever made the request, say of one run. */
@@ -324,20 +326,31 @@ const evidenceOf = z.object({
 });
 export type Evidence = z.infer<typeof evidenceOf>;
 
-/** An answer as its tool's own schemas read it, from the log or the receiver. */
-const parsed = ({ tool, input, exit }: Omit<Answer, "part">) => {
-  const { input: asked, ok, err } = contracts[tool];
-  return {
-    tool,
-    input: canonical(asked, input),
-    exit:
-      exit._tag === "ok"
-        ? { _tag: exit._tag, value: canonical(ok, exit.value) }
-        : { _tag: exit._tag, error: canonical(err, exit.error) },
-  };
-};
-
 type Fields = Record<string, unknown>;
+const holds = (raw: unknown, read: unknown): boolean =>
+  typeof read === "object" && read !== null
+    ? typeof raw === "object" &&
+      raw !== null &&
+      Object.entries(read).every(([k, v]) => holds((raw as Fields)[k], v))
+    : raw === read;
+/** A recorded value as `schema` reads it. It may drop a field, never fill one. */
+const recorded = (schema: z.ZodType, raw: unknown) => {
+  const read = canonical(schema, raw);
+  if (holds(raw, read)) return read;
+  throw new Error(
+    `refused: ${JSON.stringify(raw)} does not say all of ${JSON.stringify(read)}`,
+  );
+};
+/** An outcome as its owner's own schemas read it, from the log or the receiver. */
+const settled = (owner: { ok: z.ZodType; err: z.ZodType }, exit: Exit) =>
+  exit._tag === "ok"
+    ? { _tag: exit._tag, value: recorded(owner.ok, exit.value) }
+    : { _tag: exit._tag, error: recorded(owner.err, exit.error) };
+const parsed = ({ tool, input, exit }: Omit<Answer, "part">) => ({
+  tool,
+  input: recorded(contracts[tool].input, input),
+  exit: settled(contracts[tool], exit),
+});
 
 /** Finish one 0.40.1 run on what the receiver already did for it. */
 export const handOver = <In, Out, Err>(
@@ -354,11 +367,16 @@ export const handOver = <In, Out, Err>(
         `the evidence does not settle the run: ${z.prettifyError(given.error)}`,
       );
     const { request: named, records } = given.data;
+    const keys = records.flatMap(({ key }) => (key === null ? [] : [key]));
+    if (new Set(keys).size < keys.length)
+      return yield* refuse(
+        `one key names one action, and these repeat: ${JSON.stringify(keys)}`,
+      );
     const wanted = canonical(program.input, input);
     if (
       named.runId !== runId ||
       named.program !== program.name ||
-      !isDeepStrictEqual(canonical(program.input, named.input), wanted)
+      !isDeepStrictEqual(recorded(program.input, named.input), wanted)
     )
       return yield* refuse(
         `the evidence is for ${JSON.stringify(named)}, not ${JSON.stringify({ runId, program: program.name, input: wanted })}`,
@@ -383,31 +401,52 @@ export const handOver = <In, Out, Err>(
         used.push(record);
         return replyOf(tool, record.exit);
       });
-    const replayed = yield* Effect.exit(
-      program.steps(program.input.parse(input), replay),
-    );
-    if (End.hasDies(replayed)) return yield* replayed;
+    const replayed = yield* program
+      .steps(program.input.parse(input), replay)
+      .pipe(
+        Effect.match({
+          onSuccess: (value) => settled(program, { _tag: "ok", value }),
+          onFailure: (error) => settled(program, { _tag: "err", error }),
+        }),
+        Effect.exit,
+      );
+    if (End.isFailure(replayed) && Cause.hasDies(replayed.cause))
+      return yield* Effect.failCause(replayed.cause);
+    // `null` when the program still has a call to make.
+    const ended = End.isSuccess(replayed) ? replayed.value : null;
     if (left.length > 0)
       return yield* refuse(
         `these records are not one for each call of "${program.name}": ${JSON.stringify(left)}`,
       );
 
-    // 2. Read the old shape, and hold it against that evidence. A field the log
-    // has is kept; a field it lacks comes from the evidence.
+    // 2. Read the old shape. Whatever a start, a State or a Cmd says of its
+    // request must be this one, as run 1: the old run and the new must agree on
+    // which call is which.
+    const same = (raw: Fields) => {
+      for (const held of [raw, (raw.request ?? {}) as Fields])
+        for (const [field, want] of Object.entries({ run: 1, ...request })) {
+          if (!(field in held)) continue;
+          const has =
+            field === "input"
+              ? recorded(program.input, held.input)
+              : held[field];
+          if (!isDeepStrictEqual(has, want))
+            throw new Error(
+              `refused: the log holds ${field} ${JSON.stringify(has)}, not ${JSON.stringify(want)}`,
+            );
+        }
+      return request;
+    };
+    // An old answer may lack its input. A new one never does, and needs no record.
     const answered = (a: Fields) => {
+      if ("input" in a) return a;
       const record = used[Number(a.part) - 1];
       if (!record)
         throw new Error(
           `refused: the receiver has no record of part ${a.part}`,
         );
-      return { input: record.input, ...a };
+      return { ...a, input: record.input };
     };
-    const asked = (held: unknown) => ({ ...request, ...(held as Fields) });
-    const own = (held: Request) => ({
-      ...held,
-      input: canonical(program.input, held.input),
-      keys: request.keys,
-    });
     const store = eventSourcedStore(journal, {
       ...schemas,
       ...snapshot,
@@ -415,51 +454,77 @@ export const handOver = <In, Out, Err>(
         .preprocess((raw) => {
           const s = raw as Fields & { answers?: Fields[] };
           if (s._tag === "idle") return s;
-          const answers = s.answers?.map(answered);
-          return { ...s, request: asked(s.request), answers };
+          return { ...s, request: same(s), answers: s.answers?.map(answered) };
         }, schemas.state)
         .transform((s) => {
           if (s._tag === "idle") return s;
-          if (s._tag === "done") return { ...s, request: own(s.request) };
+          if (s._tag === "done")
+            return { ...s, exit: settled(program, s.exit) };
           const answers = s.answers.map((a) => ({ ...a, ...parsed(a) }));
-          return { ...s, request: own(s.request), answers };
+          return { ...s, answers };
         }),
       message: z
         .preprocess((raw) => {
           const m = raw as Fields;
           if (m._tag === "answered") return answered(m);
-          // This writer kept the program and input beside `_tag`.
-          return m._tag === "start"
-            ? { ...m, request: asked(m.request ?? m) }
-            : m;
+          return m._tag === "start" ? { ...m, request: same(m) } : m;
         }, schemas.message)
         .transform((m) => {
           if (m._tag === "answered") return { ...m, ...parsed(m) };
-          return m._tag === "start" ? { ...m, request: own(m.request) } : m;
+          return m._tag === "finished"
+            ? { ...m, exit: settled(program, m.exit) }
+            : m;
         }),
+      command: z.preprocess((raw) => {
+        same(raw as Fields);
+        return raw;
+      }, schemas.command),
     });
+
+    // Then hold the whole log against the evidence.
     const log = yield* Effect.promise(() => store.readLog());
+    const [birth] = log.records.map(({ record }) => record);
     const msgs = log.records.flatMap(({ record }) =>
       record._tag === "message" ? [record.msg] : [],
     );
-    const starts = msgs.filter((m) => m._tag === "start");
-    if (starts.length !== 1 || !isDeepStrictEqual(starts[0]?.request, request))
-      return yield* refuse(`the log does not hold one start of "${runId}"`);
+    if (
+      birth?._tag !== "birth" ||
+      birth.state._tag !== "idle" ||
+      msgs.filter((m) => m._tag === "start").length !== 1
+    )
+      return yield* refuse(
+        `the log does not hold one run of "${runId}" from its beginning`,
+      );
     const saved = msgs.filter((m) => m._tag === "answered");
     for (const [i, { _tag, part, ...answer }] of saved.entries())
       if (part !== i + 1 || !isDeepStrictEqual(answer, used[i]))
         return yield* refuse(
           `the log and the receiver differ on part ${part}: ${JSON.stringify(answer)}, ${JSON.stringify(used[i])}`,
         );
+    for (const m of msgs)
+      if (m._tag === "finished" && !isDeepStrictEqual(m.exit, ended))
+        return yield* refuse(
+          `the log ended in ${JSON.stringify(m.exit)}, and the records in ${JSON.stringify(ended)}`,
+        );
+    // The messages now agree. Each checkpoint must be what they add up to.
+    const added = logUpdates(host, { ...log, snapshot: null, checkpoints: [] });
+    if (!isDeepStrictEqual(logUpdates(host, log), added))
+      return yield* refuse("a checkpoint says what the messages do not");
 
-    // 3. Nothing is written until here. A call with a record gets that reply and
-    // is not sent. The rest go out under the new keys.
-    const known = new Map(used.map((r, i) => [`${runId}/1/${i + 1}`, r]));
+    // 3. Nothing is written until here. The host numbers each call and gives the
+    // number in its key. A call with a record gets that reply and is not sent.
     const send =
       <T extends Tool>(tool: T) =>
-      (input: Parameters<Outside[T]>[0], key: string) => {
-        const record = known.get(key);
-        return record ? replyOf(tool, record.exit) : outside[tool](input, key);
+      (input: Tools[T]["input"], key: string) => {
+        const record = used[Number(key.slice(key.lastIndexOf("/") + 1)) - 1];
+        if (record === undefined)
+          return keys.includes(key)
+            ? refuse(`key ${key} already names another action`)
+            : outside[tool](input, key);
+        const asked = canonical(contracts[tool].input, input);
+        return record.tool === tool && isDeepStrictEqual(record.input, asked)
+          ? replyOf(tool, record.exit)
+          : refuse(`${key} asks for what its record does not hold`);
       };
     const { result } = yield* openLog(program, request, store, {
       reserve: send("reserve"),
@@ -479,9 +544,16 @@ npx tsc --noEmit --strict --allowImportingTsExtensions --target ES2022 --module 
 
 - **Evidence for another run**, or that names no run, or does not say whether a
   key was sent.
-- **A record no call asks for**, or two that fit one call.
+- **A record no call asks for**, two that fit one call, or one key on two actions.
 - **An answer on the log the receiver does not confirm**, or a different outcome.
-- **A log for another request**, or with more than one start.
+- **An end the records do not add up to**, such as `declined` for a charge the
+  receiver took, or another receipt.
+- **A log of anything but one run, from its beginning.** It starts idle, holds one
+  start, and every State and Cmd says run 1 and, where it names a request, this
+  one. A second run on the same log is refused.
+- **A checkpoint** that differs from what the messages add up to.
+- **A field no one recorded.** A default in today's schema, such as a price, does
+  not fill it.
 
 Then stop too. Keep the log and the copy as they are, and settle that run by hand
 with whoever runs the receiver. Do not start it again under a new run id: that
@@ -494,12 +566,16 @@ handed over with another run's evidence that happens to fit. If you cannot vouch
 for both, stop.
 
 If it passes, each call with a record gets the recorded outcome and is not sent.
-A later call goes out under your new key. The log stays marked, so the host goes
-on refusing it. Keep the result `handOver` returns, and archive the log. If it
-stops half way, ask the receiver again and run it with the new records.
+A later call goes out under your new key, unless a record shows that key on
+another action. The log stays marked, so the host goes on refusing it. Keep the
+result `handOver` returns, and archive the log.
 
-The two schemas in it read the shapes of this example's old hosts. Fit them to
-what your own Msgs and State held.
+To run it again, ask the receiver again first. The new records hold what the last
+attempt sent. Evidence from before it no longer matches a log that saved more.
+
+It reads one old shape: this example's Msgs, State and Cmd as a 0.40.1 host wrote
+them, one run to a journal, with the request, the program or an answer's input
+perhaps missing. If yours differ, fit the three schemas in it and keep the checks.
 
 **Until step 4 you can go back** by restoring the copy and starting the old host.
 
