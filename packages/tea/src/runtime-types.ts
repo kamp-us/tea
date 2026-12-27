@@ -1516,6 +1516,172 @@ export type MachineTypes<
   readonly ctx?: Ctx;
 };
 
+// === A table typed on its own names the machine ===
+//
+//   const update: Transitions<State, Msg, Cmds> = { … };
+//   defineMachine({ init: () => ({ _tag: "viewing" }), update });
+//
+// The table's type already carries `S`, `M` and `C`, so it is the one inference
+// site, and `init` is only checked against it (`Start`). Three facts
+// about the compiler shape how that is written; `src/typed-table-init.test.ts`
+// pins what follows from each.
+//
+// 1. TypeScript works out the return type of a parameterless `init` once, while
+//    it tries the FIRST overload and no type argument is known, and reuses it
+//    for every later overload. With nothing to say otherwise,
+//    `{ _tag: "viewing" }` is fixed there as `{ _tag: string }`. So the first
+//    overload also offers `TableContext`, which no value can satisfy: it is read
+//    only as the contextual type of an `init` written beside a typed table, and
+//    keeps that `init`'s literals. Every other machine must keep its widening:
+//    a flat `init: () => [{ n: 0 }, []]` means `{ n: number }`.
+//    A call assigned to an annotated `Machine<…>` does tell the first overload
+//    `S`, which drops `TableContext`, so a State returned alone is widened there.
+// 2. A failed call reports the LAST overload, so the last one checks a typed
+//    table too. The error then lands on the wrong value in `init`.
+// 3. A failed call takes its completions from the FIRST overload, so that one
+//    stays the `types` + `cmds` form.
+//
+// The two signatures added for this take seven and nine type arguments. The
+// others take three to five, so a call that spells its arguments out never
+// considers either.
+
+/**
+ * A contextual type that keeps every literal it meets, whatever its value: any
+ * string pattern keeps a string literal, any number a number literal.
+ */
+type KeepLiterals =
+  | `${number}`
+  | 0
+  | boolean
+  | readonly [KeepLiterals?, ...KeepLiterals[]]
+  | { readonly [key: string]: KeepLiterals };
+
+// Joined to the first overload's parameter while `S` is unknown. TypeScript
+// narrows that union as it reads the call: an `update` that names a table whose
+// cells return `SyncReturn` (the `then` below) picks the first member here; any
+// other call writes no `__form`, which drops both. The second member only makes
+// `update` a property TypeScript discriminates on.
+//
+// Neither member is a machine, so neither may accept a call. A literal
+// discriminator does not see to that: a caller can write `__form: false`. The
+// required `cmds: never` does: no value has that type, and `any` is refused too.
+type TableContext<S> = [S] extends [{ _tag: string }]
+  ? never
+  :
+      | {
+          readonly __form: true;
+          readonly cmds: never;
+          init: (
+            loaded: unknown,
+            ctx: unknown,
+          ) =>
+            | { readonly [key: string]: KeepLiterals }
+            | readonly [KeepLiterals, readonly KeepLiterals[]];
+          update: {
+            readonly [state: string]: {
+              readonly [msg: string]:
+                | ((...args: never[]) => { readonly then?: never })
+                | undefined;
+            };
+          };
+        }
+      | { readonly __form: false; readonly cmds: never; update: null };
+
+// What `init` may return beside a typed table: the pair, or the State alone when
+// it starts no command. A State that is itself an array has to be written as the
+// pair, because `defineMachine` tells the two apart by `Array.isArray`.
+//
+// `_tag` is spelled out so that the constraint has a shape of its own: the
+// generated reference prints that shape, and nothing at all without one.
+type Start<S, C> =
+  | Exclude<S & { readonly _tag: string }, readonly unknown[]>
+  | readonly [S & { readonly _tag: string }, readonly C[]];
+
+// Joined to what `init` returns. A property that State does not have, a
+// misspelled optional one say, becomes `never`, and the error lands on it.
+// TypeScript makes no such check on a value it infers a type from. With no such
+// property this is `unknown`, which leaves every other error as it was.
+type NoExtra<I, S> = I extends readonly [infer State, unknown]
+  ? [ExtraKeys<State, S>] extends [never]
+    ? unknown
+    : readonly [{ readonly [K in ExtraKeys<State, S>]: never }, unknown]
+  : [ExtraKeys<I, S>] extends [never]
+    ? unknown
+    : { readonly [K in ExtraKeys<I, S>]: never };
+type ExtraKeys<I, S> = I extends { readonly _tag: infer Tag }
+  ? Exclude<keyof I, KeysOf<S, Tag>>
+  : never;
+type KeysOf<S, Tag> = S extends { readonly _tag: infer T }
+  ? Tag extends T
+    ? keyof S
+    : never
+  : never;
+
+// `subs` left out leaves `Subs` at `unknown`. A machine that starts with a State
+// alone then has no Sub to run; the pair keeps the `Sub` it has always had.
+type TableSub<I, Subs, U extends Sub> = [unknown, I] extends [
+  Subs,
+  readonly unknown[],
+]
+  ? U
+  : [unknown] extends [Subs]
+    ? Sub<never>
+    : U;
+
+// What a machine beside a typed table has besides `init` and `update`. `U` and
+// `Ctx` are inferred as in every other form.
+type TableRest<
+  S extends { _tag: string },
+  M extends { _tag: string },
+  C extends Cmd,
+  U extends Sub,
+  Ctx,
+> = Omit<
+  Machine<NoInfer<S>, NoInfer<M>, NoInfer<C>, U, Ctx>,
+  "init" | "update"
+>;
+
+// The machine for a definition whose `init` may return the State alone: a copy
+// whose `init` always returns `[State, Cmd[]]`, so every reader gets the tuple.
+// The definition is left as its author wrote it, because its type still says what
+// its own `init` returns. The copy keeps every property as it was declared.
+const pairedInits = new WeakSet<object>();
+function withPairedInit<S, C, Ctx, T extends object>(
+  definition: T & { init: (loaded: S | null, ctx: Ctx) => Start<S, C> },
+): T {
+  const { init } = definition;
+  function paired(this: unknown, loaded: S | null, ctx: Ctx): unknown {
+    // On the machine itself `this` is the author's object, private fields and all.
+    const start: unknown = init.call(
+      this === machine ? definition : this,
+      loaded,
+      ctx,
+    );
+    // Only a tagged State counts as a State returned alone. Anything else is
+    // passed on for the reader to refuse.
+    const alone =
+      typeof start === "object" &&
+      start !== null &&
+      !Array.isArray(start) &&
+      "_tag" in start;
+    return alone ? [start, []] : start;
+  }
+  const machine: T = Object.create(Object.getPrototypeOf(definition), {
+    ...Object.getOwnPropertyDescriptors(definition),
+    init: {
+      value: paired,
+      enumerable: Object.prototype.propertyIsEnumerable.call(
+        definition,
+        "init",
+      ),
+      writable: true,
+      configurable: true,
+    },
+  });
+  pairedInits.add(paired);
+  return machine;
+}
+
 // `types` + `cmds` — `C` and the settled half of `M` derive from the defs.
 /**
  * Define a machine: its `init`, its `update` (a reducer or a transitions
@@ -1529,10 +1695,12 @@ export function defineMachine<
   U extends Sub = Sub<never>,
   Ctx = unknown,
 >(
-  m: NoInfer<Omit<Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>, "cmds">> & {
-    readonly types: MachineTypes<S, M, Cmd<never>, U, Ctx>;
-    readonly cmds: readonly D[];
-  },
+  m:
+    | (NoInfer<Omit<Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>, "cmds">> & {
+        readonly types: MachineTypes<S, M, Cmd<never>, U, Ctx>;
+        readonly cmds: readonly D[];
+      })
+    | TableContext<S>,
 ): Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>;
 // `types` without `cmds` — `C` comes from `types.cmd`.
 export function defineMachine<
@@ -1546,6 +1714,48 @@ export function defineMachine<
     readonly types: MachineTypes<S, M, C, U, Ctx>;
   },
 ): Machine<S, M, C, U, Ctx>;
+
+// Table form — `update` was typed on its own as `Transitions<S, M, C>`.
+/**
+ * Define a machine from a table typed on its own as `Transitions<S, M, C>`. The
+ * table names every type, so `init` needs no annotation. It returns the State
+ * alone when it starts no Cmd, or `[state, cmds]`:
+ *
+ * ```ts
+ * defineMachine({ init: () => ({ _tag: "viewing", text: "" }), update });
+ * ```
+ *
+ * The machine is a new object whose `init` always returns `[state, cmds]`. The
+ * object you passed in is not changed.
+ *
+ * Two starts need the longer form:
+ *
+ * - A State that is itself an array is written `[state, []]`, because an array
+ *   is read as the pair.
+ * - In a call assigned to an annotated `Machine<…>`, a State returned alone needs
+ *   `init: (): State => …`. The annotation's Sub is then `Sub<never>`, not
+ *   `never`. Leaving the annotation out needs neither.
+ */
+export function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  const I extends Start<S, C>,
+  U extends Sub,
+  Ctx,
+  Subs,
+>(
+  // Conditional as a whole, so that an `init` with a parameter is read once `S`
+  // is known.
+  m: [S] extends [{ _tag: string }]
+    ? TableRest<S, M, C, U, Ctx> & {
+        init: (loaded: NoInfer<S> | null, ctx: Ctx) => I & NoExtra<I, S>;
+        update: Transitions<S, M, C>;
+        readonly types?: never;
+        readonly subs?: Subs;
+      }
+    : never,
+): Machine<S, M, C, TableSub<I, Subs, U>, Ctx>;
 
 // `cmds`-form overloads — the machine names its typed Cmd constructors
 // (`Cmd.define`) and the effect half of its shape is DERIVED (ADR 0014): `C` is
@@ -1614,6 +1824,33 @@ export function defineMachine<
     update: Reducer<S, M, C>;
   },
 ): Machine<S, M, C, U, Ctx>;
+// Error-reporting overload — it accepts nothing the ones above refused, which is
+// why it refuses `types` beside a typed table: the `types` forms check that. For a
+// typed table (`TS` inferred from it) it repeats the table form, so a wrong
+// `init` is reported at the wrong value; for anything else it repeats the
+// reducer form above. The table has type parameters of its own because `S`, `M`
+// and `C` are also inferred from `init`, the value being reported.
+export function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  U extends Sub,
+  Ctx,
+  TS,
+  TM extends { _tag: string },
+  TC extends Cmd,
+  const TI extends Start<TS, TC>,
+>(
+  m: [TS] extends [{ _tag: string }]
+    ? TableRest<TS, TM, TC, U, Ctx> & {
+        init: (loaded: NoInfer<TS> | null, ctx: Ctx) => TI & NoExtra<TI, TS>;
+        update: Transitions<TS, TM, TC>;
+        readonly types?: never;
+      }
+    : Omit<Machine<S, M, C, U, Ctx>, "update"> & {
+        update: Reducer<S, M, C>;
+      },
+): Machine<S, M, C, U, Ctx>;
 // Implementation signature — accepts both via the union on `Machine.update`.
 export function defineMachine<
   S,
@@ -1621,24 +1858,33 @@ export function defineMachine<
   C extends Cmd,
   U extends Sub,
   Ctx,
->(m: Machine<S, M, C, U, Ctx>): Machine<S, M, C, U, Ctx> {
+>(
+  m: Omit<Machine<S, M, C, U, Ctx>, "init"> & {
+    init: (loaded: S | null, ctx: Ctx) => Start<S, C>;
+  },
+): Machine<S, M, C, U, Ctx> {
   // One name, one Cmd: refused here, where the author wrote the list, rather
   // than when an engine first reads it. A machine that skips this call meets
   // the same rule at `run` and `drive`.
   assertDistinctCmdNames(m.cmds ?? []);
+  const form = m.__form ?? detectUpdateForm(m.update as object);
+  // Pair a State returned alone ONCE, here. `init` is not called, a machine that
+  // was already paired is not copied again, and a flat machine never is.
+  const machine =
+    form === "transitions" && !pairedInits.has(m.init) ? withPairedInit(m) : m;
   // Tag the update form ONCE, here at the typed construction boundary, so no
   // downstream reader re-derives it structurally. Non-enumerable so it does not
   // serialize, show up in `Object.keys`, or collide with a Msg._tag key.
   // Idempotent under re-wrap (`defineMachine(defineMachine(m))`).
-  if (m.__form === undefined) {
-    Object.defineProperty(m, "__form", {
-      value: detectUpdateForm(m.update as object),
+  if (machine.__form === undefined) {
+    Object.defineProperty(machine, "__form", {
+      value: form,
       enumerable: false,
       writable: false,
       configurable: true,
     });
   }
-  return m;
+  return machine as Machine<S, M, C, U, Ctx>;
 }
 
 // === asReducer: the validated minting path for a reducer ===

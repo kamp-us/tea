@@ -1518,7 +1518,7 @@ export type Reducer<S, M extends { _tag: string }, C extends Cmd> = {
 export type Transitions<
   S extends { _tag: string },
   M extends { _tag: string },
-  C extends Cmd,
+  C extends Cmd = never,
 > = {
   [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]>;
 };
