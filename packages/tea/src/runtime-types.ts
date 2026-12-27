@@ -1516,6 +1516,83 @@ export type MachineTypes<
   readonly ctx?: Ctx;
 };
 
+// === A table typed on its own names the machine ===
+//
+//   const update: Transitions<State, Msg, Cmds> = { … };
+//   defineMachine({ init: () => [{ _tag: "viewing" }, []], update });
+//
+// The table's type already carries `S`, `M` and `C`, so it is the one inference
+// site, and `init` is only checked against it (`TableMachine`). Three facts
+// about the compiler shape how that is written; `src/typed-table-init.test.ts`
+// pins what follows from each.
+//
+// 1. TypeScript works out the return type of a parameterless `init` once, while
+//    it tries the FIRST overload and no type argument is known, and reuses it
+//    for every later overload. With nothing to say otherwise,
+//    `{ _tag: "viewing" }` is fixed there as `{ _tag: string }`. So the first
+//    overload also offers `TableContext`, which nothing can satisfy: it is read
+//    only as the contextual type of an `init` written beside a typed table, and
+//    keeps that `init`'s literals. Every other machine must keep its widening:
+//    a flat `init: () => [{ n: 0 }, []]` means `{ n: number }`.
+// 2. A failed call reports the LAST overload, so the last one checks a typed
+//    table too. The error then lands on the wrong value in `init`.
+// 3. A failed call takes its completions from the FIRST overload, so that one
+//    stays the `types` + `cmds` form.
+//
+// The two signatures added for this take four and eight type arguments, so a
+// call that spells out `defineMachine<S, M, C, U, Ctx>` never considers them.
+
+/**
+ * A contextual type that keeps every literal it meets, whatever its value: any
+ * string pattern keeps a string literal, any number a number literal.
+ */
+type KeepLiterals =
+  | `${number}`
+  | 0
+  | boolean
+  | readonly [KeepLiterals?, ...KeepLiterals[]]
+  | { readonly [key: string]: KeepLiterals };
+
+// Joined to the first overload's parameter while `S` is unknown. TypeScript
+// narrows that union as it reads the call: an `update` that names a table whose
+// cells return `SyncReturn` (the `then` below) picks the first member here; any
+// other call writes no `__form`, which drops both. The second member only makes
+// `update` a property TypeScript discriminates on. No call satisfies either:
+// `__form` is stamped by `defineMachine` and never written by hand.
+type TableContext<S> = [S] extends [{ _tag: string }]
+  ? never
+  :
+      | {
+          readonly __form: true;
+          init: (
+            loaded: unknown,
+            ctx: unknown,
+          ) => readonly [KeepLiterals, readonly KeepLiterals[]];
+          update: {
+            readonly [state: string]: {
+              readonly [msg: string]:
+                | ((...args: never[]) => { readonly then?: never })
+                | undefined;
+            };
+          };
+        }
+      | { readonly __form: false; update: null };
+
+// A machine whose `S`, `M` and `C` come from `update` alone. `Ctx` still comes
+// from an annotated `ctx` parameter on `init`.
+type TableMachine<
+  S extends { _tag: string },
+  M extends { _tag: string },
+  C extends Cmd,
+  Ctx,
+> = Omit<NoInfer<Machine<S, M, C, Sub, Ctx>>, "init" | "update"> & {
+  init: (
+    loaded: NoInfer<S> | null,
+    ctx: Ctx,
+  ) => NoInfer<readonly [S, readonly C[]]>;
+  update: Transitions<S, M, C>;
+};
+
 // `types` + `cmds` — `C` and the settled half of `M` derive from the defs.
 /**
  * Define a machine: its `init`, its `update` (a reducer or a transitions
@@ -1529,10 +1606,12 @@ export function defineMachine<
   U extends Sub = Sub<never>,
   Ctx = unknown,
 >(
-  m: NoInfer<Omit<Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>, "cmds">> & {
-    readonly types: MachineTypes<S, M, Cmd<never>, U, Ctx>;
-    readonly cmds: readonly D[];
-  },
+  m:
+    | (NoInfer<Omit<Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>, "cmds">> & {
+        readonly types: MachineTypes<S, M, Cmd<never>, U, Ctx>;
+        readonly cmds: readonly D[];
+      })
+    | TableContext<S>,
 ): Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>;
 // `types` without `cmds` — `C` comes from `types.cmd`.
 export function defineMachine<
@@ -1546,6 +1625,20 @@ export function defineMachine<
     readonly types: MachineTypes<S, M, C, U, Ctx>;
   },
 ): Machine<S, M, C, U, Ctx>;
+
+// Table form — `update` was typed on its own as `Transitions<S, M, C>`.
+export function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  Ctx,
+>(
+  // Conditional as a whole, so that an `init` with a parameter is read once `S`
+  // is known.
+  m: [S] extends [{ _tag: string }]
+    ? TableMachine<S, M, C, Ctx> & { readonly types?: never }
+    : never,
+): Machine<S, M, C, Sub, Ctx>;
 
 // `cmds`-form overloads — the machine names its typed Cmd constructors
 // (`Cmd.define`) and the effect half of its shape is DERIVED (ADR 0014): `C` is
@@ -1613,6 +1706,27 @@ export function defineMachine<
   m: Omit<Machine<S, M, C, U, Ctx>, "update"> & {
     update: Reducer<S, M, C>;
   },
+): Machine<S, M, C, U, Ctx>;
+// Error-reporting overload — it accepts nothing the ones above refused. For a
+// typed table (`TS` inferred from it) it repeats the table form, so a wrong
+// `init` is reported at the wrong value; for anything else it repeats the
+// reducer form above. The table has type parameters of its own because `S`, `M`
+// and `C` are also inferred from `init`, the value being reported.
+export function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  U extends Sub,
+  Ctx,
+  TS,
+  TM extends { _tag: string },
+  TC extends Cmd,
+>(
+  m: [TS] extends [{ _tag: string }]
+    ? TableMachine<TS, TM, TC, Ctx> & { readonly types?: unknown }
+    : Omit<Machine<S, M, C, U, Ctx>, "update"> & {
+        update: Reducer<S, M, C>;
+      },
 ): Machine<S, M, C, U, Ctx>;
 // Implementation signature — accepts both via the union on `Machine.update`.
 export function defineMachine<

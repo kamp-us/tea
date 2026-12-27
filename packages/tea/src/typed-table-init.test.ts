@@ -1,0 +1,378 @@
+// A `Transitions` table typed on its own, handed to `defineMachine` beside a
+// plain `init`: the table names State, Msg and Cmd, so nothing is written twice.
+//
+// The accepted calls are real code here, so `pnpm typecheck:test` compiles them.
+// The refused ones are compiled from text, because what matters is WHERE the
+// error lands: on the wrong value, as it does when `init` is annotated.
+
+import { join } from "node:path";
+import ts from "typescript";
+import { describe, expect, expectTypeOf, it } from "vitest";
+import { cacheDir, inMemoryProgram, PKG_ROOT } from "./docs/in-memory-program";
+import {
+  type Cmd,
+  defineMachine,
+  type Machine,
+  type NoCtx,
+  type Reducer,
+  replay,
+  type Sub,
+  type Transitions,
+} from "./index";
+
+type Doc =
+  | { readonly _tag: "viewing"; readonly text: string }
+  | {
+      readonly _tag: "editing";
+      readonly draft: string;
+      readonly decision: "undecided" | "keep_draft";
+    }
+  | { readonly _tag: "closed" };
+type DocMsg =
+  | { readonly _tag: "edit"; readonly draft: string }
+  | { readonly _tag: "removed_remotely" };
+type Load = {
+  readonly _tag: "load";
+  readonly id: string;
+  readonly from: "cache" | "server";
+};
+
+const pure: Transitions<Doc, DocMsg, Cmd<never>> = {
+  viewing: {
+    edit: (_s, m) => [
+      { _tag: "editing", draft: m.draft, decision: "undecided" },
+      [],
+    ],
+    removed_remotely: () => [{ _tag: "closed" }, []],
+  },
+  // `edit` is left out: a cell is optional, a row is not.
+  editing: {
+    removed_remotely: (s) => [{ ...s, decision: "keep_draft" }, []],
+  },
+  closed: {},
+};
+const loading: Transitions<Doc, DocMsg, Load> = {
+  viewing: {
+    edit: (s, m) => [
+      { _tag: "editing", draft: m.draft, decision: "undecided" },
+      [{ _tag: "load", id: s.text, from: "server" }],
+    ],
+    removed_remotely: () => [{ _tag: "closed" }, []],
+  },
+  editing: {},
+  closed: {},
+};
+
+describe("a typed table and a plain init", () => {
+  const doc = defineMachine({
+    init: () => [{ _tag: "viewing", text: "hello" }, []],
+    update: pure,
+  });
+
+  it("infers every type from the table", () => {
+    expectTypeOf(doc).toEqualTypeOf<
+      Machine<Doc, DocMsg, Cmd<never>, Sub, unknown>
+    >();
+    const annotated = defineMachine({
+      init: (): readonly [Doc, readonly Cmd<never>[]] => [
+        { _tag: "viewing", text: "hello" },
+        [],
+      ],
+      update: pure,
+    });
+    expectTypeOf(doc).toEqualTypeOf(annotated);
+  });
+
+  it("closes a viewed document that is removed remotely", () => {
+    const { state } = replay(doc, {
+      ctx: {},
+      msgs: [{ _tag: "removed_remotely" }],
+    });
+    expect(state).toEqual({ _tag: "closed" });
+  });
+
+  it("keeps the draft of an edited one, changing only its decision", () => {
+    const edit = { _tag: "edit", draft: "mine" } as const;
+    const before = replay(doc, { ctx: {}, msgs: [edit] }).state;
+    const after = replay(doc, {
+      ctx: {},
+      msgs: [edit, { _tag: "removed_remotely" }],
+    }).state;
+    expect(before).toEqual({
+      _tag: "editing",
+      draft: "mine",
+      decision: "undecided",
+    });
+    expect(after).toEqual({ ...before, decision: "keep_draft" });
+  });
+
+  it("refuses a second removal once closed", () => {
+    expect(() =>
+      replay(doc, {
+        ctx: {},
+        msgs: [{ _tag: "removed_remotely" }, { _tag: "removed_remotely" }],
+      }),
+    ).toThrow(/removed_remotely/);
+  });
+
+  it("takes an initial command", () => {
+    const loader = defineMachine({
+      init: () => [
+        { _tag: "viewing", text: "" },
+        [{ _tag: "load", id: "doc-1", from: "cache" }],
+      ],
+      update: loading,
+    });
+    expectTypeOf(loader).toEqualTypeOf<
+      Machine<Doc, DocMsg, Load, Sub, unknown>
+    >();
+    expect(replay(loader, { ctx: {}, msgs: [] }).cmds).toEqual([
+      { _tag: "load", id: "doc-1", from: "cache" },
+    ]);
+  });
+
+  it("takes a loaded state, a ctx, and either property order", () => {
+    const restored = defineMachine({
+      update: loading,
+      init: (loaded, ctx: { readonly title: string }) => [
+        loaded ?? { _tag: "viewing", text: ctx.title },
+        [],
+      ],
+    });
+    expectTypeOf(restored).toEqualTypeOf<
+      Machine<Doc, DocMsg, Load, Sub, { readonly title: string }>
+    >();
+    const phases = [
+      defineMachine({
+        init: () => [{ _tag: "editing", draft: "", decision: "undecided" }, []],
+        update: loading,
+      }),
+      defineMachine({ init: () => [{ _tag: "closed" }, []], update: loading }),
+    ];
+    expect(phases.map((m) => m.init(null, {})[0]._tag)).toEqual([
+      "editing",
+      "closed",
+    ]);
+  });
+});
+
+describe("the forms that never needed the table", () => {
+  type Inc = { readonly _tag: "inc"; readonly by: number };
+
+  it("still widens the literals of a flat init", () => {
+    const counter = defineMachine({
+      init: () => [{ n: 0, label: "a" }, []],
+      update: {
+        inc: (s, m: Inc) => [{ n: s.n + m.by, label: "b" }, []],
+      },
+    });
+    expectTypeOf(counter.init(null, {})[0]).toEqualTypeOf<{
+      n: number;
+      label: string;
+    }>();
+    const reducer: Reducer<{ n: number }, Inc, Cmd<never>> = {
+      inc: (s, m) => [{ n: s.n + m.by }, []],
+    };
+    expectTypeOf(
+      defineMachine({ init: () => [{ n: 0 }, []], update: reducer }),
+    ).toEqualTypeOf<Machine<{ n: number }, Inc, Cmd<never>, Sub, unknown>>();
+  });
+
+  it("still takes a table nobody annotated", () => {
+    const loose = {
+      on: {
+        halt: (s: {
+          _tag: string;
+        }): readonly [{ _tag: string }, readonly never[]] => [s, []],
+      },
+    };
+    const m = defineMachine({
+      init: () => [{ _tag: "on" }, []],
+      update: loose,
+    });
+    expectTypeOf(m.init(null, {})[0]).toEqualTypeOf<{ _tag: string }>();
+  });
+
+  it("still takes explicit type arguments", () => {
+    const explicit = defineMachine<Doc, DocMsg, Load, never, NoCtx>({
+      init: () => [{ _tag: "closed" }, []],
+      update: loading,
+    });
+    expectTypeOf(explicit).toEqualTypeOf<
+      Machine<Doc, DocMsg, Load, never, NoCtx>
+    >();
+  });
+});
+
+// ── what the compiler says ──────────────────────────────────────────────────
+
+const dir = cacheDir("typed-table-init");
+const file = join(dir, "doc.ts");
+const PRELUDE = `import { defineMachine, type Transitions } from "@kampus/tea";
+type Doc =
+  | { readonly _tag: "viewing"; readonly text: string }
+  | { readonly _tag: "editing"; readonly draft: string }
+  | { readonly _tag: "closed" };
+type DocMsg = { readonly _tag: "edit"; readonly draft: string } | { readonly _tag: "removed" };
+type Load = { readonly _tag: "load"; readonly id: string; readonly from: "cache" | "server" };
+export const update: Transitions<Doc, DocMsg, Load> = { viewing: {}, editing: {}, closed: {} };
+void defineMachine;
+`;
+
+/** Each diagnostic: the source from where it starts to the end of the line, and its last line. */
+const refusals = (body: string): { at: string; says: string }[] => {
+  const text = PRELUDE + body;
+  const program = inMemoryProgram(dir, new Map([[file, text]]));
+  return ts.getPreEmitDiagnostics(program).map((d) => ({
+    at: text.slice(d.start ?? 0).split("\n")[0] ?? "",
+    says: (
+      ts
+        .flattenDiagnosticMessageText(d.messageText, "\n")
+        .split("\n")
+        .find((line) => /^\s*(Type|Property|Object literal)/.test(line)) ?? ""
+    ).trim(),
+  }));
+};
+
+const call = (init: string): string =>
+  `export const m = defineMachine({ init: () => ${init}, update });`;
+const annotated = (init: string): string =>
+  `export const m = defineMachine({ init: (): readonly [Doc, readonly Load[]] => ${init}, update });`;
+
+describe("a wrong init is refused at the wrong value", () => {
+  it.each([
+    [
+      "a phase the table does not have",
+      `[{ _tag: "viewng", text: "" }, []]`,
+      `_tag: "viewng"`,
+      `Type '"viewng"' is not assignable to type `,
+    ],
+    [
+      "a command payload of the wrong type",
+      `[{ _tag: "closed" }, [{ _tag: "load", id: 5, from: "cache" }]]`,
+      "id: 5",
+      "Type 'number' is not assignable to type 'string'.",
+    ],
+    [
+      "a command payload outside its union",
+      `[{ _tag: "closed" }, [{ _tag: "load", id: "a", from: "disk" }]]`,
+      `from: "disk"`,
+      `Type '"disk"' is not assignable to type '"cache" | "server"'.`,
+    ],
+    [
+      "a command the table does not emit",
+      `[{ _tag: "closed" }, [{ _tag: "laod" }]]`,
+      `_tag: "laod"`,
+      `Type '"laod"' is not assignable to type '"load"'.`,
+    ],
+  ])("%s, where the annotated call reports it", (_name, init, at, says) => {
+    for (const body of [call(init), annotated(init)]) {
+      const found = refusals(body);
+      expect(found).toHaveLength(1);
+      expect(found[0]?.at.startsWith(at)).toBe(true);
+      expect(found[0]?.says).toContain(says);
+    }
+  });
+
+  it("leaves the table's own refusals on the table", () => {
+    const table = (rows: string): string =>
+      `export const t: Transitions<Doc, DocMsg, Load> = ${rows};`;
+    const [misspelled] = refusals(
+      table(
+        `{ viewing: { edt: () => [{ _tag: "closed" }, []] }, editing: {}, closed: {} }`,
+      ),
+    );
+    expect(misspelled?.at.startsWith("edt")).toBe(true);
+    const [missing] = refusals(table(`{ viewing: {}, editing: {} }`));
+    expect(missing?.at.startsWith("t: Transitions")).toBe(true);
+    expect(missing?.says).toContain("Property 'closed' is missing");
+    expect(refusals(table(`{ viewing: {}, editing: {}, closed: {} }`))).toEqual(
+      [],
+    );
+  });
+});
+
+describe("in an editor", () => {
+  let text = "";
+  let version = 0;
+  const { options } = ts.parseJsonConfigFileContent(
+    ts.readConfigFile(join(PKG_ROOT, "tsconfig.test.json"), ts.sys.readFile)
+      .config,
+    // Only the options are read; the program is the one file below.
+    { ...ts.sys, readDirectory: () => [file] },
+    PKG_ROOT,
+  );
+  const service = ts.createLanguageService({
+    readFile: ts.sys.readFile,
+    readDirectory: ts.sys.readDirectory,
+    directoryExists: ts.sys.directoryExists,
+    getDirectories: ts.sys.getDirectories,
+    getScriptFileNames: () => [file],
+    getScriptVersion: (path) => (path === file ? String(version) : "0"),
+    getScriptSnapshot: (path) => {
+      const body = path === file ? text : ts.sys.readFile(path);
+      return body === undefined
+        ? undefined
+        : ts.ScriptSnapshot.fromString(body);
+    },
+    fileExists: (path) => path === file || ts.sys.fileExists(path),
+    getCurrentDirectory: () => PKG_ROOT,
+    getCompilationSettings: () => options,
+    getDefaultLibFileName: ts.getDefaultLibFilePath,
+  });
+  /** Load `body` with its `‸` taken out, and return where it was. */
+  const caret = (body: string): number => {
+    const at = PRELUDE.length + body.indexOf("‸");
+    text = PRELUDE + body.replace("‸", "");
+    version += 1;
+    return at;
+  };
+  const offered = (body: string): string[] =>
+    (service.getCompletionsAtPosition(file, caret(body), {})?.entries ?? [])
+      .filter((entry) => entry.kind !== ts.ScriptElementKind.constElement)
+      .map((entry) => entry.name);
+  const hover = (body: string): string =>
+    ts
+      .displayPartsToString(
+        service.getQuickInfoAtPosition(file, caret(body))?.displayParts,
+      )
+      .replace(/\s+/g, " ");
+
+  it("offers the starting phases and the command's payload", () => {
+    expect(offered(call(`[{ _tag: "‸" }, []]`)).sort()).toEqual([
+      "closed",
+      "editing",
+      "viewing",
+    ]);
+    expect(
+      offered(
+        call(`[{ _tag: "closed" }, [{ _tag: "load", id: "", from: "‸" }]]`),
+      ).sort(),
+    ).toEqual(["cache", "server"]);
+  });
+
+  it("hovers as the machine, and narrows by phase", () => {
+    const made = call(`[{ _tag: "closed" }, []]`);
+    expect(hover(`${made}\n‸m;`)).toBe(
+      "const m: Machine<Doc, DocMsg, Load, Sub, unknown>",
+    );
+    expect(
+      hover(
+        `${made}\nconst [s] = m.init(null, {}); if (s._tag === "editing") ‸s;`,
+      ),
+    ).toBe(`const s: { readonly _tag: "editing"; readonly draft: string; }`);
+  });
+
+  // A call that does not compile yet takes its completions from the first
+  // overload, so that overload has to stay the `types` + `cmds` form.
+  it("still completes a `types` machine that is half written", () => {
+    expect(offered(`defineMachine({ types: { ‸ } });`)).toEqual(
+      expect.arrayContaining(["model", "msg", "cmd", "sub", "ctx"]),
+    );
+    expect(
+      offered(
+        `defineMachine<{ n: number }, DocMsg, Load, never, {}>({ init: () => [{ n: 0 }, []], update: { ‸ } });`,
+      ),
+    ).toEqual(expect.arrayContaining(["edit", "removed"]));
+  });
+});
