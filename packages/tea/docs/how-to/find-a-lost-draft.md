@@ -175,6 +175,6 @@ debug from a recording with its own anchor.
 
 ## Further reading
 
-- [Preview an edit](./preview-an-edit.md): the corrected table, asked
-  before and after the removal.
+- [Preview an edit](./preview-an-edit.md): build on this decision, and
+  ask again when the edit is delivered.
 - [Replay a recorded run in a test](./replay-in-a-test.md): keep this recording as a test.
