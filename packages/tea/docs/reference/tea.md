@@ -3125,7 +3125,12 @@ type TimerSub<M> = Sub<"timer", TimerDeps<M>>
 ### `Transitions`
 
 ```ts
-type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
+type Transitions<
+  S extends { _tag: string },
+  M extends { _tag: string },
+  C extends Cmd,
+  R extends { [P in keyof R]-?: P extends S["_tag"] ? M["_tag"] : never } = Record<never, never>,
+> = { [P in S["_tag"]]: Flatten<Partial<ExhaustiveTransitions<S, M, C>[P]> & Pick<ExhaustiveTransitions<S, M, C>[P], Extract<M["_tag"], RequiredAt<R, P>>>> }
 ```
 
 <a id="Transport"></a>

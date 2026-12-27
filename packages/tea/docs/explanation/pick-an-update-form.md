@@ -116,6 +116,35 @@ const update: Transitions<State, Msg, Cmds> = {
 };
 ```
 
+## Requiring the cells you promised
+
+An optional cell can also be dropped by accident. If a button, an API or another
+machine relies on `done` accepting `collect`, name that cell in the fourth type
+argument:
+
+```ts
+const update = {
+  idle: { insert_coin: () => [{ _tag: "brewing", ms: 0 }, []] },
+  brewing: { tick: (s) => [{ _tag: "done", cups: 1 }, []] },
+  done: {}, // error TS2741: Property 'collect' is missing
+} satisfies Transitions<State, Msg, Cmds, { done: "collect" }>;
+```
+
+A `collect` cell in another row does not satisfy it. Every cell you do not name
+stays optional, including the others on `done`, and leaving one out is still a
+refusal.
+
+- `{ done: "collect" | "tick" }` requires both cells.
+- `Record<"done" | "failed", "collect">` requires `collect` in each of those states.
+- A union of policies requires every cell that any member names.
+- An empty policy, or a message filter that comes out as `never`, requires nothing.
+
+A state or message that does not exist is a compile error. The check covers only
+whether the cell is there. It does not check what the cell does, and it adds
+nothing at runtime: the machine still refuses a missing cell with `NoCellError`.
+The promise lives on the table you check with it, so `defineMachine` neither asks
+for it nor keeps it.
+
 ## Getting the old floor back, per machine
 
 Some tables genuinely want the compiler to force a decision on every
