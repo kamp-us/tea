@@ -20,6 +20,9 @@ const request = z.discriminatedUnion("status", [
 ]);
 const notebookState = z.object({ requests: z.record(z.string(), request) });
 export type NotebookState = z.infer<typeof notebookState>;
+// Prefixed, so an id such as "toString" or "__proto__" never names a property
+// every object already has.
+const keyOf = (requestId: string) => `request:${requestId}`;
 
 const saveInput = z.object({ requestId: z.string(), text: z.string() });
 export const save = Cmd.define("save", {
@@ -30,7 +33,7 @@ export const save = Cmd.define("save", {
     keep: (cmd) => cmd, // The log writes the whole Cmd.
     restore: (cmd, state) => {
       const { requests } = state as NotebookState;
-      const status = requests[cmd.requestId]?.status;
+      const status = requests[keyOf(cmd.requestId)]?.status;
       // Retire only this request's completed work. With no answer in the
       // State, the write may or may not have happened: hand the Cmd out again.
       return status === "saved" || status === "failed" ? null : cmd;
@@ -53,12 +56,12 @@ export const notebook = defineMachine({
   init: (loaded) => [loaded ?? { requests: {} }, []],
   update: {
     save_requested: (s, { requestId, text }) =>
-      s.requests[requestId] === undefined
+      s.requests[keyOf(requestId)] === undefined
         ? [
             {
               requests: {
                 ...s.requests,
-                [requestId]: { status: "saving", text },
+                [keyOf(requestId)]: { status: "saving", text },
               },
             },
             [save({ requestId, text })],
@@ -68,7 +71,7 @@ export const notebook = defineMachine({
       {
         requests: {
           ...s.requests,
-          [requestId]: { status: "saved", text, note: value.note },
+          [keyOf(requestId)]: { status: "saved", text, note: value.note },
         },
       },
       [],
@@ -77,7 +80,7 @@ export const notebook = defineMachine({
       {
         requests: {
           ...s.requests,
-          [requestId]: { status: "failed", text, reason: error._tag },
+          [keyOf(requestId)]: { status: "failed", text, reason: error._tag },
         },
       },
       [],

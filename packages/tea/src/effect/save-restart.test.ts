@@ -300,7 +300,7 @@ async function repeatThenAskAnew(
 ) {
   const before = calls.length;
   await live.request("milk-1", "milk");
-  expect(live.getState().requests["milk-1"]).toEqual({
+  expect(live.getState().requests["request:milk-1"]).toEqual({
     status: "saved",
     text: "milk",
     note: 7,
@@ -311,7 +311,7 @@ async function repeatThenAskAnew(
 
   await live.request("milk-2", "milk");
   await vi.waitFor(() =>
-    expect(live.getState().requests["milk-2"]).toEqual({
+    expect(live.getState().requests["request:milk-2"]).toEqual({
       status: "saved",
       text: "milk",
       note: 8,
@@ -353,12 +353,14 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
     expect(woken.decisions).toEqual([
       {
         requestId: "milk-1",
-        state: { requests: { "milk-1": saving() } },
+        state: { requests: { "request:milk-1": saving() } },
         retired: false,
       },
     ]);
     await vi.waitFor(() =>
-      expect(woken.live.getState().requests["milk-1"]).toEqual(saved(7)),
+      expect(woken.live.getState().requests["request:milk-1"]).toEqual(
+        saved(7),
+      ),
     );
     await repeatThenAskAnew(woken.live, woken.calls, remote);
     expect(await woken.settle()).toEqual({
@@ -401,7 +403,7 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
     });
     // Where the wake finds the answer: in the checkpoint, or only by replaying the tail.
     const inCheckpoint = {
-      requests: { "milk-1": log.applied.length ? saved(7) : saving() },
+      requests: { "request:milk-1": log.applied.length ? saved(7) : saving() },
     };
     expect(await checkpointed(journal)).toEqual(
       snapshotEvery === 1 ? inCheckpoint : undefined,
@@ -412,7 +414,7 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
     expect(woken.decisions).toEqual([
       {
         requestId: "milk-1",
-        state: { requests: { "milk-1": saved(7) } },
+        state: { requests: { "request:milk-1": saved(7) } },
         retired: true,
       },
     ]);
@@ -490,9 +492,9 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
     // Both milk saves are decided against one State, after both pending inputs.
     const state = {
       requests: {
-        "milk-1": saved(7),
-        "milk-2": saving(),
-        "eggs-1": saving("eggs"),
+        "request:milk-1": saved(7),
+        "request:milk-2": saving(),
+        "request:eggs-1": saving("eggs"),
       },
     };
     expect(
@@ -547,24 +549,47 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
   });
 });
 
-it("examples/save-note.ts opens a notebook as the page shows", async () => {
+it.each([
+  "milk-1",
+  // Names every plain object already answers to.
+  "toString",
+  "constructor",
+  "__proto__",
+])("examples/save-note.ts saves %s once across a reopen, as the page shows", async (id) => {
   const journal = memoryJournal();
   const remote = receiver();
   const saveOnce = vi.fn(async (requestId: string) => remote.save(requestId));
   const first = await openNotebook(journal, saveOnce);
-  await first.dispatch(requested("milk-1", "milk"));
+  await first.dispatch(requested(id, "milk"));
   await first.stop();
 
   const again = await openNotebook(journal, saveOnce);
-  await again.dispatch(requested("milk-1", "milk"));
+  await again.dispatch(requested(id, "milk"));
   await again.dispatch(requested("milk-2", "milk"));
   await again.stop();
-  expect(again.getState().requests).toEqual({
-    "milk-1": saved(7),
-    "milk-2": saved(8),
-  });
   expect(saveOnce.mock.calls).toEqual([
-    ["milk-1", "milk"],
+    [id, "milk"],
     ["milk-2", "milk"],
   ]);
+  const stored = [
+    [`request:${id}`, saved(7)],
+    ["request:milk-2", saved(8)],
+  ];
+  expect(Object.entries(again.getState().requests)).toEqual(stored);
+
+  // A checkpoint writes the State through its schema, and the next wake reads it back.
+  const checkpointing = await openPromise(
+    notebookStore(journal, 1),
+    async (cmd) => remote.save(cmd.requestId),
+  );
+  await checkpointing.request(id, "milk");
+  await checkpointing.stop();
+  expect(await checkpointed(journal)).toEqual({
+    requests: Object.fromEntries(stored),
+  });
+  const last = await openNotebook(journal, saveOnce);
+  await last.dispatch(requested(id, "milk"));
+  await last.stop();
+  expect(Object.entries(last.getState().requests)).toEqual(stored);
+  expect(saveOnce).toHaveBeenCalledTimes(2);
 });
