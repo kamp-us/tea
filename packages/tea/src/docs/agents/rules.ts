@@ -118,6 +118,16 @@ export const rules: readonly Rule[] = [
       "folding await store.readLog() from birth, which costs the whole history and runs messages today's update may refuse; logState(machine, store) starts at the newest checkpoint",
   },
   {
+    id: "restart",
+    when: "Restart a Node process and see what its run still owes before anything runs again",
+    use: "fileJournal",
+    from: "@kampus/tea/node",
+    page: "docs/how-to/restart-a-node-run.md",
+    instead:
+      "a snapshot plus your own pending list; pass eventSourcedStore(fileJournal(dir), schemas), never the journal itself, to run. logState and logLedger only read; run acts. One process at a time, or { fenced: true } on both",
+    example: { steps: 3 },
+  },
+  {
     id: "host-deadline",
     when: "The host must wake the machine at its next deadline after the call ends",
     use: "deadline.subs, deadline.exceeded",

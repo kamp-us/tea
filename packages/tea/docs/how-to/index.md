@@ -47,6 +47,10 @@ guides use are each defined in the [glossary](../glossary.md).
   storage can append atomically and read in order, write a `Journal` and use
   `eventSourcedStore` for a crash-safe log whose owed work survives. If you only
   keep the latest State, use a [`Store`](../glossary.md#store).
+- [Restart a Node run without repeating a write](./restart-a-node-run.md) — kill
+  a process part way, read its `fileJournal` log from a new one without acting,
+  then wake it: ask the receiver about each unanswered write by its key, and send
+  nothing again that cannot be looked up.
 - [Reopen an investigation with retained history](./reopen-a-retained-case.md) —
   run a file-journal case, recover settled evidence after completion, and attach
   a client to complete committed views.

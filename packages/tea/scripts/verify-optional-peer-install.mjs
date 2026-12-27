@@ -225,6 +225,7 @@ const pinned = [
   "zod",
   "fast-check",
   "@types/node",
+  "@types/ws",
   "@cloudflare/workers-types",
   // Newer than the SDK accepts is what step 4 may have picked.
   "@opentelemetry/api",
