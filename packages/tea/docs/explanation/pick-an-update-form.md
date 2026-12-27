@@ -136,17 +136,26 @@ refusal.
 
 - `{ done: "collect" | "tick" }` requires both cells.
 - `Record<"done" | "failed", "collect">` requires `collect` in each of those states.
-- A union of promises requires every cell that any member names.
-- An empty promise, or a message filter that comes out as `never`, requires nothing.
+- A union of these maps requires every cell that any member names.
+- `{}`, or a message filter that comes out as `never`, requires nothing.
 
-A state or message that does not exist is a compile error. Your State tags must be
-literals, as in any discriminated union: if `State["_tag"]` is plain `string`,
-there is no `done` row for the promise to check.
+The fourth argument is for a finite set of literal state tags and the messages
+you pick for them. A plain `string` State tag can apply a required cell to every
+row. `any`, or a `string` or template-literal key or message, can weaken the
+check, even as one member of a union.
+
+Name required cells only once the state and message tags are concrete. A tag that
+is still a type parameter can fail with TS2344. Generic payloads are fine, and the
+three-argument form still takes generic tags.
+
+A state or message that does not exist is a compile error. The error can be
+indirect: a misspelled tag may be reported as missing properties named after your
+real states.
 
 The check covers only whether the cell is there. It does not check what the cell
 does, and it adds nothing at runtime: the machine still refuses a missing cell
-with `NoCellError`. The promise lives on the table you check with it, so
-`defineMachine` neither asks for it nor keeps it.
+with `NoCellError`. The required cells belong to the table you check, so
+`defineMachine` neither asks for them nor keeps them.
 
 ## Getting the old floor back, per machine
 
