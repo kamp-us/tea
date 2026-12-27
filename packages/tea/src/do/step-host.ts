@@ -67,6 +67,7 @@
 import {
   type BootingRuntime,
   defineMachine,
+  type ExhaustiveTransitions,
   type Interpret,
   type Machine,
   type Sub,
@@ -885,7 +886,18 @@ export function stepLoopMachine<R, I, O>(): Machine<
   const overdue = (): readonly [S, readonly C[]] =>
     finish({ kind: "deadline_exceeded" });
 
-  const update: Transitions<S, M, C> = {
+  // Every phase must say what `deadline_passed` does; its other cells stay
+  // optional. The row is expanded so that a missing decision is a compile error
+  // on the row whose first line names it.
+  const update: {
+    [P in S["_tag"]]: Transitions<S, M, C>[P] &
+      Pick<
+        ExhaustiveTransitions<S, M, C>[P],
+        "deadline_passed"
+      > extends infer Row
+      ? { [K in keyof Row]: Row[K] }
+      : never;
+  } = {
     idle: {
       start: (_, m) => [
         {
