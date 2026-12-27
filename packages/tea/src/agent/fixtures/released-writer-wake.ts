@@ -1,15 +1,19 @@
 /**
- * Waking an agent run that a released build of tea logged and left inside its third model
- * call. Both engines' `logged-prompt.test.ts` hold a wake to the same outcome through this.
+ * Waking an agent run that a released build of tea logged and left inside a model call. Both engines' `logged-prompt.test.ts` hold a wake to the same outcome through this.
  */
-import { cpSync, mkdtempSync } from "node:fs";
+import { cpSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect } from "vitest";
 import { z } from "zod";
 import type { Cmd, Schema } from "../../index";
-import { logLedger, logState } from "../../index";
+import {
+  logLedger,
+  logState,
+  logUpdates,
+  StoreRefusedError,
+} from "../../index";
 import { fileJournal } from "../../node";
 import { eventSourcedStore } from "../../persistence";
 import { type AgentTurn, defineAgent, tool } from "../index";
@@ -73,6 +77,37 @@ const storeIn = (dir: string, snapshotEvery: number) =>
     snapshotEvery,
   });
 
+/** A copy of the log at `path` for a wake to append to, and its stores. */
+function copyOf(path: string, snapshotEvery: number) {
+  const dir = mkdtempSync(join(tmpdir(), "tea-released-writer-"));
+  cpSync(
+    fileURLToPath(
+      new URL(`./written-by-old-writers/${path}/`, import.meta.url),
+    ),
+    dir,
+    { recursive: true },
+  );
+  return {
+    store: () => storeIn(dir, snapshotEvery),
+    /** Every file of the journal, by name, byte for byte. */
+    bytes: () =>
+      readdirSync(dir)
+        .sort()
+        .map((file) => [
+          file,
+          readFileSync(join(dir, file)).toString("base64"),
+        ]),
+  };
+}
+
+/** Boots the run over `store`, runs it to quiescence and stops it, on one of the engines. */
+export type Wake = (run: {
+  readonly store: ReturnType<typeof storeIn>;
+  readonly onError: (error: unknown) => void;
+  /** The wake pushes each model call its handler is given. */
+  readonly handed: unknown[];
+}) => Promise<void>;
+
 /**
  * Wake a copy of `log` through `wake`, which pushes each model call its handler is given onto
  * `handed` and runs to quiescence. An awaited call is made once, with the prompt it was logged
@@ -81,28 +116,12 @@ const storeIn = (dir: string, snapshotEvery: number) =>
  */
 export async function expectOwedCallKept(
   log: (typeof releasedLogs)[number],
-  wake: (run: {
-    readonly store: ReturnType<typeof storeIn>;
-    readonly onError: (error: unknown) => void;
-    readonly handed: unknown[];
-  }) => Promise<void>,
+  wake: Wake,
 ): Promise<void> {
   const active = log.stand === "active";
   const name = `${log.tail}-${log.stand}`;
-  // The run appends to the log it wakes, so it wakes a copy.
-  const dir = mkdtempSync(join(tmpdir(), `tea-${log.writer}-${name}-`));
-  cpSync(
-    fileURLToPath(
-      new URL(
-        `./written-by-old-writers/${log.writer}/${name}/`,
-        import.meta.url,
-      ),
-    ),
-    dir,
-    { recursive: true },
-  );
-
-  const before = await storeIn(dir, log.snapshotEvery).readLog();
+  const copy = copyOf(`${log.writer}/${name}`, log.snapshotEvery);
+  const before = await copy.store().readLog();
   const owed = logLedger(before).surviving();
   // The log is the one its name says: one identified call owed, and the cancel, if any, waiting.
   expect(owed).toMatchObject([
@@ -120,7 +139,7 @@ export async function expectOwedCallKept(
   const handed: unknown[] = [];
   const errors: unknown[] = [];
   await wake({
-    store: storeIn(dir, log.snapshotEvery),
+    store: copy.store(),
     onError: (error) => errors.push(error),
     handed,
   });
@@ -132,7 +151,7 @@ export async function expectOwedCallKept(
   // A dropped answer is reported here, as an `IdentityDropNotice`.
   expect(errors).toEqual([]);
 
-  const store = storeIn(dir, log.snapshotEvery);
+  const store = copy.store();
   const after = await store.readLog();
   expect(logLedger(after).surviving()).toEqual([]);
   const added = after.records
@@ -147,4 +166,93 @@ export async function expectOwedCallKept(
   expect(
     await logState(wiredFor().machine as never, store as never),
   ).toMatchObject({ run: { phase: active ? "done" : "cancelled" } });
+}
+
+/**
+ * Every log 0.40.1 wrote, whose model calls carry no id: lost in the run's first call or a later
+ * one, with a checkpoint every step or the run in the tail, a cancel waiting or not.
+ */
+export const unidentifiedLogs = (
+  [
+    { lostIn: "first-call", id: 1 },
+    { lostIn: "later-call", id: 5 },
+  ] as const
+).flatMap((from) =>
+  (
+    [
+      { tail: "every-step", snapshotEvery: 1 },
+      { tail: "long-tail", snapshotEvery: 1_000 },
+    ] as const
+  ).flatMap((kept) =>
+    (["active", "cancelled"] as const).map((stand) => ({
+      ...from,
+      ...kept,
+      stand,
+    })),
+  ),
+);
+
+/** The refusal `error` is, or carries as its cause: the Effect engine wraps it. */
+function refusalIn(error: unknown): StoreRefusedError {
+  const refusal =
+    error instanceof StoreRefusedError
+      ? error
+      : (error as { cause?: unknown } | undefined)?.cause;
+  if (!(refusal instanceof StoreRefusedError)) throw error;
+  return refusal;
+}
+
+/**
+ * Wake a copy of `log` and hold the wake to a refusal that touches nothing: the model is not
+ * asked, the journal is byte for byte what 0.40.1 wrote, so the call is still owed and nothing is
+ * confirmed, and the log can still be inspected.
+ */
+export async function expectWakeRefused(
+  log: (typeof unidentifiedLogs)[number],
+  wake: Wake,
+): Promise<void> {
+  const copy = copyOf(
+    `0.40.1/${log.lostIn}/${log.tail}-${log.stand}`,
+    log.snapshotEvery,
+  );
+  const before = await copy.store().readLog();
+  const owed = logLedger(before).surviving();
+  // The log is the one its name says: one whole call owed, with no id.
+  expect(owed).toMatchObject([
+    { id: log.id, effect: { _tag: "resilient_run", key: "act" } },
+  ]);
+  expect(owed[0]?.effect).not.toHaveProperty("id");
+  expect(before.checkpoints?.length === 0).toBe(log.tail === "long-tail");
+  expect(before.records.at(-1)?.record).toMatchObject(
+    log.stand === "cancelled"
+      ? { _tag: "message", msg: { _tag: "agent_cancel" } }
+      : { _tag: log.lostIn === "first-call" ? "applied" : "confirmed" },
+  );
+
+  const bytes = copy.bytes();
+  const handed: unknown[] = [];
+  const errors: unknown[] = [];
+  const failure = await wake({
+    store: copy.store(),
+    onError: (error) => errors.push(error),
+    handed,
+  }).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+
+  const { reason } = refusalIn(failure);
+  // Which delivery, why, and what to do.
+  expect(reason).toContain(`owed delivery ${log.id} `);
+  expect(reason).toContain("without a call id");
+  expect(reason).toContain("To reconcile it: keep this log");
+  expect(reason).toContain("logLedger(await store.readLog()).surviving()");
+  expect(handed).toEqual([]);
+  expect(errors).toEqual([]);
+  expect(copy.bytes()).toEqual(bytes);
+
+  const after = await copy.store().readLog();
+  expect(logLedger(after).surviving()).toEqual(owed);
+  const updates = logUpdates(wiredFor().machine as never, after as never);
+  expect(updates.at(-1)?.cmds).toEqual([owed[0]?.effect]);
 }

@@ -765,9 +765,9 @@ export function createAgent<T extends AnyToolDef, D = never>(
    * the machine drops stale answers by, so a call it no longer waits on has no
    * answer to fold and is not issued again.
    */
-  const brainRun = brainRunFrom({
-    awaits: (state, id) => awaitedId(state as State) === id,
-    requestOf: (state) => brainCall(state as State),
+  const brainRun = brainRunFrom((state, id) => {
+    const s = state as State;
+    return id !== undefined && awaitedId(s) === id ? brainCall(s) : null;
   });
 
   /** Mark the brain attempt running and build its prompt for the Cmd. */

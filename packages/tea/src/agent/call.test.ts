@@ -95,15 +95,12 @@ describe("the run Cmd", () => {
     ).toThrow("Answer Cmd mismatch");
   });
 
-  it("hands a logged full prompt out as written, without rebuilding it, only while its call is awaited", () => {
+  it("hands a logged full prompt out as written, not as the State would build it, only while its call is awaited", () => {
     const { logged } = cmdContractOver(
       [
-        brainRunFrom({
-          awaits: (state, id) => state === id,
-          requestOf: () => {
-            throw new Error("a prompt that was logged is not rebuilt");
-          },
-        }),
+        brainRunFrom((state, id) =>
+          state === id ? { purpose: "act", payload: "built now" } : null,
+        ),
       ],
       () => 0,
     );

@@ -12,7 +12,8 @@
  *     the State after the step is applied to it, so the model is asked what it was asked;
  *   - the log's size grows with the turns, not with their square;
  *   - a log written before this change, with its prompts in it, still wakes and runs its call;
- *   - a call the State no longer waits on is not made again, whichever released writer logged it.
+ *   - a call the State no longer waits on is not made again, whichever released writer logged it;
+ *   - a call logged with no id refuses the wake, and the log stays as it was.
  */
 import { cpSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,7 +21,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import type { Cmd, Schema } from "../index";
-import { logLedger, logUpdates } from "../index";
+import { applyCell, logLedger, logUpdates, StoreRefusedError } from "../index";
 import { memoryJournal } from "../mem";
 import { fileJournal } from "../node";
 import { eventSourcedStore } from "../persistence";
@@ -28,7 +29,10 @@ import { run } from "../promise";
 import { type AnyCmdDef, cmdContractOver } from "../pure/core";
 import {
   expectOwedCallKept,
+  expectWakeRefused,
   releasedLogs,
+  unidentifiedLogs,
+  type Wake,
   wiredFor,
 } from "./fixtures/released-writer-wake";
 import {
@@ -378,27 +382,79 @@ describe("a call the State no longer waits on", () => {
 
 // The same cases on the Effect engine are in `src/effect/logged-prompt.test.ts`.
 describe("a call owed by a released writer's log, on the Promise engine", () => {
+  const wake: Wake = async ({ store, onError, handed }) => {
+    const wired = wiredFor();
+    const rt = await start(
+      {
+        ...wired,
+        interpret: {
+          ...wired.interpret,
+          resilient_run: (...args: Parameters<Brain>) => {
+            handed.push(args[0]);
+            return (wired.interpret.resilient_run as Brain)(...args);
+          },
+        },
+      } as Wiring,
+      store,
+      onError,
+    );
+    await rt.idle();
+    await rt.stop();
+  };
+
   it.each(
     releasedLogs,
   )("$writer ($prompt prompt), $tail, $stand", async (log) => {
-    await expectOwedCallKept(log, async ({ store, onError, handed }) => {
-      const wired = wiredFor();
-      const rt = await start(
-        {
-          ...wired,
-          interpret: {
-            ...wired.interpret,
-            resilient_run: (...args: Parameters<Brain>) => {
-              handed.push(args[0]);
-              return (wired.interpret.resilient_run as Brain)(...args);
-            },
-          },
-        } as Wiring,
-        store,
-        onError,
-      );
-      await rt.idle();
-      await rt.stop();
+    await expectOwedCallKept(log, wake);
+  });
+
+  it.each(
+    unidentifiedLogs,
+  )("0.40.1 (no call id), $lostIn, $tail, $stand: the wake is refused", async (log) => {
+    await expectWakeRefused(log, wake);
+  });
+
+  it("refuses a call with neither an id nor its prompt, and confirms nothing", async () => {
+    const wired = wiredFor();
+    const [initial] = wired.machine.init(null, {});
+    const [state, cmds] = applyCell(wired.machine, initial, begin);
+    const store = storeOver(memoryJournal());
+    await store.commitStep({
+      _tag: "birth",
+      at: 1,
+      state: initial,
+      cmds: [],
+      timers: [],
     });
+    await store.appendMessage({
+      _tag: "message",
+      id: "begin",
+      at: 1,
+      msg: begin,
+    });
+    const unidentified = cmds.map((cmd) => ({
+      ...cmd,
+      id: undefined,
+      input: { purpose: "act", payload: null },
+    }));
+    await store.commitStep({
+      _tag: "applied",
+      sourceId: "begin",
+      state,
+      cmds: unidentified,
+      kept: true,
+      timers: [],
+    });
+    const before = await store.readLog();
+    const handed: unknown[] = [];
+    await expect(
+      wake({ store, onError: () => {}, handed }),
+    ).rejects.toBeInstanceOf(StoreRefusedError);
+    expect(handed).toEqual([]);
+    expect(await store.readLog()).toEqual(before);
+    expect(logLedger(before).surviving()).toHaveLength(1);
+    // The log still reads, and shows the call as it is held.
+    const updates = logUpdates(wired.machine as never, before as never);
+    expect(updates.at(-1)?.cmds).toMatchObject([{ input: { payload: null } }]);
   });
 });

@@ -24,6 +24,7 @@ import {
   type MalformedResult,
   type TaggedError,
 } from "../index";
+import { refusingOwed } from "../internal/owed-refusal";
 import { unchecked } from "../internal/schema";
 import { MsgType } from "../protocol";
 import type { AgentTurn } from "./types";
@@ -159,14 +160,6 @@ function withoutPayload<C extends { readonly input: LlmCall<string> }>(
   return { ...cmd, input: { ...cmd.input, payload: null } };
 }
 
-/** How a run reads an owed call's request back from the State it holds. */
-interface RequestSource<P extends string> {
-  /** Whether the State is waiting on the call `id`. */
-  readonly awaits: (state: unknown, id: string) => boolean;
-  /** The request the State builds for the call it is waiting on. */
-  readonly requestOf: (state: unknown) => LlmCall<P>;
-}
-
 /**
  * The run Cmd's definition: "run the model call for `key` with `input`". It is
  * `Cmd.define`d, so the handler returns an outcome and the engine mints
@@ -174,18 +167,20 @@ interface RequestSource<P extends string> {
  * drops the prompt from the Cmd the settle Msg carries: the request is already
  * built from the State, and a log holds it once (#354).
  *
- * `source` makes the log hold the owed Cmd the same way (ADR 0050): the log
+ * `requestOf` makes the log hold the owed Cmd the same way (ADR 0050): the log
  * keeps the Cmd without its prompt, and a run hands the handler the Cmd with the
- * request `source.requestOf` builds from the State, or no Cmd at all when the
- * State is no longer waiting on that call (`source.awaits`). A Cmd written with
- * its prompt (an older log) passes the same check and is then handed out exactly
- * as written, never rebuilt. Without `source` the log keeps the Cmd whole.
+ * request `requestOf` builds from the State, or no Cmd at all when `requestOf`
+ * answers `null` because the State is no longer waiting on that call. A Cmd
+ * written with its prompt (an older log) is handed out as written. Without
+ * `requestOf` the log keeps the Cmd whole.
  *
  * `id` is the call's {@link callIdOf}. The agent always sets it and the settle
  * keeps it. The machine drops a settle whose Cmd lacks an id, which can occur
  * in hand-built Msgs or older logs.
  */
-function runCmdDef<P extends string, R>(source?: RequestSource<P>) {
+function runCmdDef<P extends string, R>(
+  requestOf?: (state: unknown, id: string | undefined) => LlmCall<P> | null,
+) {
   return Cmd.define(MsgType.ResilientRun, {
     input: unchecked<{
       readonly key: string;
@@ -196,14 +191,16 @@ function runCmdDef<P extends string, R>(source?: RequestSource<P>) {
     err: ["port_rejected", "deadline_exceeded"],
     settledCmd: (cmd) => withoutPayload(cmd),
     loggedCmd: {
-      keep: (cmd) => (source === undefined ? cmd : withoutPayload(cmd)),
+      keep: (cmd) => (requestOf === undefined ? cmd : withoutPayload(cmd)),
       restore: (kept, state) => {
-        if (source === undefined) return kept;
-        const whole = kept.input.payload !== null;
-        // A log older than call ids: there is no identity to check it by.
-        if (kept.id === undefined) return whole ? kept : null;
-        if (!source.awaits(state, kept.id)) return null;
-        return whole ? kept : { ...kept, input: source.requestOf(state) };
+        // Only a reader of the log gets here with no id, as a wake refuses the
+        // call first (`brainRunFrom`). It is shown what the log holds.
+        if (requestOf === undefined || kept.id === undefined) return kept;
+        const input = requestOf(state, kept.id);
+        if (input === null) return null;
+        // A prompt an older log holds is handed out as written, whatever the
+        // State would build now.
+        return kept.input.payload !== null ? kept : { ...kept, input };
       },
     },
   });
@@ -244,12 +241,31 @@ export const brainRun = runCmdDef<"act", LlmOk<"act", BrainOutputs>>();
 
 /**
  * {@link brainRun} for an agent whose State holds what the prompt is built from:
- * a durable log keeps its owed brain Cmds without the prompt, and `source` says
- * whether the State still waits on an owed call and builds its request again
- * when the run hands the Cmd out.
+ * a durable log keeps its owed brain Cmds without the prompt, and `requestOf`
+ * builds the request again from the State when the run hands the Cmd out.
+ * `requestOf(state, id)` answers `null` unless the State is waiting on the call
+ * `id`.
+ *
+ * An owed call logged with no id, by a version from before calls had one, refuses
+ * the wake: nothing says whether the State waits on that call or on another, and
+ * its answer would be dropped for the id it lacks.
  */
-export const brainRunFrom = (source: RequestSource<"act">) =>
-  runCmdDef<"act", LlmOk<"act", BrainOutputs>>(source);
+export const brainRunFrom = (
+  requestOf: (state: unknown, id: string | undefined) => LlmCall<"act"> | null,
+) =>
+  refusingOwed(
+    runCmdDef<"act", LlmOk<"act", BrainOutputs>>(requestOf),
+    (owed) =>
+      (owed as LlmRunCmd<"act">).id === undefined ? UNIDENTIFIED_CALL : null,
+  );
+
+const UNIDENTIFIED_CALL =
+  'is a model call ("resilient_run") logged without a call id, by an earlier version of tea, ' +
+  "so whether the run still waits on it cannot be known. This wake did not send it, and it is " +
+  "still owed. To reconcile it: keep this log; read the call with " +
+  "`logLedger(await store.readLog()).surviving()` and the run with `logUpdates`; check with " +
+  "the model provider whether the call was answered; then carry the work on in a new run with " +
+  "its own log";
 
 /**
  * Read a settled failure as the typed {@link LlmErr}: the call's key and purpose
