@@ -1,0 +1,28 @@
+[
+  {
+    "key": null,
+    "tool": "reserve",
+    "input": {
+      "sku": "tea"
+    },
+    "exit": {
+      "_tag": "ok",
+      "value": {
+        "hold": "tea#1"
+      }
+    }
+  },
+  {
+    "key": null,
+    "tool": "charge",
+    "input": {
+      "cents": 900
+    },
+    "exit": {
+      "_tag": "ok",
+      "value": {
+        "receipt": "r1:900"
+      }
+    }
+  }
+]
