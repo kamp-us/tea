@@ -355,9 +355,12 @@ export type StoredLogUpdate<S, M, C> = {
  * whose State the schema accepts, else at the birth, and stops after `toSeq`. A store that is not
  * `eventSourcedStore` refuses.
  *
- * It reads a log written by 0.42 or later, and refuses damage in the frames it reads. It says
- * nothing about the frames it did not read, and takes the step count from the checkpoint it
- * starts at. Finding the way to an early step can visit every later checkpoint the first time.
+ * The journal must be intact and hold a valid log written by 0.42 or later. Of the frames it
+ * reads, it checks only that each decodes, follows the one before it and names its own message
+ * in a checkpoint, and that the checkpoint it starts at agrees with itself. It does not verify
+ * what a record says, so a forged one can misnumber later steps, and it says nothing about the
+ * frames it did not read. Finding the way to an early step can visit every later checkpoint the
+ * first time.
  *
  * Over a journal with `ranged: true` a read holds the State it is folding, a page of four frames
  * and the messages admitted and not yet applied. Any other journal answers each page with the
@@ -381,7 +384,8 @@ export async function* logSteps<S, M extends { _tag: string }, C>(
     );
   const from = range?.fromSeq ?? 1;
   const to = range?.toSeq ?? Number.POSITIVE_INFINITY;
-  if (from > to) return;
+  // Compared as `logUpdates` compares them, so a NaN bound gives nothing.
+  if (!(from <= to && 1 <= to)) return;
   const window = await open.steps(from);
   if (window === null) return;
   let held: { readonly through: number; readonly state: S } | null = null;
@@ -390,6 +394,7 @@ export async function* logSteps<S, M extends { _tag: string }, C>(
     (admission) => (held?.through === admission ? held.state : undefined),
     window,
   );
+  if (!(fold.applied() + 1 <= to)) return;
   // The guard's answer is for one `next()`: it may refuse a step already in memory.
   let asked = true;
   for await (const page of window.pages) {
@@ -397,15 +402,16 @@ export async function* logSteps<S, M extends { _tag: string }, C>(
     for (const row of page) {
       held = row.checkpoint;
       const step = fold.read(row.seq, row.record);
-      if (step === null || step.seq < from) continue;
-      if (!asked) await window.check();
-      yield {
-        ...step,
-        messageBytes: row.messageBytes,
-        bytes: row.messageBytes + row.bytes,
-      };
-      asked = false;
-      if (step.seq >= to) return;
+      if (step !== null && step.seq >= from) {
+        if (!asked) await window.check();
+        yield {
+          ...step,
+          messageBytes: row.messageBytes,
+          bytes: row.messageBytes + row.bytes,
+        };
+        asked = false;
+      }
+      if (!(fold.applied() + 1 <= to)) return;
     }
   }
   if (!asked) await window.check();

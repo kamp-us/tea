@@ -222,6 +222,52 @@ describe("logSteps: the same steps, read from a window of the journal", () => {
     }
   });
 
+  it.each([
+    [0, 0],
+    [-3, -1],
+    [-3, 2],
+    [0, 3],
+    [undefined, 0],
+    [undefined, 0.5],
+    [undefined, 22.5],
+    [21.5, 22.5],
+    [22.2, 22.5],
+    [22.5, 24],
+    [Number.NaN, 5],
+    [5, Number.NaN],
+    [Number.NaN, Number.NaN],
+    [Number.NaN, undefined],
+    [undefined, Number.NaN],
+    [9, 4],
+    [4, 9],
+    [130, 900],
+    [900, undefined],
+    [Number.NEGATIVE_INFINITY, 3],
+    [Number.POSITIVE_INFINITY, undefined],
+  ])("bounds %s to %s as logUpdates does, and reads nothing past them", async (fromSeq, toSeq) => {
+    const { inner, snapshotEvery } = await written(100, 7);
+    const { journal, seen } = metered(inner);
+    const store = eventSourcedStore(journal, { ...options, snapshotEvery });
+    const range = {
+      ...(fromSeq === undefined ? {} : { fromSeq }),
+      ...(toSeq === undefined ? {} : { toSeq }),
+    };
+    const expected = logUpdates(machine(true), await store.readLog(), range);
+    seen.reads = 0;
+    const read = await collected(logSteps(machine(true), store, range));
+    expect(
+      read.map(({ messageBytes: _message, bytes: _bytes, ...step }) => step),
+    ).toEqual(expected);
+    // Nothing for an empty range; from the birth, the head and the pages up to the last step.
+    if (toSeq !== undefined && !(toSeq >= 1)) expect(seen.reads).toBe(0);
+    if (fromSeq === undefined && toSeq === 22.5) {
+      const whole = seen.reads;
+      seen.reads = 0;
+      await collected(logSteps(machine(true), store, { toSeq: 22 }));
+      expect(whole).toBe(seen.reads);
+    }
+  });
+
   it("counts the bytes the journal holds for a step: its message and the commit that applied it", async () => {
     const { inner, snapshotEvery } = await written(60, 7);
     const frames = new Map<string, { message: number; applied: number }>();

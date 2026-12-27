@@ -385,9 +385,11 @@ State your schema accepts, else at the birth, and stops after `toSeq`. Over a jo
 the messages admitted and not yet applied. Any other journal answers each page with the whole
 rest of the log. The store also keeps two numbers for each frame it read to find a checkpoint,
 for as long as you keep the store, and the first read of an early step can visit every later
-checkpoint. `logSteps` reads a log written by 0.42 or later and refuses damage in the frames it
-reads. It says nothing about the frames it did not read, and takes the step count from the
-checkpoint it starts at: `readLog()` checks the whole log. Each row also carries `messageBytes` and `bytes`,
+checkpoint. `logSteps` needs an intact journal that holds a valid log written by 0.42 or later.
+Of the frames it reads, it checks only that each decodes, follows the one before it and names
+its own message in a checkpoint, and that the checkpoint it starts at agrees with itself. It
+does not verify what a record says, so a forged one can misnumber later steps, and it says
+nothing about the frames it did not read. Each row also carries `messageBytes` and `bytes`,
 the UTF-8 bytes the journal holds for the step's message and for the step (its message and the
 commit that applied it). `logStepCount(store)` says how many steps the log has applied, from
 the newest checkpoint on, and `logBirth(store)` gives the State the log was born with, the
