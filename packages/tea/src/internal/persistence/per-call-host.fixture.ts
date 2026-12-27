@@ -1070,7 +1070,16 @@ export function owedHostTests(engine: "promise" | "effect", boot: JobBoot) {
                   .filter((i) => i % 4 !== 0)
                   .map((i) => `ok:${i}`),
               });
-              expect(errors).toEqual([]);
+              // One report for each job handed back before, and none for this call's own.
+              expect(errors.map(({ error }) => error)).toEqual(
+                before.map(({ id }) =>
+                  expect.objectContaining({
+                    _tag: "UnresolvedDeliveryNotice",
+                    operation: "job",
+                    delivery: id,
+                  }),
+                ),
+              );
             } finally {
               await host.stop();
               await journal.close();

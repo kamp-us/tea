@@ -567,6 +567,7 @@ function start<
     boot: opts.boot,
     ctx: (opts.ctx ?? {}) as Ctx,
     onError: (error, context) => sink(unwrapped(error), context),
+    unwrapped,
     disposeTimeoutMs: opts.disposeTimeoutMs ?? 5_000,
     idleCap: 100_000,
     // The save marker wraps outermost, around the fence the built-ins add.

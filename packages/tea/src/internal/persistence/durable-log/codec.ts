@@ -63,6 +63,17 @@ function value<T>(schema: Schema<T>, raw: unknown): Result<T> {
   return parsed.success ? ok(parsed.data) : { _tag: "payload_rejected" };
 }
 
+/**
+ * The message a log would hand back for `msg`, had it been written: its stored form,
+ * read by the log's own schema. Writes nothing; refused where a write would be.
+ */
+export function retainedMessage<M>(schema: Schema<M>, msg: M): Result<M> {
+  const bytes = JSON.stringify(msg);
+  return bytes === undefined
+    ? { _tag: "payload_rejected" }
+    : value(schema, JSON.parse(bytes));
+}
+
 function timer<M>(raw: unknown, schema: Schema<M>): Result<LoggedTimer<M>> {
   const parsed = object(raw);
   if (parsed._tag !== "ok") return parsed;

@@ -33,6 +33,7 @@ import {
   frameAnchor,
   framePointer,
   integer,
+  retainedMessage,
   type StoredAnchor,
 } from "./durable-log/codec";
 
@@ -754,6 +755,10 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     ),
     // Inspect in a fresh anchored view without invalidating the writer's fence.
     // The guard runs once, here, and in the writer's slot, so it never overlaps itself.
+    retained: (msg) => {
+      const read = retainedMessage(options.message, msg);
+      return read._tag === "ok" ? structuredClone(read.value) : undefined;
+    },
     recoverCurrent: () =>
       inspect(() =>
         createLogStore(journal, { ...options, guard: undefined }).store[

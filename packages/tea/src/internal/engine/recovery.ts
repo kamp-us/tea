@@ -324,27 +324,52 @@ export function parseAnswer(raw: unknown): RecoveryAnswer<unknown> {
   };
 }
 
-/**
- * Whether a record says what the log already keeps. The log keeps what its schema
- * parsed, so a field the schema dropped is no difference. `clocked`: tea minted the
- * Msg, so its `at` is when it was read; in a hand-written Msg `at` is the answer's.
- */
-export function sameAnswer(
-  kept: unknown,
-  read: unknown,
-  clocked: boolean,
-): boolean {
-  const covers = (a: unknown, b: unknown): boolean =>
-    typeof a === "object" && a !== null && typeof b === "object" && b !== null
-      ? Array.isArray(a) === Array.isArray(b) &&
-        Object.entries(a).every(([field, value]) =>
-          covers(value, (b as Record<string, unknown>)[field]),
-        )
-      : Object.is(a, b);
-  return covers(
-    clocked ? { ...(kept as object), at: 0 } : kept,
-    clocked ? { ...(read as object), at: 0 } : read,
+/** Same data. A field that is `undefined` is one that is not there. */
+function sameData(a: unknown, b: unknown): boolean {
+  if (typeof a !== "object" || typeof b !== "object" || !a || !b)
+    return Object.is(a, b);
+  if (Array.isArray(a) || Array.isArray(b))
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, i) => sameData(item, b[i]))
+    );
+  // What a schema can turn a stored value into and `Object.keys` shows nothing of.
+  if (a instanceof Date && b instanceof Date)
+    return Object.is(a.getTime(), b.getTime());
+  if (
+    (a instanceof Map && b instanceof Map) ||
+    (a instanceof Set && b instanceof Set)
+  )
+    return sameData([...a], [...b]);
+  const x = a as Record<string, unknown>;
+  const y = b as Record<string, unknown>;
+  const kind = Object.prototype.toString;
+  return (
+    kind.call(a) === kind.call(b) &&
+    [...new Set([...Object.keys(a), ...Object.keys(b)])].every((field) =>
+      sameData(x[field], y[field]),
+    )
   );
+}
+
+/**
+ * Whether a record says what the log already keeps, all of it and nothing else.
+ * `retained` is the store's own reading of the record, so a field its schema drops is
+ * no difference and one it keeps is. `clocked`: tea minted the Msg, so its `at` is when
+ * it was read; in a hand-written Msg `at` is the answer's.
+ */
+export function sameAnswer<M>(
+  kept: M,
+  read: M,
+  clocked: boolean,
+  retained: (msg: M) => unknown,
+): boolean {
+  const form = retained(read);
+  return clocked
+    ? sameData({ ...kept, at: 0 }, { ...(form as object), at: 0 })
+    : sameData(kept, form);
 }
 
 export const ANOTHER_ANSWER = "the log already keeps another answer for it";
@@ -364,13 +389,14 @@ export interface KeptAnswers<M> {
  *
  * `outcomes` picks a `Cmd.define`d Cmd's one outcome out of what the log keeps, and
  * the rest is progress. A hand-written Cmd has no such mark, so everything kept has
- * to be in `read`.
+ * to be in `read`. `retained`: see {@link sameAnswer}.
  */
 export function unkept<M>(
   kept: KeptAnswers<M>,
   read: readonly M[],
   single: boolean,
   outcomes: ((msg: M) => boolean) | undefined,
+  retained: (msg: M) => unknown,
 ): readonly (readonly [number, M])[] {
   const numbered = read.map((msg, i) => [single ? 0 : i + 1, msg] as const);
   const all =
@@ -386,10 +412,13 @@ export function unkept<M>(
     outcomes === undefined
       ? kept.returned === undefined || read.length === 1
         ? settled.every(
-            (msg, i) => i in read && sameAnswer(msg, read[i], false),
+            (msg, i) =>
+              i in read && sameAnswer(msg, read[i] as M, false, retained),
           )
         : false
-      : settled.every((msg) => sameAnswer(msg, read[0], true));
+      : settled.every(
+          (msg) => 0 in read && sameAnswer(msg, read[0] as M, true, retained),
+        );
   if (!agrees) throw new Error(ANOTHER_ANSWER);
   return settled.length === 0 || outcomes === undefined
     ? numbered.slice(settled.length)

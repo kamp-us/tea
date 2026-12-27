@@ -31,8 +31,9 @@ const anything = <T>(): Schema<T> => ({
   safeParse: (raw: unknown) => ({ success: true, data: raw as T }),
 });
 type Journal = ReturnType<typeof memoryJournal>;
-const storeOf = <S = never>(journal: Journal) =>
+const storeOf = <S = never>(journal: Journal, snapshotEvery = 100) =>
   eventSourcedStore(journal, {
+    snapshotEvery,
     state: anything<S>(),
     message: anything<{ _tag: string }>(),
     command: anything<Cmd>(),
@@ -60,8 +61,9 @@ const sendTool = (
         readonly key: (call: { callId: string; id?: string }) => string;
         readonly check: string;
       },
+  build: typeof tool = tool,
 ) =>
-  tool(
+  build(
     "send",
     {
       description: "Send one document.",
@@ -94,6 +96,7 @@ async function dies(
   agent: { machine(input: string): { readonly machine: unknown } },
   journal: Journal,
   out: () => boolean,
+  snapshotEvery?: number,
 ) {
   const wired = agent.machine("go");
   const live = (await run(
@@ -101,7 +104,7 @@ async function dies(
     {
       ...wired,
       ctx: {},
-      store: storeOf(journal),
+      store: storeOf(journal, snapshotEvery),
       onError: () => {},
       disposeTimeoutMs: 1,
     } as never,
@@ -135,6 +138,7 @@ async function wake(
   agent: { run: unknown },
   journal: Journal,
   reports: unknown[] = [],
+  snapshotEvery?: number,
 ): Promise<{
   phase?: string;
   output?: unknown;
@@ -148,7 +152,7 @@ async function wake(
   try {
     const { run: ended, output } = await go("go", {
       ctx: {},
-      store: storeOf(journal),
+      store: storeOf(journal, snapshotEvery),
       onError: (error: unknown) => void reports.push(error),
       runId: "r",
     });
@@ -702,6 +706,90 @@ describe.each([
     });
     expect([use.mock.calls.length, reports]).toEqual([0, []]);
     expect(await owes(journal)).toEqual([]);
+  });
+});
+
+// An app can hold two installs of tea: `tool` from one, the agent and `run` from the other.
+describe.each(
+  ["this install", "another install"].flatMap((from) =>
+    [1, 100].map((snapshotEvery) => ({ from, snapshotEvery })),
+  ),
+)("a tool built by $from reads its receipt back, a checkpoint every $snapshotEvery", ({
+  from,
+  snapshotEvery,
+}) => {
+  const RECEIPT = { ...HOLD, _tag: "receipt" } as const;
+  async function agentOf(use: Sending) {
+    let build = tool;
+    if (from === "another install") {
+      vi.resetModules();
+      build = (await import("./index")).tool;
+      expect(build).not.toBe(tool);
+    }
+    return defineAgent({
+      model: asks(call("c1", "a")),
+      modelRecovery: REPEAT,
+      tools: [sendTool(use, RECEIPT, build)],
+      instructions: "",
+    });
+  }
+  async function lost() {
+    const journal = memoryJournal();
+    const out = vi.fn(never);
+    await dies(
+      await agentOf(out),
+      journal,
+      () => out.mock.calls.length > 0,
+      snapshotEvery,
+    );
+    return journal;
+  }
+  const offline = async (): Promise<never> => {
+    throw new Error("offline during lookup");
+  };
+
+  it("a throw it does not declare leaves the call owed by key, and the receipt then finishes the run", async () => {
+    const journal = await lost();
+    const reports: unknown[] = [];
+    const { waits } = await wake(
+      await agentOf(offline),
+      journal,
+      reports,
+      snapshotEvery,
+    );
+    expect(waits).toMatchObject({
+      operation: "send",
+      key: expect.stringMatching(/\/c1$/),
+      why: expect.stringContaining("offline during lookup"),
+      nextCheck: expect.stringContaining("the next restart"),
+    });
+    expect(reports).toEqual([waits]);
+    expect(await owes(journal)).toEqual([[expect.any(Number), "send"]]);
+    const found = await agentOf(async () => Outcome.ok("sent"));
+    expect(await wake(found, journal, [], snapshotEvery)).toMatchObject({
+      phase: "done",
+    });
+    expect(await owes(journal)).toEqual([]);
+  });
+
+  it("a refusal it declares is the answer, and a first call that throws is still a failure", async () => {
+    const refuses = await agentOf(async () => {
+      throw { _tag: "refused" };
+    });
+    const first = await agentOf(offline);
+    for (const [agent, journal] of [
+      [refuses, await lost()],
+      [first, memoryJournal()],
+    ] as const) {
+      const reports: unknown[] = [];
+      expect(await wake(agent, journal, reports, snapshotEvery)).toMatchObject({
+        phase: "done",
+      });
+      expect(
+        reports.filter((r) => r instanceof UnresolvedDeliveryNotice),
+      ).toEqual([]);
+      expect(await owes(journal)).toEqual([]);
+    }
   });
 });
 

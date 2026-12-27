@@ -5,6 +5,11 @@ import { isLoggedStore, StoreRefusedError } from "../../runtime-types";
 import { viewOf } from "../persistence/durable-log/format";
 import { MessageRefusedError } from "../persistence/durable-log/refusals";
 
+const jsonOf = (msg: unknown): unknown => {
+  const bytes = JSON.stringify(msg);
+  return bytes === undefined ? undefined : JSON.parse(bytes);
+};
+
 /** A failed durable mutation, carried to the engine edge with its original cause. */
 export class LogWriteFailure {
   constructor(
@@ -84,6 +89,9 @@ export function storeSession<S, M, C>(
         () => tail.then(() => view.admitted(inputId)),
         "durable log could not be read",
       ),
+    /** What the log would hand back for this Msg. It writes and reads nothing. */
+    retained: (msg: M): unknown =>
+      view.retained === undefined ? jsonOf(msg) : view.retained(msg),
     write,
     /**
      * Admit a message. A refused repeat of one the log keeps wrote nothing, and fails alone.
@@ -108,9 +116,12 @@ export const handlerOwed: unique symbol = Symbol("tea.handlerOwed");
 /**
  * Set on the ctx of a handler called again to read back the receiver's first
  * outcome (`receipt`). What it gives is evidence about the earlier send, so a cell
- * that would settle a throw as a failure lets the throw through instead.
+ * that would settle a throw as a failure lets the throw through instead. A shared
+ * symbol: the tool's cell can come from another installed copy than the engine.
  */
-export const readsReceipt: unique symbol = Symbol("tea.readsReceipt");
+export const readsReceipt: unique symbol = Symbol.for(
+  "@kampus/tea:reads-receipt",
+) as never;
 
 /** Whether this call reads a receipt back; see {@link readsReceipt}. */
 export function isReadingReceipt(ctx: unknown): boolean {

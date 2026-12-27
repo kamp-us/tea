@@ -612,7 +612,9 @@ Use the [executable handler recipe](https://github.com/kamp-us/tea/blob/main/pac
 3. On a later activation, the handler receives each surviving Cmd with the same
    id. The external receiver uses that id to ignore an already accepted handoff,
    which is why the recipe's cell declares `receipt`
-   ([step 8](#8-say-what-a-restart-may-do-with-unanswered-work)).
+   ([step 8](#8-say-what-a-restart-may-do-with-unanswered-work)). While it still
+   returns `owed()`, each such activation reports the job to `onError` as an
+   `UnresolvedDeliveryNotice`, so give `run` an `onError` that expects it.
 4. In the call that receives the worker's reply, use that Cmd's `ok(cmd, value, at)`
    or `err(cmd, declaredError, at)` builder. Dispatch the built Msg with
    `{ answerTo: id }`. Do not combine `answerTo` with a caller `id`.
@@ -768,7 +770,9 @@ Pick the choice from what the receiver does, not from what you hope:
 | does none of these | `{ _tag: "hold", key, check }` | nothing is sent; `check` tells a person where to look |
 
 `key` is the operation's own business key, read off the Cmd. The delivery id is not one:
-it names a place on this run's log, and the receiver does not know it.
+it names a place on this run's log, and the receiver does not know it. A key that throws, is
+empty or is not a string sends nothing: a first call fails its dispatch, and on a restart the
+work is reported as still owed.
 
 `ask` answers one of three things:
 
@@ -794,7 +798,9 @@ cell says nothing about the first one, so the work stays owed. A hand-written ce
 returns nothing or `[]` says there is no result, and is done.
 
 The log may already keep an answer to the work, if the process stopped just after it was
-written. The first answer always stands. On `receipt` and `query`, one that contradicts it is not
+written. The first answer always stands. The two are compared whole, as your store's `message`
+schema keeps them: a longer list or one more field it keeps is another answer, and a field it
+drops is no difference. On `receipt` and `query`, one that contradicts it is not
 folded, and the work stays owed. On `repeat`, and after `cannot_land`, there is nothing to
 compare before the send, so the work is not sent over an answer its handler returned.
 
@@ -807,7 +813,7 @@ mean reading the whole log. And a `repeat` that dispatches something else keeps 
 and is done: it said that another call does no harm.
 
 A handler that throws on a restart does not end the run or its boot. Its error is the
-notice's `cause`, and new work goes on. The first time a handler runs, a throw does what it
+notice's `cause`, and new work goes on. One that returns `owed()` is reported too. The first time a handler runs, a throw does what it
 did before.
 
 Work that stays owed is reported to `onError` as an `UnresolvedDeliveryNotice` with its

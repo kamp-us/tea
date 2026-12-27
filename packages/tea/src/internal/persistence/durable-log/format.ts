@@ -69,6 +69,11 @@ export type DurableView<S, M, C> = {
    * failed append is to be read and never answers a caller.
    */
   keeps?(message: LogMessage<M>): boolean;
+  /**
+   * What the log would hand back for this Msg, or `undefined` for one it would refuse. A
+   * store you wrote yourself does not say, so there a Msg stands as its JSON.
+   */
+  retained?(msg: M): M | undefined;
 };
 
 /** Internal capability of a store that keeps a projection. */

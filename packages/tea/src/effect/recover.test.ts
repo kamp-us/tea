@@ -22,7 +22,7 @@ import {
   type StartBuild,
   startBuild,
 } from "../__fixtures__/build-desk";
-import { defineMachine, logLedger, Outcome } from "../index";
+import { defineMachine, logLedger, Outcome, owed } from "../index";
 import type { Journal } from "../internal/journal";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore, type LogGuard } from "../persistence";
@@ -126,6 +126,7 @@ const bootEffect: Boot = async (journal, plan, retries) => {
               Effect.gen(function* () {
                 const { send } = yield* Transport;
                 const outcome = yield* Effect.promise(() => send(cmd));
+                if ((outcome as unknown) === owed()) return owed();
                 return outcome._tag === "Ok"
                   ? outcome.value
                   : yield* Effect.fail(outcome.error);
@@ -443,6 +444,95 @@ for (const [engine, boot] of [
         });
         await live.stop();
         expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+      });
+    });
+
+    describe("a call made again whose outcome is still not known", () => {
+      const toldOwed = async () => owed() as unknown as BuildOutcome;
+      const cannotLand: Ask = async () => ({ _tag: "cannot_land" });
+
+      it.each([
+        ["receipt", { _tag: "receipt" }, "build:A"],
+        ["repeat", { _tag: "repeat" }, undefined],
+        [
+          "query, once it cannot land",
+          { _tag: "query", ask: cannotLand },
+          "build:A",
+        ],
+      ] as const)("%s: owed() is reported on each restart, while Y builds, and its answer settles it", async (_name, recovery, key) => {
+        const service = new BuildService();
+        const journal = memoryJournal();
+        // The first call says owed() on purpose: nothing is reported.
+        const first = await boot(journal, { send: toldOwed, recovery });
+        await first.dispatch({ _tag: "ask", ...A });
+        await first.idle();
+        expect(first.reports).toEqual([]);
+        await first.stop();
+
+        const live = await boot(journal, {
+          send: async (cmd) =>
+            cmd.request === "A"
+              ? toldOwed()
+              : service.start(buildKey(cmd), cmd),
+          recovery,
+        });
+        await live.dispatch({ _tag: "ask", ...B });
+        await live.idle();
+        expect(live.reports).toMatchObject([
+          {
+            operation: "start_build",
+            delivery: 1,
+            key,
+            why: expect.stringContaining("owed()"),
+            nextCheck: expect.stringContaining("answerTo: 1"),
+          },
+        ]);
+        expect(live.reports[0]).toBeInstanceOf(
+          promise.UnresolvedDeliveryNotice,
+        );
+        expect(live.getState().requests).toMatchObject({
+          A: { status: "waiting" },
+          B: { status: "built b1" },
+        });
+        expect(await surviving(journal)).toEqual([{ id: 1, request: "A" }]);
+        await live.answer(1, A, "b9");
+        await live.idle();
+        expect(live.getState().requests.A?.status).toBe("built b9");
+        expect(live.reports).toHaveLength(1);
+        await live.stop();
+        expect(await surviving(journal)).toEqual([]);
+      });
+
+      it("an answer that arrives before owed() returns leaves nothing to report", async () => {
+        const journal = memoryJournal();
+        await dies(boot, journal, new BuildService(), "before", {
+          _tag: "ask",
+          ...A,
+        });
+        let out = false;
+        let release = () => {};
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const live = await boot(journal, {
+          send: async () => {
+            out = true;
+            await held;
+            return toldOwed();
+          },
+          recovery: { _tag: "query", ask: cannotLand },
+        });
+        await vi.waitFor(() => expect(out).toBe(true));
+        const answered = live.answer(1, A, "b9");
+        await vi.waitFor(async () =>
+          expect(await surviving(journal)).toEqual([]),
+        );
+        release();
+        await answered;
+        await live.idle();
+        expect(live.getState().requests.A?.status).toBe("built b9");
+        expect(live.reports).toEqual([]);
+        await live.stop();
       });
     });
 
@@ -854,7 +944,13 @@ describe.each([
 ] as const)("%s: a record for a hand-written Cmd", (engine) => {
   type Msg =
     | { readonly _tag: "go" }
-    | { readonly _tag: "sent"; readonly at: string };
+    | {
+        readonly _tag: "sent";
+        readonly at: string;
+        readonly ids?: Ids[] | undefined;
+        readonly refunded?: boolean | undefined;
+      };
+  type Ids = number | { in: number[] };
   type Post = { readonly _tag: "post"; readonly note: string };
   type Sent = { readonly at: readonly string[] };
   const machine = defineMachine({
@@ -871,7 +967,14 @@ describe.each([
       state: z.object({ at: z.array(z.string()) }),
       message: z.discriminatedUnion("_tag", [
         z.object({ _tag: z.literal("go") }),
-        z.object({ _tag: z.literal("sent"), at: z.string() }),
+        z.object({
+          _tag: z.literal("sent"),
+          at: z.string(),
+          ids: z
+            .array(z.union([z.number(), z.object({ in: z.array(z.number()) })]))
+            .optional(),
+          refunded: z.boolean().optional(),
+        }),
       ]),
       command: z.object({ _tag: z.literal("post"), note: z.string() }),
     });
@@ -1272,6 +1375,147 @@ describe.each([
       });
   });
 
+  describe("all of the answer is compared", () => {
+    const sent = (...ids: Ids[]) =>
+      ({ _tag: "sent", at: "noon", ids }) as const;
+    const ways = {
+      query: (journal: Journal, record: Msg) => wake(journal, record, "query"),
+      receipt: (journal: Journal, record: Msg) =>
+        wake(journal, record, "receipt"),
+      dispatched: (journal: Journal, record: Msg) =>
+        resend(journal, [[record, 7]]),
+    };
+    const each = [
+      { way: "query", number: 0 },
+      { way: "receipt", number: 0 },
+      { way: "dispatched", number: 0 },
+      { way: "dispatched", number: "part 7" },
+    ] as const;
+
+    it.each(
+      each.flatMap((at) => [
+        { ...at, name: "more", kept: sent(7), read: sent(7, 8) },
+        { ...at, name: "fewer", kept: sent(7, 8), read: sent(7) },
+        { ...at, name: "some over none", kept: sent(), read: sent(7) },
+        {
+          ...at,
+          name: "more, further in",
+          kept: sent({ in: [7] }),
+          read: sent({ in: [7, 8] }),
+        },
+        {
+          ...at,
+          name: "a field the schema keeps",
+          kept: sent(7),
+          read: { ...sent(7), refunded: true },
+        },
+      ]),
+    )("$way, kept as $number, with $name: the kept one stands and it stays owed", async ({
+      way,
+      number,
+      kept,
+      read,
+    }) => {
+      const journal = await owing(kept, number);
+      const { at, reports } = await ways[way](journal, read);
+      expect(at).toEqual(["noon"]);
+      expect(reports).toMatchObject([
+        { key: "n1", why: expect.stringContaining("already keeps another") },
+      ]);
+      expect(await owes(journal)).toEqual([1]);
+    });
+
+    it.each(
+      each.flatMap((at) => [
+        { ...at, name: "the same ones", kept: sent(7, 8), read: sent(7, 8) },
+        { ...at, name: "none either", kept: sent(), read: sent() },
+        {
+          ...at,
+          name: "fields the schema dropped",
+          kept: sent({ in: [7] }),
+          read: { ...sent({ in: [7], by: "x" } as Ids), took: 3 },
+        },
+      ]),
+    )("$way, kept as $number, with $name: it agrees, and is folded once", async ({
+      way,
+      number,
+      kept,
+      read,
+    }) => {
+      const journal = await owing(kept, number);
+      const { at, reports } = await ways[way](journal, read);
+      expect([at, reports]).toEqual([["noon"], []]);
+      expect(await owes(journal)).toEqual([]);
+    });
+  });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw new Error("no key table");
+      },
+      "no key table",
+    ],
+    ["is empty", () => "", "gave no key"],
+    ["is not text", () => 7 as unknown as string, "gave no key"],
+  ])("a key that %s: nothing is sent, on a first call or a wake, and the owed one is reported with its cause", async (_name, key, why) => {
+    const cell = vi.fn(async (): Promise<void> => {});
+    const boot = async (journal: Journal) => {
+      const reports: unknown[] = [];
+      const onError = (error: unknown) => void reports.push(error);
+      const store = storeOf(journal);
+      const choice = { _tag: "receipt", key } as const;
+      if (engine === "promise") {
+        const live = await promise.run(machine, {
+          store,
+          onError,
+          interpret: { post: promise.recover(cell, choice) },
+        }).ready;
+        const go = await live.dispatch({ _tag: "go" }).catch(String);
+        await live.stop();
+        return { reports, go };
+      }
+      return Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const booting = yield* effect.run(machine, {
+              store,
+              onError,
+              interpret: {
+                post: effect.recover(() => Effect.promise(cell), choice),
+              },
+            });
+            const live = yield* booting.ready;
+            const go = yield* Effect.exit(live.dispatch({ _tag: "go" }));
+            return { reports, go: String(go) };
+          }),
+        ),
+      );
+    };
+    const journal = await owing();
+    const { reports, go } = await boot(journal);
+    expect(go).toContain(why);
+    const notices = reports.filter(
+      (r) => r instanceof promise.UnresolvedDeliveryNotice,
+    );
+    expect(notices).toMatchObject([
+      {
+        operation: "post",
+        delivery: 1,
+        key: undefined,
+        why: expect.stringContaining(why),
+        nextCheck: expect.stringContaining("the next restart"),
+        cause: expect.objectContaining({
+          message: expect.stringContaining(why),
+        }),
+      },
+    ]);
+    expect(cell).not.toHaveBeenCalled();
+    // The first call it refused is owed too.
+    expect(await owes(journal)).toEqual([1, 2]);
+  });
+
   it("receipt: a cell that returns nothing is done", async () => {
     const journal = await owing();
     expect(await wake(journal, undefined, "receipt")).toMatchObject({
@@ -1280,6 +1524,55 @@ describe.each([
     });
     expect(await owes(journal)).toEqual([]);
   });
+});
+
+it.each([
+  "repeat",
+  "receipt",
+] as const)("effect: a typed failure of a hand-written cell's second call (%s) is the notice's own cause", async (tag) => {
+  type Down = { readonly _tag: "Down"; readonly host: string };
+  type Ping = { readonly _tag: "ping" };
+  const machine = defineMachine({
+    types: { model: {} as number, msg: {} as { _tag: "go" }, cmd: {} as Ping },
+    init: () => [0, []],
+    update: { go: (s) => [s + 1, [{ _tag: "ping" }]] },
+  });
+  const journal = memoryJournal();
+  const down: Down = { _tag: "Down", host: "build" };
+  const reports: unknown[] = [];
+  const start = Effect.gen(function* () {
+    const booting = yield* effect.run(machine, {
+      store: eventSourcedStore(journal, {
+        state: z.number(),
+        message: z.object({ _tag: z.literal("go") }),
+        command: z.object({ _tag: z.literal("ping") }),
+      }),
+      onError: (error) => void reports.push(error),
+      interpret: {
+        ping: effect.recover(
+          () => Effect.fail(down),
+          tag === "repeat" ? { _tag: tag } : { _tag: tag, key: () => "p" },
+        ),
+      },
+    });
+    return yield* booting.ready;
+  });
+  // The first call still fails its own dispatch with what the cell declared.
+  const first = await Effect.runPromise(
+    Effect.scoped(
+      Effect.flatMap(start, (live) =>
+        Effect.flip(live.dispatch({ _tag: "go" })),
+      ),
+    ),
+  );
+  expect(first).toBe(down);
+  reports.length = 0;
+  await Effect.runPromise(
+    Effect.scoped(Effect.flatMap(start, (live) => live.idle())),
+  );
+  expect(reports).toHaveLength(1);
+  expect(reports[0]).toBeInstanceOf(promise.UnresolvedDeliveryNotice);
+  expect((reports[0] as Error).cause).toBe(down);
 });
 
 describe("the receiver", () => {

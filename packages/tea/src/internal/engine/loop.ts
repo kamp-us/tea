@@ -72,6 +72,7 @@ import {
 } from "../../pure/core";
 import type {
   DispatchOptions,
+  LogAppend,
   LogCommit,
   LogMessage,
   OnError,
@@ -119,10 +120,6 @@ import {
   storeSession,
 } from "./store-session";
 import type { SubAdmission } from "./sub-gate";
-
-/** What failed, out of the shape the session gives a failed write. */
-const bare = (error: unknown): unknown =>
-  error instanceof LogWriteFailure ? error.cause : error;
 
 /** Owed work ready for its handler. */
 type HandedWork<C> = {
@@ -300,6 +297,8 @@ export interface LoopConfig<S, M extends { _tag: string }, C, Ctx> {
    * Read on a logged run only, off the same cell `handlerFor` answers.
    */
   readonly recoveryFor: (type: string) => LoopRecovery | undefined;
+  /** What was thrown, without the marker this engine's edge put around it. */
+  readonly unwrapped?: (error: unknown) => unknown;
   readonly store: Store<S> | undefined;
   /**
    * `"restored"` (ADR 0039): this start is a wake, not a new process. With a
@@ -737,7 +736,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   }
   const turns = new Map<
     string,
-    { admitted: Promise<void>; folded: Promise<void>; kept: Promise<M> }
+    {
+      admitted: Promise<void>;
+      folded: Promise<void>;
+      kept: Promise<LogAppend<M>>;
+    }
   >();
   /**
    * The log position of the last message this run has consumed. Messages are consumed in log
@@ -1386,6 +1389,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       let settledReturn = false;
       let answers = 0;
       const admit = (msg: M, inputId: string, named = false): Promise<void> => {
+        const repeated = turns.has(inputId);
         const turn = admitLogged(msg, "loop", inputId, undefined, reading);
         // A refused repeat is on the log all the same.
         const onLog = (error: unknown) =>
@@ -1406,8 +1410,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         if (evidence && (outcomes === undefined || outcomes(msg)))
           own.admissions.push(
             turn.kept.then(
-              (first) => {
-                if (!sameAnswer(first, msg, outcomes !== undefined))
+              ({ appended, entry }) => {
+                // What this call has just written is not compared with itself.
+                if (appended && !repeated) return;
+                const first = entry.record.msg;
+                if (!sameAnswer(first, msg, outcomes !== undefined, retained))
                   contradicted();
               },
               () => {},
@@ -1442,7 +1449,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         // A cell can also dispatch the outcome its receipt gave.
         if (reading && kept !== undefined && outcomes?.(msg)) {
           try {
-            if (unkept(kept, [msg], true, outcomes).length === 0)
+            if (unkept(kept, [msg], true, outcomes, retained).length === 0)
               return Promise.resolve();
           } catch {
             contradicted();
@@ -1459,8 +1466,12 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           (part !== undefined || own.ordinal >= kept.sent.length)
         ) {
           const meet = (first: M | undefined): void => {
-            if (first !== undefined && sameAnswer(first, msg, false)) return;
-            if (first === undefined && sameAnswer(kept.returned, msg, false))
+            if (first !== undefined && sameAnswer(first, msg, false, retained))
+              return;
+            if (
+              first === undefined &&
+              sameAnswer(kept.returned as M, msg, false, retained)
+            )
               gaveReturned = true;
             else contradicted();
           };
@@ -1552,18 +1563,18 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           if (!own.owed) return confirm(id);
           // Its answer may have arrived while the handler was still returning.
           if (!(await session.owes(id))) return;
-          // The handler said so itself, so it is kept for a drive to end on, not reported.
-          stand(
+          const said = notice(
             { id, effect },
-            notice(
-              { id, effect },
-              recovery.key,
-              "its handler returned owed(), so its outcome is not known",
-              recovery.choice?._tag === "hold"
-                ? recovery.choice.check
-                : `dispatch its answer with { answerTo: ${id} } once it is known; a restart also settles it as its cell declares`,
-            ),
+            recovery.key,
+            "its handler returned owed(), so its outcome is not known",
+            recovery.choice?._tag === "hold"
+              ? recovery.choice.check
+              : `dispatch its answer with { answerTo: ${id} } once it is known; a restart also settles it as its cell declares`,
           );
+          // The first call said so on purpose, so it is kept for a drive to end on. After a
+          // restart it is news, unless the run has since dropped the work.
+          stand({ id, effect }, said);
+          if (again && stillAsked(effect)) report(said, "interpret");
         })();
         detachInFlight(
           !again
@@ -1674,6 +1685,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     unresolved(...facts);
   }
 
+  /** What the log would keep of a Msg the receiver gave. */
+  const retained = (msg: M): unknown => session?.retained(msg);
+
   /** What the log keeps for a delivery. An answer a cell named itself is not in it. */
   async function keptAnswers(id: DeliveryId): Promise<KeptAnswers<M>> {
     const read = async (number: number) =>
@@ -1704,7 +1718,13 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     for (const msg of read)
       if (typeof (msg as Partial<M> | null)?._tag !== "string")
         throw new Error("the record is not a Msg, a list of them, or []");
-    const fresh = unkept(kept, read, single, logged?.outcomes(effect));
+    const fresh = unkept(
+      kept,
+      read,
+      single,
+      logged?.outcomes(effect),
+      retained,
+    );
     for (const [number, msg] of fresh) {
       // The ids a handler's own return gets, so a second reading meets the first.
       const inputId = messageId("answer", id, number === 0 ? 0 : from + number);
@@ -1751,6 +1771,12 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       return;
     }
     if (canCompleteDelivery()) await confirm(id);
+  }
+
+  /** What was thrown, with every marker on its way here taken off. */
+  function bare(error: unknown): unknown {
+    const thrown = error instanceof LogWriteFailure ? error.cause : error;
+    return config.unwrapped === undefined ? thrown : config.unwrapped(thrown);
   }
 
   let owing = false;
@@ -1835,7 +1861,20 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       return undefined;
     }
     owing = true;
-    const { choice, key } = recoveryOf(effect);
+    let declared: ReturnType<typeof recoveryOf>;
+    try {
+      declared = recoveryOf(effect);
+    } catch (cause) {
+      unresolved(
+        { id, effect },
+        undefined,
+        describeError(cause),
+        "correct what its cell declares; the next restart reads it again",
+        cause,
+      );
+      return undefined;
+    }
+    const { choice, key } = declared;
     if (choice?._tag === "hold") {
       unresolved(
         { id, effect },
@@ -1910,7 +1949,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           effect === null ? [] : [effect],
         );
       const again: (() => Promise<unknown>)[] = [];
-      // A cell that cannot say its key leaves that one operation owed; the rest go on.
+      // One operation that cannot be settled stays owed; the rest go on.
       const alone = async (use: () => unknown): Promise<void> => {
         try {
           await use();
@@ -2130,7 +2169,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       consumed = ack.entry.seq;
       await stepLogged(ack.entry.record);
     });
-    const kept = appended.then((ack) => ack.entry.record.msg);
+    const kept = appended.then((ack) => ack);
     kept.catch(() => {});
     const turn = { admitted, folded, kept };
     turns.set(inputId, turn);

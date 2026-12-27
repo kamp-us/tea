@@ -46,20 +46,26 @@ it names a place on this run's log, and the receiver has never heard of it.
 - **The log's own answers count.** An answer the log keeps is compared with the new one whatever form
   each has, whether the cell returns it or dispatches it. One that contradicts it is not folded, and
   where nothing can be compared the work is not sent over it. A kept answer alone never confirms a
-  delivery. The comparison reads by id and never scans the log, so an answer a cell saved under a part
+  delivery. The two are compared whole, in the form the store's own schema keeps, so a field the schema
+  drops is no difference and one it keeps is. A store you wrote yourself does not say what it drops, so there any
+  added field is a difference. The comparison reads by id and never scans the log, so an answer a cell saved under a part
   of its own is found under that part only.
 - **A refused message is not a failed write.** The store refuses a message before it writes, and the log
   is as it was. When that message is what a receiver gave back, it proves nothing, so the work stays owed
   and the run goes on. A write that started and failed leaves the log unknown, and still ends the
   activation as [0038](./0038-engine-owned-durable-log.md) decided. The refusal is one tagged class
   inside tea ([0011](./0011-errors-as-data.md)); a caller sees it as the notice's `cause`.
-- **A re-send that throws is a report, not the end of the boot.** The notice carries the error, the key
+- **A re-send that throws or returns `owed()` is a report, not the end of the boot.** The notice carries the error, the key
   and the next step, and independent work goes on. A log that cannot be written still ends the run.
 - **Owed is visible.** Work left owed is reported as an `UnresolvedDeliveryNotice` with its key and
   the next check, and does not hold up the rest of the run. `driveToDone`, and so an agent's `run`,
   rejects and names it instead of waiting. An agent's own deadline does not count as something to
   wait for, because it can only fail the run.
-- **The first delivery does not change.** The choice is read only when a restart finds work owed.
+- **The first call keeps its meaning, but not without a key.** What a first call returns or throws
+  settles it as before, and `owed()` from it is not reported. Its `key` is read before it is sent: a
+  key that throws, is empty or is not a string fails that dispatch with nothing sent, because the
+  work could not be looked up later. On a wake the same fault is a notice with no key and the fault as
+  its `cause`, and independent work goes on.
 - **An agent declares it where it is known.** `recovery` on `tool()`; `modelRecovery` on
   `defineAgent` for the model call and the summary. A wrapper given to `.with` declares again
   unless it returns the same cell. The agent also says whether its State still waits on a call, by
