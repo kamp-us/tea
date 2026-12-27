@@ -5,7 +5,7 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { defineMachine, type LoggedStore, logState } from "@kampus/tea";
-import { Cmd, run } from "@kampus/tea/effect";
+import { Cmd, run, StoreFailed } from "@kampus/tea/effect";
 import { memoryJournal } from "@kampus/tea/mem";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { Effect } from "effect";
@@ -190,7 +190,18 @@ export interface HostOptions {
   readonly snapshotEveryBytes?: number;
 }
 
-export const refuse = (why: string) => Effect.die(new Error(`refused: ${why}`));
+/** The log was read, or the request was, and the host will not act on it. */
+export class Refused extends Error {
+  constructor(why: string, options?: ErrorOptions) {
+    super(`refused: ${why}`, options);
+  }
+}
+export const refuse = (why: string, options?: ErrorOptions) =>
+  Effect.die(new Refused(why, options));
+
+/** The key one call is sent under. `Request.keys` names this form. */
+export const keyOf = (runId: string, run: number, part: number) =>
+  `${runId}/${run}/${part}`;
 
 /** `input` as its schema reads it, in the JSON form the log keeps. */
 export function canonical(schema: z.ZodType, input: unknown) {
@@ -207,17 +218,31 @@ export const replyOf = <T extends Tool>(tool: T, exit: Exit) =>
   );
 
 // #region identity
+/**
+ * Read a log. One that could not be read fails as tea's own loads do, with its
+ * cause, and can be tried again. One that was read and is of another shape is
+ * refused, and trying again does not help.
+ */
+export function load<A>(runId: string, read: () => Promise<A>) {
+  return Effect.tryPromise({ try: read, catch: (cause) => cause }).pipe(
+    Effect.catch((cause) => {
+      if (cause instanceof Refused || cause instanceof z.ZodError)
+        return Effect.die(cause);
+      return cause instanceof Error &&
+        cause.message === "Durable log payload rejected by schema"
+        ? refuse(
+            `the log does not prove what it asked, or under which keys. Reconcile "${runId}" with the receiver's records before you open it`,
+            { cause },
+          )
+        : Effect.fail(new StoreFailed({ operation: "load", cause }));
+    }),
+  );
+}
+
 /** The Model on the log, once it is shown to belong to `wanted`. Writes nothing. */
 const modelOf = (store: LoggedStore<Model, Msg, RunProgram>, wanted: Request) =>
   Effect.gen(function* () {
-    const model = yield* Effect.promise(() =>
-      logState(host, store).catch((cause) => {
-        throw new Error(
-          `refused: the log does not prove what it asked, or under which keys. Reconcile "${wanted.runId}" with the receiver's records before you open it`,
-          { cause },
-        );
-      }),
-    );
+    const model = yield* load(wanted.runId, () => logState(host, store));
     if (model === null || model._tag === "idle") return null;
     if (!isDeepStrictEqual(model.request, wanted))
       return yield* refuse(
@@ -244,7 +269,7 @@ export const programCell =
 
       // Every answer an earlier attempt saved is applied before a delivery is
       // handed out again, so this Model has them all.
-      const model = yield* modelOf(store, request);
+      const model = yield* modelOf(store, request).pipe(Effect.orDie);
       // `finished` is applied and only its confirmation was lost.
       if (model?._tag !== "working" || model.run !== cmd.run) return;
       if (model.answers.some(({ part }, i) => part !== i + 1))
@@ -270,7 +295,7 @@ export const programCell =
           }
           const act = outside[tool](
             contract.input.parse(input),
-            `${request.runId}/${cmd.run}/${part}`, // `keys` names this form
+            keyOf(request.runId, cmd.run, part),
           );
           const save = (exit: Exit) =>
             answers.save({ _tag: "answered", part, tool, input, exit }, part);

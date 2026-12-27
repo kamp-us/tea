@@ -97,17 +97,31 @@ with owed work as soon as `run` opens a log, so the example calls this before
 that was logged and not yet applied:
 
 ```ts
+/**
+ * Read a log. One that could not be read fails as tea's own loads do, with its
+ * cause, and can be tried again. One that was read and is of another shape is
+ * refused, and trying again does not help.
+ */
+export function load<A>(runId: string, read: () => Promise<A>) {
+  return Effect.tryPromise({ try: read, catch: (cause) => cause }).pipe(
+    Effect.catch((cause) => {
+      if (cause instanceof Refused || cause instanceof z.ZodError)
+        return Effect.die(cause);
+      return cause instanceof Error &&
+        cause.message === "Durable log payload rejected by schema"
+        ? refuse(
+            `the log does not prove what it asked, or under which keys. Reconcile "${runId}" with the receiver's records before you open it`,
+            { cause },
+          )
+        : Effect.fail(new StoreFailed({ operation: "load", cause }));
+    }),
+  );
+}
+
 /** The Model on the log, once it is shown to belong to `wanted`. Writes nothing. */
 const modelOf = (store: LoggedStore<Model, Msg, RunProgram>, wanted: Request) =>
   Effect.gen(function* () {
-    const model = yield* Effect.promise(() =>
-      logState(host, store).catch((cause) => {
-        throw new Error(
-          `refused: the log does not prove what it asked, or under which keys. Reconcile "${wanted.runId}" with the receiver's records before you open it`,
-          { cause },
-        );
-      }),
-    );
+    const model = yield* load(wanted.runId, () => logState(host, store));
     if (model === null || model._tag === "idle") return null;
     if (!isDeepStrictEqual(model.request, wanted))
       return yield* refuse(
@@ -139,7 +153,7 @@ export const programCell =
 
       // Every answer an earlier attempt saved is applied before a delivery is
       // handed out again, so this Model has them all.
-      const model = yield* modelOf(store, request);
+      const model = yield* modelOf(store, request).pipe(Effect.orDie);
       // `finished` is applied and only its confirmation was lost.
       if (model?._tag !== "working" || model.run !== cmd.run) return;
       if (model.answers.some(({ part }, i) => part !== i + 1))
@@ -165,7 +179,7 @@ export const programCell =
           }
           const act = outside[tool](
             contract.input.parse(input),
-            `${request.runId}/${cmd.run}/${part}`, // `keys` names this form
+            keyOf(request.runId, cmd.run, part),
           );
           const save = (exit: Exit) =>
             answers.save({ _tag: "answered", part, tool, input, exit }, part);
@@ -210,6 +224,11 @@ What it refuses, before it sends the operation in question:
 After the program ends, it refuses one that asked for fewer parts than the log
 holds. Without that check, a program changed to skip its calls would finish and
 use up the work still owed.
+
+A read that fails before `run`, such as on a busy disk, is not a refusal. It comes
+back as `StoreFailed` with `operation: "load"` and the original error as its
+`cause`. It says nothing about which request the log is for, and nothing was
+written. Put right what the `cause` names, and run the same thing again.
 
 A reply is parsed before it is saved, a failure like a success, and so is the
 program's own end. A service that fails with a tag its schema does not declare
@@ -295,8 +314,11 @@ import {
   exit,
   type HostOptions,
   host,
+  keyOf,
+  load,
   openLog,
   type Program,
+  Refused,
   refuse,
   replyOf,
   schemas,
@@ -337,8 +359,8 @@ const holds = (raw: unknown, read: unknown): boolean =>
 const recorded = (schema: z.ZodType, raw: unknown) => {
   const read = canonical(schema, raw);
   if (holds(raw, read)) return read;
-  throw new Error(
-    `refused: ${JSON.stringify(raw)} does not say all of ${JSON.stringify(read)}`,
+  throw new Refused(
+    `${JSON.stringify(raw)} does not say all of ${JSON.stringify(read)}`,
   );
 };
 /** An outcome as its owner's own schemas read it, from the log or the receiver. */
@@ -418,6 +440,17 @@ export const handOver = <In, Out, Err>(
       return yield* refuse(
         `these records are not one for each call of "${program.name}": ${JSON.stringify(left)}`,
       );
+    // A call still to make needs a key of its own. The number at a key's end is
+    // the call's, if the host would form that key for it.
+    const partOf = (key: string) => Number(key.slice(key.lastIndexOf("/") + 1));
+    const taken = keys.find(
+      (key) =>
+        partOf(key) > used.length && key === keyOf(runId, 1, partOf(key)),
+    );
+    if (ended === null && taken !== undefined)
+      return yield* refuse(
+        `key ${taken} names an action already, and a call still to make would be sent under it`,
+      );
 
     // 2. Read the old shape. Whatever a start, a State or a Cmd says of its
     // request must be this one, as run 1: the old run and the new must agree on
@@ -431,8 +464,8 @@ export const handOver = <In, Out, Err>(
               ? recorded(program.input, held.input)
               : held[field];
           if (!isDeepStrictEqual(has, want))
-            throw new Error(
-              `refused: the log holds ${field} ${JSON.stringify(has)}, not ${JSON.stringify(want)}`,
+            throw new Refused(
+              `the log holds ${field} ${JSON.stringify(has)}, not ${JSON.stringify(want)}`,
             );
         }
       return request;
@@ -442,9 +475,7 @@ export const handOver = <In, Out, Err>(
       if ("input" in a) return a;
       const record = used[Number(a.part) - 1];
       if (!record)
-        throw new Error(
-          `refused: the receiver has no record of part ${a.part}`,
-        );
+        throw new Refused(`the receiver has no record of part ${a.part}`);
       return { ...a, input: record.input };
     };
     const store = eventSourcedStore(journal, {
@@ -482,7 +513,7 @@ export const handOver = <In, Out, Err>(
     });
 
     // Then hold the whole log against the evidence.
-    const log = yield* Effect.promise(() => store.readLog());
+    const log = yield* load(runId, () => store.readLog());
     const [birth] = log.records.map(({ record }) => record);
     const msgs = log.records.flatMap(({ record }) =>
       record._tag === "message" ? [record.msg] : [],
@@ -506,7 +537,9 @@ export const handOver = <In, Out, Err>(
         return yield* refuse(
           `the log ended in ${JSON.stringify(m.exit)}, and the records in ${JSON.stringify(ended)}`,
         );
-    // The messages now agree. Each checkpoint must be what they add up to.
+    // The messages now agree. Each checkpoint tea decoded must be what they add
+    // up to. tea skips one it cannot decode, and never reads the State that
+    // 0.40.1 kept beside every step (ADR 0049), so neither can mislead a run.
     const added = logUpdates(host, { ...log, snapshot: null, checkpoints: [] });
     if (!isDeepStrictEqual(logUpdates(host, log), added))
       return yield* refuse("a checkpoint says what the messages do not");
@@ -516,11 +549,8 @@ export const handOver = <In, Out, Err>(
     const send =
       <T extends Tool>(tool: T) =>
       (input: Tools[T]["input"], key: string) => {
-        const record = used[Number(key.slice(key.lastIndexOf("/") + 1)) - 1];
-        if (record === undefined)
-          return keys.includes(key)
-            ? refuse(`key ${key} already names another action`)
-            : outside[tool](input, key);
+        const record = used[partOf(key) - 1];
+        if (record === undefined) return outside[tool](input, key);
         const asked = canonical(contracts[tool].input, input);
         return record.tool === tool && isDeepStrictEqual(record.input, asked)
           ? replyOf(tool, record.exit)
@@ -551,7 +581,13 @@ npx tsc --noEmit --strict --allowImportingTsExtensions --target ES2022 --module 
 - **A log of anything but one run, from its beginning.** It starts idle, holds one
   start, and every State and Cmd says run 1 and, where it names a request, this
   one. A second run on the same log is refused.
-- **A checkpoint** that differs from what the messages add up to.
+- **A checkpoint** that differs from what the messages add up to. Only the
+  checkpoints tea can decode are compared. It skips any other, and never reads the
+  State 0.40.1 kept beside every step
+  ([ADR 0049](https://github.com/kamp-us/tea/blob/main/.decisions/0049-a-log-store-keeps-messages-and-the-state-only-where-they-cannot-rebuild-it.md)),
+  so neither is evidence and neither can change what runs.
+- **A key taken.** The program still has a call to make, and a record shows
+  another action under a key that call would use.
 - **A field no one recorded.** A default in today's schema, such as a price, does
   not fill it.
 
@@ -566,9 +602,8 @@ handed over with another run's evidence that happens to fit. If you cannot vouch
 for both, stop.
 
 If it passes, each call with a record gets the recorded outcome and is not sent.
-A later call goes out under your new key, unless a record shows that key on
-another action. The log stays marked, so the host goes on refusing it. Keep the
-result `handOver` returns, and archive the log.
+A later call goes out under your new key. The log stays marked, so the host goes
+on refusing it. Keep the result `handOver` returns, and archive the log.
 
 To run it again, ask the receiver again first. The new records hold what the last
 attempt sent. Evidence from before it no longer matches a log that saved more.

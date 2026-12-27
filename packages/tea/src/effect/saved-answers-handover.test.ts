@@ -30,9 +30,12 @@ import {
   exit,
   type HostOptions,
   host,
+  keyOf,
+  load,
   type Outside,
   openLog,
   type Program,
+  Refused,
   refuse,
   replyOf,
   runProgram,
@@ -81,8 +84,8 @@ const holds = (raw: unknown, read: unknown): boolean =>
 const recorded = (schema: z.ZodType, raw: unknown) => {
   const read = canonical(schema, raw);
   if (holds(raw, read)) return read;
-  throw new Error(
-    `refused: ${JSON.stringify(raw)} does not say all of ${JSON.stringify(read)}`,
+  throw new Refused(
+    `${JSON.stringify(raw)} does not say all of ${JSON.stringify(read)}`,
   );
 };
 /** An outcome as its owner's own schemas read it, from the log or the receiver. */
@@ -162,6 +165,17 @@ export const handOver = <In, Out, Err>(
       return yield* refuse(
         `these records are not one for each call of "${program.name}": ${JSON.stringify(left)}`,
       );
+    // A call still to make needs a key of its own. The number at a key's end is
+    // the call's, if the host would form that key for it.
+    const partOf = (key: string) => Number(key.slice(key.lastIndexOf("/") + 1));
+    const taken = keys.find(
+      (key) =>
+        partOf(key) > used.length && key === keyOf(runId, 1, partOf(key)),
+    );
+    if (ended === null && taken !== undefined)
+      return yield* refuse(
+        `key ${taken} names an action already, and a call still to make would be sent under it`,
+      );
 
     // 2. Read the old shape. Whatever a start, a State or a Cmd says of its
     // request must be this one, as run 1: the old run and the new must agree on
@@ -175,8 +189,8 @@ export const handOver = <In, Out, Err>(
               ? recorded(program.input, held.input)
               : held[field];
           if (!isDeepStrictEqual(has, want))
-            throw new Error(
-              `refused: the log holds ${field} ${JSON.stringify(has)}, not ${JSON.stringify(want)}`,
+            throw new Refused(
+              `the log holds ${field} ${JSON.stringify(has)}, not ${JSON.stringify(want)}`,
             );
         }
       return request;
@@ -186,9 +200,7 @@ export const handOver = <In, Out, Err>(
       if ("input" in a) return a;
       const record = used[Number(a.part) - 1];
       if (!record)
-        throw new Error(
-          `refused: the receiver has no record of part ${a.part}`,
-        );
+        throw new Refused(`the receiver has no record of part ${a.part}`);
       return { ...a, input: record.input };
     };
     const store = eventSourcedStore(journal, {
@@ -226,7 +238,7 @@ export const handOver = <In, Out, Err>(
     });
 
     // Then hold the whole log against the evidence.
-    const log = yield* Effect.promise(() => store.readLog());
+    const log = yield* load(runId, () => store.readLog());
     const [birth] = log.records.map(({ record }) => record);
     const msgs = log.records.flatMap(({ record }) =>
       record._tag === "message" ? [record.msg] : [],
@@ -250,7 +262,9 @@ export const handOver = <In, Out, Err>(
         return yield* refuse(
           `the log ended in ${JSON.stringify(m.exit)}, and the records in ${JSON.stringify(ended)}`,
         );
-    // The messages now agree. Each checkpoint must be what they add up to.
+    // The messages now agree. Each checkpoint tea decoded must be what they add
+    // up to. tea skips one it cannot decode, and never reads the State that
+    // 0.40.1 kept beside every step (ADR 0049), so neither can mislead a run.
     const added = logUpdates(host, { ...log, snapshot: null, checkpoints: [] });
     if (!isDeepStrictEqual(logUpdates(host, log), added))
       return yield* refuse("a checkpoint says what the messages do not");
@@ -260,11 +274,8 @@ export const handOver = <In, Out, Err>(
     const send =
       <T extends Tool>(tool: T) =>
       (input: Tools[T]["input"], key: string) => {
-        const record = used[Number(key.slice(key.lastIndexOf("/") + 1)) - 1];
-        if (record === undefined)
-          return keys.includes(key)
-            ? refuse(`key ${key} already names another action`)
-            : outside[tool](input, key);
+        const record = used[partOf(key) - 1];
+        if (record === undefined) return outside[tool](input, key);
         const asked = canonical(contracts[tool].input, input);
         return record.tool === tool && isDeepStrictEqual(record.input, asked)
           ? replyOf(tool, record.exit)
@@ -479,13 +490,63 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
     }
   });
 
-  it("does not send under a key the receiver holds for another action", async () => {
+  it("stops when a call still to make has its key taken, and writes nothing", async () => {
+    // The next call's key, and that of one after it.
+    for (const key of ["r/1/2", "r/1/3"]) {
+      const { options, records, sent, bytes } = open();
+      const before = bytes();
+      const [reserve] = records as [Recorded];
+      const evidence = all([{ ...reserve, key }]);
+      expect(
+        said(await exitOf(handOver(buy, asked, evidence, options))),
+      ).toContain(`key ${key} names an action already`);
+      expect(bytes()).toEqual(before);
+      expect(sent).toEqual([]);
+    }
+  });
+
+  it("finishes when a key of the host's form is taken and no call is left", async () => {
     const { options, records, sent } = open();
-    const [reserve] = records as [Recorded];
-    const evidence = all([{ ...reserve, key: "r/1/2" }]);
-    expect(
-      said(await exitOf(handOver(buy, asked, evidence, options))),
-    ).toContain("already names another action");
+    const [reserve, charge] = records as [Recorded, Recorded];
+    const crossed = all([
+      { ...reserve, key: "r/1/2" },
+      { ...charge, key: "r/1/3" },
+    ]);
+    expect(await exitOf(handOver(buy, asked, crossed, options))).toEqual(paid);
+    expect(sent).toEqual([]);
+  });
+
+  it.each([
+    { how: "throws", fail: () => Promise.reject(new Error("disk busy")) },
+    {
+      how: "refuses",
+      fail: () =>
+        Promise.resolve({ _tag: "journal_refused", message: "disk busy" }),
+    },
+  ])("a journal that $how a read is a failed load, and can be tried again", async ({
+    fail,
+  }) => {
+    const { options, records, sent, bytes } = open();
+    const before = bytes();
+    const read = fail as unknown as typeof options.journal.read;
+    const busy = { ...options, journal: { ...options.journal, read } };
+    for (const attempt of [
+      handOver(buy, asked, all(records), busy),
+      runProgram(buy, asked, busy),
+    ]) {
+      const failed = await exitOf(attempt);
+      expect(failed).toMatchObject(
+        End.fail({ _tag: "StoreFailed", operation: "load" }),
+      );
+      const cause = End.isFailure(failed) && Cause.squash(failed.cause);
+      expect(String((cause as { cause: unknown }).cause)).toContain(
+        "disk busy",
+      );
+    }
+    expect(bytes()).toEqual(before);
+    expect(await exitOf(handOver(buy, asked, all(records), options))).toEqual(
+      paid,
+    );
     expect(sent).toEqual([]);
   });
 

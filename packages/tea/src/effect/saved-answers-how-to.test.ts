@@ -372,7 +372,8 @@ describe.each(cadences)("saved answers over $log", ({
   const aged = async (text: string, without: "request" | "input" | "keys") => {
     const { tape } = await stopped(text);
     const older = (_key: string, value: unknown) => {
-      if (typeof value !== "object" || value === null) return value;
+      if (typeof value !== "object" || value === null || Array.isArray(value))
+        return value;
       const { [without]: dropped, ...rest } = value as Record<string, unknown>;
       return dropped === undefined || (without === "input" && !("part" in rest))
         ? value
