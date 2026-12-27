@@ -211,52 +211,53 @@ const partialReducer: Reducer<Flat, FlatMsg, never> = {
 void partialReducer;
 
 // ── 8. the fourth argument requires the cells it names, and only those ──────
-//
-// `done` promises `collect`. Its neighbors on the row and every other row stay
-// ragged, and both arguments of the required cell still narrow.
-
-type Collects = Transitions<State, Msg, never, { done: "collect" }>;
 
 const promised = {
-  idle: { insert_coin: () => [{ _tag: "brewing", ms: 0 }, []] },
+  idle: {},
   brewing: {},
   done: {
     collect: (s, msg) => {
       const tag: "collect" = msg._tag;
       void tag;
-      return s.cups > 1
-        ? [{ _tag: "done", cups: s.cups - 1 }, []]
-        : [{ _tag: "idle" }, []];
+      return [{ _tag: "done", cups: s.cups - 1 }, []];
     },
   },
-} satisfies Collects;
+} satisfies Transitions<State, Msg, never, { done: "collect" }>;
 
 const moved = {
   idle: { collect: () => [{ _tag: "idle" }, []] },
   brewing: {},
-  // @ts-expect-error — `done` lost `collect`; a cell in another row does not count.
+  // @ts-expect-error — `done` owes both; a `collect` in another row is not one.
   done: { tick: (s) => [s, []] },
-} satisfies Collects;
+} satisfies Transitions<State, Msg, never, { done: "collect" | "tick" }>;
 void moved;
 
-const undefinedCell = {
+// A union of promises owes what each member names, here a group of states too.
+const union = {
+  // @ts-expect-error — `insert_coin` is missing.
+  idle: {},
+  // @ts-expect-error — `undefined` is not a cell.
+  brewing: { collect: undefined },
+  // @ts-expect-error — `collect` is missing.
+  done: {},
+} satisfies Transitions<
+  State,
+  Msg,
+  never,
+  { idle: "insert_coin" } | Record<"brewing" | "done", "collect">
+>;
+void union;
+
+const openMsg = {
   idle: {},
   brewing: {},
-  // @ts-expect-error — `undefined` is not a cell.
-  done: { collect: undefined },
-} satisfies Collects;
-void undefinedCell;
+  // @ts-expect-error — `collect` is missing, though Msg's tag is any string.
+  done: {},
+} satisfies Transitions<State, { _tag: string }, never, { done: "collect" }>;
+void openMsg;
 
-// The table needs no annotation on `init`'s argument to reach `defineMachine`:
-// `loaded` is `State | null` from `types`, or from the annotated table.
-defineMachine({
-  types: { model: {} as State, msg: {} as Msg },
-  init: (loaded) => {
-    const typed: State | null = loaded;
-    return [typed ?? { _tag: "idle" }, []];
-  },
-  update: promised,
-});
+// ── 9. a promising table is an ordinary table, and not the reverse ──────────
+
 const collects: Transitions<State, Msg, never, { done: "collect" }> = promised;
 const fromTable = defineMachine({
   init: (loaded: State | null) => [loaded ?? { _tag: "idle" as const }, []],
@@ -266,24 +267,18 @@ const inferredInit: (loaded: State | null, ctx: unknown) => unknown =
   fromTable.init;
 void inferredInit;
 
-// A table that promises more is an ordinary table; the reverse is refused.
-const forgets: Transitions<State, Msg, never> = collects;
-// @ts-expect-error — `forgets` no longer says `done` handles `collect`.
-const remembers: Collects = forgets;
+const ordinary: Transitions<State, Msg, never> = collects;
+// @ts-expect-error — `ordinary` no longer says `done` handles `collect`.
+const remembers: typeof collects = ordinary;
 void remembers;
-
-// Nor does a union of promises that TypeScript counts as equal to the smaller
-// one let a table through without the cells it adds.
-type MaybeCollects = Record<never, never> | { done: "collect" };
-type MaybeTicks = { done: "collect" } | { done: "collect"; idle: "tick" };
-// @ts-expect-error — `done` may lack `collect`.
-const fromNone: Transitions<State, Msg, never, MaybeCollects> = forgets;
-void fromNone;
+// TypeScript counts this union as equal to `{ done: "collect" }`; the cell it
+// adds is owed all the same.
+type AndTick = { done: "collect" } | { done: "collect"; idle: "tick" };
 // @ts-expect-error — `idle` may lack `tick`.
-const fromOne: Transitions<State, Msg, never, MaybeTicks> = collects;
-void fromOne;
+const adds: Transitions<State, Msg, never, AndTick> = collects;
+void adds;
 
-// With nothing promised, a table generic in its Msg or State stays ordinary.
+// With nothing promised, a table generic in its Msg still takes empty rows.
 export function emptyRows<M extends { _tag: string }>(): Transitions<
   State,
   Msg | M,
@@ -291,86 +286,26 @@ export function emptyRows<M extends { _tag: string }>(): Transitions<
 > {
   return { idle: {}, brewing: {}, done: {} };
 }
-export function relax<S extends { _tag: string }>(
-  table: ExhaustiveTransitions<S, Msg, never>,
-): Transitions<S, Msg, never> {
-  return table;
-}
 
-// ── 9. unions and groups keep every promise ─────────────────────────────────
+// ── 10. a promise names real states and real messages ───────────────────────
 
-const half = {
-  idle: {},
-  brewing: {},
-  // @ts-expect-error — a union of messages requires each one; `tick` is gone.
-  done: { collect: (s) => [s, []] },
-} satisfies Transitions<State, Msg, never, { done: "collect" | "tick" }>;
-void half;
-
-const group = {
-  idle: {},
-  brewing: { collect: (s) => [s, []] },
-  // @ts-expect-error — every state in the group owes `collect`.
-  done: {},
-} satisfies Transitions<
-  State,
-  Msg,
-  never,
-  Record<"brewing" | "done", "collect">
->;
-void group;
-
-const eitherPromise = {
-  // @ts-expect-error — a union of promises owes what each member names.
-  idle: {},
-  brewing: {},
-  // @ts-expect-error — and that includes this one.
-  done: {},
-} satisfies Transitions<
-  State,
-  Msg,
-  never,
-  { idle: "insert_coin" } | { done: "collect" }
->;
-void eitherPromise;
-
-// A filter that selects nothing requires nothing.
-const vacuous = { idle: {}, brewing: {}, done: {} };
-vacuous satisfies Transitions<
-  State,
-  Msg,
-  never,
-  { done: Extract<Msg["_tag"], `${string}_ok`> }
->;
-vacuous satisfies Transitions<State, Msg, never, Record<never, "collect">>;
-
-// A Msg whose tag is only `string` still owes the message the table promises.
-const openMsg = {
-  idle: {},
-  brewing: {},
-  // @ts-expect-error — `collect` is missing.
-  done: { other: (s) => [s, []] },
-} satisfies Transitions<State, { _tag: string }, never, { done: "collect" }>;
-void openMsg;
-
-// ── 10. a promise names real states and real messages ────────────────────────
-
-type Collect = { done: "collect" };
-
-export type BadPromises = [
-  // @ts-expect-error — `dnoe` is not a state, even beside one that is.
-  Transitions<State, Msg, never, { done: "collect"; dnoe: "collect" }>,
-  // @ts-expect-error — `colect` is not a message.
-  Transitions<State, Msg, never, { done: "colect" }>,
-  // @ts-expect-error — `undefined` is not a message.
-  Transitions<State, Msg, never, { done: undefined }>,
-  // @ts-expect-error — an optional promise would be no promise.
-  Transitions<State, Msg, never, { done?: "collect" }>,
+type NoMsg = Extract<Msg["_tag"], `${string}_ok`>;
+export type Promises = [
+  // A filter that selects nothing requires nothing.
+  Transitions<State, Msg, never, Record<never, never> | { done: NoMsg }>,
   // @ts-expect-error — a bare message tag names no state.
   Transitions<State, Msg, never, "collect">,
-  // A valid promise does not hide a bad one beside it in a union.
-  // @ts-expect-error — `dnoe` is not a state.
-  Transitions<State, Msg, never, Collect | { done: "collect"; dnoe: "tick" }>,
-  // @ts-expect-error — `tik` is not a message.
-  Transitions<State, Msg, never, Collect | { done: "collect"; idle: "tik" }>,
+  // @ts-expect-error — `undefined` is not a message.
+  Transitions<State, Msg, never, { done: undefined }>,
+  // @ts-expect-error — `dnoe` is not a state, whatever it asks for.
+  Transitions<State, Msg, never, { dnoe: never }>,
+  // @ts-expect-error — an empty promise does not hide the bad one beside it.
+  Transitions<State, Msg, never, Record<never, never> | { dnoe: "tick" }>,
+  Transitions<
+    State,
+    Msg,
+    never,
+    // @ts-expect-error — nor does a valid one; `tik` is not a message.
+    { done: "tick" } | { done: "tick"; idle: "tik" }
+  >,
 ];

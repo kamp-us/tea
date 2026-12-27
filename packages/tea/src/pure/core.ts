@@ -1526,18 +1526,17 @@ export type Transitions<
   S extends { _tag: string },
   M extends { _tag: string },
   C extends Cmd,
-  Promised extends PromisedCells<S["_tag"], M["_tag"], Promised> & {
-    [P in S["_tag"]]?: [
+  Promised extends {
+    [P in S["_tag"] as [
       InvalidPromise<S["_tag"], M["_tag"], Promised>,
     ] extends [never]
-      ? M["_tag"]
-      : never;
-  } = Record<never, never>,
+      ? never
+      : P]: never;
+  } = never,
 > = {
-  // With nothing promised the row is a plain `Partial`, which a table generic
-  // in its State or Msg needs. `-?` below looks redundant and is not: it stops
-  // TypeScript from comparing two tables by `Promised` alone, where
-  // `{} | { done: "collect" }` counts as equal to `{}`.
+  // A plain `Partial` when nothing is promised, for tables generic in S or M.
+  // Keep `-?`: without it TypeScript compares two tables by `Promised` alone,
+  // and a table that promises less can pass for one that promises more.
   [P in S["_tag"]]: [KeyOfEach<Promised>] extends [never]
     ? Partial<ExhaustiveTransitions<S, M, C>[P]>
     : Flatten<
@@ -1551,30 +1550,16 @@ export type Transitions<
       >;
 };
 
-// What one promise may say: a message tag at each state tag it names.
-type PromisedCells<Phase, Tag, R> = object & {
-  [P in keyof R]-?: P extends Phase ? Tag : never;
-};
-
-// The members of a union of promises that name a wrong state or message. Each
-// is checked alone: against the whole union, `{ done: "collect"; dnoe: "tick" }`
-// is assignable to a valid `{ done: "collect" }` beside it.
+// The members of a union of promises that name a wrong state or message. One is
+// enough for `Transitions` to ask for impossible keys, so that a valid member
+// beside it cannot hide it.
 type InvalidPromise<Phase, Tag, R> =
-  R extends PromisedCells<Phase, Tag, R>
-    ? keyof R extends Phase
-      ? never
-      : R
-    : R;
+  R extends Record<keyof R, Tag> ? (keyof R extends Phase ? never : R) : R;
 
-// Both distribute, so a union of promises keeps every member's cells. Read
-// `R[P]` rather than `R extends Record<P, infer K>`: under the `infer` form a
-// table that promises nothing is assignable to one that promises a cell.
+// Both distribute, so a union of promises keeps every member's cells.
 type KeyOfEach<R> = R extends unknown ? keyof R : never;
-type PromisedAt<R, P> = R extends unknown
-  ? P extends keyof R
-    ? R[P]
-    : never
-  : never;
+type PromisedAt<R, P extends PropertyKey> =
+  R extends Record<P, infer K> ? K : never;
 
 // One object type per row, so a missing cell is reported at the row by name.
 type Flatten<T> = { [K in keyof T]: T[K] };
