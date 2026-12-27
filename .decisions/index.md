@@ -27,10 +27,10 @@ One row per ADR, repo-wide. Read the file for the why.
 | [0023](./0023-door-identity-and-process-members.md) | A world door is named for what a use read, and Node's own process judges a declaration | Superseded by [0027](./0027-one-impure-kind-and-one-word-per-concept.md) | 2026-10-01 |
 | [0024](./0024-admins-bypass-code-owner-review.md) | A repo admin may merge a governed-root PR without a second reviewer, never bypass the PR itself | Accepted | 2026-10-01 |
 | [0025](./0025-stop-gives-up-on-handlers.md) | `stop()` gives up on a Cmd handler that has not returned at `disposeTimeoutMs`, never waits for it without limit | Amended-in-part by [0042](./0042-a-save-abandoned-at-dispose-never-overwrites-a-later-run.md) | 2026-10-13 |
-| [0026](./0026-tea-owns-typed-ports-and-tell.md) | tea owns typed ports on a machine and a `tell` that never waits, never the program, the route graph or the registry | Amended-in-part by [0029](./0029-ports-live-at-program-layer.md) | 2026-10-13 |
+| [0026](./0026-tea-owns-typed-ports-and-tell.md) | tea owns typed ports on a machine and a `tell` that never waits, never the program, the route graph or the registry | Amended-in-part by [0029](./0029-ports-live-at-program-layer.md), [0053](./0053-a-ready-run-has-send.md) | 2026-10-13 |
 | [0027](./0027-one-impure-kind-and-one-word-per-concept.md) | code-graph reports one impure kind, and each concept has one word in code-graph and tea | Accepted | 2026-10-16 |
 | [0028](./0028-restored-init-may-resume.md) | Restored initialization may resume work | Accepted | 2026-10-18 |
-| [0029](./0029-ports-live-at-program-layer.md) | Typed ports live on the program above tea, never on a tea machine | Accepted | 2026-10-18 |
+| [0029](./0029-ports-live-at-program-layer.md) | Typed ports live on the program above tea, never on a tea machine | Amended-in-part by [0053](./0053-a-ready-run-has-send.md) | 2026-10-18 |
 | [0030](./0030-a-sub-failure-closes-the-runs-own-scope.md) | A Sub failure closes the run's own Scope, and `done()` reports it | Accepted | 2026-10-31 |
 | [0031](./0031-a-fenced-run-must-pass-on-error.md) | A fenced run must pass an `onError`, held by its type, never a quieter default sink | Accepted | 2026-10-31 |
 | [0032](./0032-effect-property-tests-draw-answers-from-cmd-schemas.md) | Effect property tests draw answers from each Cmd's schema, and the laws are plain functions | Accepted | 2026-11-01 |
@@ -49,10 +49,11 @@ One row per ADR, repo-wide. Read the file for the why.
 | [0045](./0045-a-pure-fold-drops-what-the-engine-drops.md) | A pure fold drops the Msg the engine would drop, in the cell selection, as the State it arrived in | Accepted | 2026-11-28 |
 | [0046](./0046-a-log-store-wakes-from-its-latest-checkpoint-and-holds-only-the-tail.md) | A log store wakes from its latest checkpoint and holds only the records after it; the log is the one fenced stream and a checkpoint rides in its transition's frame | Amended-in-part by [0049](./0049-a-log-store-keeps-messages-and-the-state-only-where-they-cannot-rebuild-it.md), [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md) | 2026-11-29 |
 | [0047](./0047-one-concept-one-export.md) | One concept, one export: a concept's verbs are its members and its types ride on it | Superseded by [0048](./0048-tea-is-cut-not-reshaped.md) | 2026-11-29 |
-| [0048](./0048-tea-is-cut-not-reshaped.md) | tea is cut, not reshaped: published patterns are deleted and no codemod moves consumers | Accepted | 2026-12-06 |
+| [0048](./0048-tea-is-cut-not-reshaped.md) | tea is cut, not reshaped: published patterns are deleted and no codemod moves consumers | Amended-in-part by [0053](./0053-a-ready-run-has-send.md) | 2026-12-06 |
 | [0049](./0049-a-log-store-keeps-messages-and-the-state-only-where-they-cannot-rebuild-it.md) | A log store keeps messages, and the State only at birth and at checkpoints | Amended-in-part by [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md) | 2026-12-08 |
 | [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md) | An owed Cmd is written once, and a checkpoint is also due by bytes | Accepted | 2026-12-15 |
 | [0051](./0051-ticket-workflow.md) | Drive implementation from a ticket and its spec | Accepted | 2026-12-18 |
+| [0053](./0053-a-ready-run-has-send.md) | A ready run has `send`, and the free `tell` goes, one engine per PR and both in one release | Accepted | 2026-12-27 |
 
 Numbers are inherited from the `csirin/monorepo` sequence this package was extracted
 from, and the gaps are real: 0009 (the brain/hand seam) and 0012 (the single-root ADR
