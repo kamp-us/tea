@@ -236,7 +236,10 @@ describe(
       const run = freshRun();
       run.call("start", answered());
       run.cut(1);
-      const wake = run.call("wake", broken("? null : cmd", "? cmd : cmd"));
+      const wake = run.call(
+        "wake",
+        broken('=== "string" ? null : cmd', '=== "string" ? cmd : cmd'),
+      );
       const after = printed(wake.stdout, "after the wake");
       expect(receiptOf(after.state)).toBe("receipt-text-1");
       expect(after.owed).toBe("text-1");
