@@ -275,7 +275,8 @@ function decideWake(
   const toWire = new Set<string>(); // what the starts with no saved input were asked
   const onLog = new Set<string>();
   let entered = false; // a start or a cancel came before
-  let current: { runId: string; original: string; seq: number } | undefined;
+  let current: { runId: string; original: string } | undefined;
+  let coveredRun: typeof current; // the last start the checkpoint covers
 
   for (const { seq, record } of log.records) {
     if (record._tag !== "message") continue;
@@ -289,8 +290,11 @@ function decideWake(
     const original = requests.get(runId);
     if (original === undefined) return hold(`no record of what ${runId} asked`);
     onLog.add(runId);
-    current = { runId, original, seq };
-    if (seq <= covered) continue;
+    current = { runId, original };
+    if (seq <= covered) {
+      coveredRun = current;
+      continue;
+    }
     // The wake replays or applies this start.
     if (!first || saved === undefined) toWire.add(original);
     else if (saved !== original)
@@ -303,13 +307,14 @@ function decideWake(
     if (!onLog.has(runId)) return hold(`${runId} is not on the log`);
   if (current === undefined) return hold("no run is on the log");
   if (toWire.size > 1) return hold("its starts were asked different things");
-  if (checkpoint !== undefined && current.seq <= covered) {
+  if (checkpoint !== undefined && coveredRun !== undefined) {
     // Before 0.41 a checkpoint kept the request as the input of the run's one stage.
     const { input, run } = checkpoint.state;
     const kept = input === undefined ? run.stepStates?.[0]?.input : input;
-    if (kept === undefined) return hold("the checkpoint saved no request");
-    if (kept !== current.original)
-      return hold(`the checkpoint holds "${kept}" for ${current.runId}`);
+    if (kept === undefined && coveredRun === current)
+      return hold("the checkpoint saved no request");
+    if (kept !== undefined && kept !== coveredRun.original)
+      return hold(`the checkpoint holds "${kept}" for ${coveredRun.runId}`);
   }
 
   // Before 0.41 no call had an id, so a wake cannot match its answer to the run.
@@ -996,6 +1001,37 @@ describe("the check before a wake of an old agent log", () => {
     expect(decideWake(called(BORN), asks({ b: "B" }))).toEqual({
       wake: false,
       why: `a call of b asked "${BORN}"`,
+    });
+    // A checkpoint covers `a` only, and `b` starts after it.
+    const [state] = log.records.flatMap(({ record }) =>
+      record._tag === "birth" ? [record.state] : [],
+    );
+    if (state === undefined) throw new Error("the log has no birth");
+    const replaced = (input: string | undefined) => {
+      const { input: _born, ...none } = state;
+      const kept = input === undefined ? none : { ...state, input };
+      return {
+        ...holding(starting("a"), starting("b")),
+        checkpoints: [{ through: 2, state: kept as typeof state }],
+      };
+    };
+    const first = replaced("First");
+    const recorded = (a: string, b: string) =>
+      new Map(Object.entries({ a, b }));
+    expect(decideWake(first, recorded("First", "Second"))).toEqual({
+      wake: true,
+      input: "Second",
+    });
+    expect(decideWake(first, recorded("Second", "First"))).toEqual({
+      wake: false,
+      why: 'the checkpoint holds "First" for a',
+    });
+    // A run that finished before 0.41 saved no request, and the wake asks nothing for it.
+    expect(
+      decideWake(replaced(undefined), recorded("First", "Second")),
+    ).toEqual({
+      wake: true,
+      input: "Second",
     });
     const answered = holding(starting("a"), { _tag: "read_ok", cmd: {} });
     expect(decideWake(answered, asks({}))).toEqual({

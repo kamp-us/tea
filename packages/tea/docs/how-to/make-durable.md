@@ -361,11 +361,13 @@ wrote, with `run` or `agent.run`, check it in your host:
    two that were given different ones. If the birth has no `input` and any message but a
    cancel comes between it, or the newest checkpoint, and the first start, such as an
    `agent_boot`, hold the log: the wake asks the model for nothing, whatever you pass.
-4. If a checkpoint covers the newest start, compare that input with the one its State saved:
-   `input`, or before 0.41 the input of the run's one stage. The checkpoint of a run that
-   finished before 0.41 saved neither, so hold it, and read it with `logState`, which wakes
+4. For the last start the newest checkpoint covers, even if a later one follows it,
+   compare that input with the one its State saved: `input`, or before 0.41 the input of
+   the run's one stage. The checkpoint of a run that finished before 0.41 saved neither,
+   so hold it unless a later start follows, and read it with `logState`, which wakes
    nothing. Then compare each model call logged with its prompt, by 0.41 or 0.42, with the
-   input of the run that made it, answered calls too. If one asked for something else, hold.
+   input of the run that made it, answered calls too. If one asked for something else,
+   hold.
 5. Hold the log if it owes any call with no `id`, a tool's too, or if an answer after the
    newest checkpoint is to such a call. An answer can be admitted, with its call confirmed,
    and not yet applied, so the log then owes nothing. A `compact_ok` or `compact_err` has the
@@ -373,11 +375,11 @@ wrote, with `run` or `agent.run`, check it in your host:
 6. If a record is missing or disagrees with the log, or a run you asked for is not on it, hold
    the log: do not open it with `run`, keep its original bytes, and reconcile it first.
 
-The log cannot always show that your record is wrong. Since 0.43 a model call is logged
-without its prompt, and no version puts the request in a summary's. If such a run was born
-for `"X"` and started for `"Y"`, with no checkpoint since, a record that says `"X"` agrees
-with everything on the log, and the wake asks `"X"`. Only a record made when the run was
-started tells you otherwise.
+This check relies on your records being true. The log cannot always show that one is
+wrong. Since 0.43 a model call is logged without its prompt, and no version puts the
+request in a summary's. If such a run was born for `"X"` and started for `"Y"`, with no
+checkpoint since, a record that says `"X"` agrees with everything on the log, and the wake
+asks `"X"`. Only a record made when the run was started tells you otherwise.
 
 A log on hold, or refused with `StoreRefusedError` for a call with no id, may hold work that
 was already done. Reconcile it before you try again, on this log or in a new run.
@@ -427,7 +429,8 @@ function decideWake(
   const toWire = new Set<string>(); // what the starts with no saved input were asked
   const onLog = new Set<string>();
   let entered = false; // a start or a cancel came before
-  let current: { runId: string; original: string; seq: number } | undefined;
+  let current: { runId: string; original: string } | undefined;
+  let coveredRun: typeof current; // the last start the checkpoint covers
 
   for (const { seq, record } of log.records) {
     if (record._tag !== "message") continue;
@@ -441,8 +444,11 @@ function decideWake(
     const original = requests.get(runId);
     if (original === undefined) return hold(`no record of what ${runId} asked`);
     onLog.add(runId);
-    current = { runId, original, seq };
-    if (seq <= covered) continue;
+    current = { runId, original };
+    if (seq <= covered) {
+      coveredRun = current;
+      continue;
+    }
     // The wake replays or applies this start.
     if (!first || saved === undefined) toWire.add(original);
     else if (saved !== original)
@@ -455,13 +461,14 @@ function decideWake(
     if (!onLog.has(runId)) return hold(`${runId} is not on the log`);
   if (current === undefined) return hold("no run is on the log");
   if (toWire.size > 1) return hold("its starts were asked different things");
-  if (checkpoint !== undefined && current.seq <= covered) {
+  if (checkpoint !== undefined && coveredRun !== undefined) {
     // Before 0.41 a checkpoint kept the request as the input of the run's one stage.
     const { input, run } = checkpoint.state;
     const kept = input === undefined ? run.stepStates?.[0]?.input : input;
-    if (kept === undefined) return hold("the checkpoint saved no request");
-    if (kept !== current.original)
-      return hold(`the checkpoint holds "${kept}" for ${current.runId}`);
+    if (kept === undefined && coveredRun === current)
+      return hold("the checkpoint saved no request");
+    if (kept !== undefined && kept !== coveredRun.original)
+      return hold(`the checkpoint holds "${kept}" for ${coveredRun.runId}`);
   }
 
   // Before 0.41 no call had an id, so a wake cannot match its answer to the run.
