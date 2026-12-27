@@ -4,13 +4,11 @@ import {
   run,
   spawn,
   stop,
-  tell,
 } from "@kampus/tea/effect";
 import { Effect, type Scope } from "effect";
 import {
   type ParentMsg,
   type ParentState,
-  parent,
   type WorkerMsg,
   type WorkerState,
   worker,
@@ -41,7 +39,7 @@ export const spawnWorker = (
       Effect.map(run(worker, {}), (run): Child => ({ run, scope })),
     enrol: (child) => Effect.sync(() => children.set(id, child)),
     remove: Effect.sync(() => children.delete(id)),
-    notify: tell(parent, parentRun, { _tag: "child_stopped", id }),
+    notify: parentRun.send({ _tag: "child_stopped", id }),
   });
 
 /** Stop one worker. An id not in the table is a no-op. */

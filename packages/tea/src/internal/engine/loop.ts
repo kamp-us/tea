@@ -447,14 +447,15 @@ export interface DriveFailureProbe {
 
 // === post: the one entry onto the line that waits for nothing ===
 //
-// What `tell` stands on (ADR 0029, item 5). Module-private and symbol-keyed for
+// What `tellRun` stands on (ADR 0029, item 5). Module-private and symbol-keyed for
 // the same reason `liveWork` is: it reaches no export, and it survives the
 // spread a wrapper does over the handle.
 export const post: unique symbol = Symbol("kampus-tea.post");
 
 /**
- * What `tell` answers, at once, about the Msg it was handed. It says where the
- * Msg stands at that moment and nothing about how it ends.
+ * What a ready run's `send` answers, at once, about the Msg it was handed, the
+ * same on both engines. It says where the Msg stands at that moment and nothing
+ * about how it ends.
  *
  *   - `"queued"`: the Msg is on the receiver's line. It has not been handled.
  *   - `"stopped"`: the receiver is stopping or has stopped, so the Msg is not on
@@ -465,7 +466,7 @@ export const post: unique symbol = Symbol("kampus-tea.post");
  */
 export type TellAnswer = "queued" | "stopped" | "no_cell";
 
-/** A run handle `tell` can reach the line of. */
+/** A run handle `tellRun` can reach the line of. */
 export interface Postable<S, M> {
   readonly [post]: (msg: M, takes: (state: S) => boolean) => TellAnswer;
 }
@@ -2352,9 +2353,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
    * The tail is extended synchronously, so two posts from one sender fold in
    * the order they were made. Whatever the step ends with goes to this run's
    * own sink, as for any Msg with no caller. The one exception is a cell that
-   * is gone by the Msg's turn: the Msg is dropped there, before any fold, so
-   * nothing is raised and the default sink has nothing to rethrow. A `stop()`
-   * that gave up counts the Msg in its notice instead (`enqueueStep`).
+   * is gone by the Msg's turn on a run with no logged store: the Msg is dropped
+   * there, before any fold, so nothing is raised and the default sink has nothing
+   * to rethrow. A logged run records the refusal on its log, and the
+   * `NoCellError` goes to the sink. A `stop()` that gave up counts the Msg in its
+   * notice instead (`enqueueStep`).
    */
   function postMsg(msg: M, takes: (state: S) => boolean): TellAnswer {
     if (gate !== "open") return "stopped";

@@ -4,7 +4,8 @@
  * handlers and sub runners, the caller's Layers and interruption on stop, and
  * yields an Effect handle: the Promise engine's member names, with Effects
  * that fail with `Stopped`, `StoreFailed` or a cell's declared failure where
- * the Promise engine returns Promises. `spawn`, `stop` and `tell` are for a
+ * the Promise engine returns Promises. The run `ready` gives has `send`, which
+ * puts a Msg on its line without waiting for it. `spawn` and `stop` are for a
  * host that runs child machines under a parent: it keeps its own table of
  * children, and they run the steps that race.
  *
@@ -19,7 +20,7 @@
  */
 
 export type { TellAnswer } from "../internal/engine/loop";
-export { type SpawnSteps, spawn, stop, tell } from "./children";
+export { type SpawnSteps, spawn, stop } from "./children";
 export { type CheckingSchema, Cmd } from "./cmd";
 export { Stopped, StoreFailed, SubFailed } from "./failures";
 export type {

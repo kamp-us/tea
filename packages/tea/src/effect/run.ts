@@ -415,6 +415,7 @@ export function run<
     return yield* Effect.acquireRelease(
       Effect.sync(() =>
         effectHandle<S, M, E, CellErrors<C, I>>(
+          machine,
           start<S, M, C, U, Ctx, E>(
             machine,
             opts as EffectRunOptions<S, M, C, U, Ctx, E, unknown, unknown>,

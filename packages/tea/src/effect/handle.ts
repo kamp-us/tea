@@ -4,7 +4,8 @@
  * return types differ. Each member that returns a Promise there returns an
  * Effect here, with a typed error channel a host reads with `Effect.catchTags`.
  * Members that neither wait nor fail — `getState`, `result` and the listener
- * registrations — are the same functions on both engines.
+ * registrations — are the same functions on both engines. `send` is the one
+ * exception: it returns its answer directly there, and a lazy Effect of it here.
  */
 
 import { Effect } from "effect";
@@ -17,9 +18,11 @@ import {
   liveWork,
   type Postable,
   post,
+  type TellAnswer,
   type WokeOwingProbe,
   wokeOwing,
 } from "../internal/engine/loop";
+import { tellRun } from "../internal/engine/tell";
 import type { Cmd, Port } from "../pure/core";
 import type { DispatchOptions, Runtime } from "../runtime-types";
 import {
@@ -102,7 +105,7 @@ export interface EffectBootingRuntime<
 
 /**
  * The Effect engine's booted handle. `ready` on a real run succeeds with an
- * {@link EffectRun}, which is one of these and carries what `tell` asks for.
+ * {@link EffectRun}, which is one of these with `send`.
  */
 export interface EffectRuntime<
   S,
@@ -139,8 +142,7 @@ export interface EffectRuntime<
 
 /**
  * The handle `run` yields: an {@link EffectBootingRuntime} whose `ready` succeeds
- * with an {@link EffectRun}. It does not compile as `tell`'s argument: wait for
- * `ready`.
+ * with an {@link EffectRun}. It has no `send`: wait for `ready`.
  */
 export interface EffectBootingRun<
   S,
@@ -153,11 +155,11 @@ export interface EffectBootingRun<
 
 /**
  * What an {@link EffectBootingRun}'s `ready` succeeds with: a booted
- * {@link EffectRuntime} that also carries the run's line, which is what `tell`
- * asks for. A spread keeps the line. An object built by hand cannot have one,
- * because tea does not export its key, so an {@link EffectRuntime} that is not one
- * of these does not compile as `tell`'s argument. It fits anywhere an
- * `EffectRuntime` is asked for.
+ * {@link EffectRuntime} with `send`, which puts a Msg on this run's line without
+ * waiting for it. It fits anywhere an `EffectRuntime` is asked for.
+ *
+ * It also carries the run's line under a key tea does not export, which is how
+ * `useRuntime` from `@kampus/tea/react` takes one.
  */
 export interface EffectRun<
   S,
@@ -167,6 +169,45 @@ export interface EffectRun<
 > extends EffectRuntime<S, M, E, Err>,
     Postable<S, M> {
   readonly ready: Effect.Effect<EffectRun<S, M, E, Err>, Err | StoreFailed>;
+  /**
+   * An Effect that puts `msg` on this run's line and succeeds at once. The
+   * answer means queued, not handled: this run's step has not started, and any
+   * result comes back later as its own Msg. So two machines can send to each
+   * other from their Cmd handlers and neither stops.
+   *
+   * Nothing is checked or queued until the Effect runs, and running it twice
+   * sends twice. One made before a `stop()` and run after it answers `"stopped"`.
+   *
+   * The answer is `"stopped"` for a run that is stopping or has stopped, else
+   * `"no_cell"` when its current State has no cell for the Msg, else `"queued"`.
+   * Msgs already in line have not folded yet, so a Msg that only a queued one
+   * makes acceptable answers `"no_cell"`. It never fails.
+   *
+   * It is bound to its run: `const { send } = worker` and a spread of the handle
+   * both keep working. It checks the State and not the shape of `msg`, so a host
+   * validates a Msg that came from outside the program before sending it.
+   *
+   * What happens after `"queued"` is this run's. Two sends from one sender fold
+   * in the order they ran. A failed save or a cell's failure goes to this run's
+   * `onError`, never back to the sender. A `stop()` that gives up drops what is
+   * still in line and counts it, per Msg type, in its `DrainTimeoutNotice`.
+   *
+   * A Msg whose cell is gone by its turn changes no State. Without a logged store
+   * it is dropped without a word. A logged store has it on record already, so it
+   * records the refusal too, and this run's `onError` gets the `NoCellError`
+   * under `"follow-up"`.
+   *
+   * `dispatch` waits for the step and its handlers. Two hand-written waiting
+   * `runtime.dispatch(...)` calls into each other, one from each machine's Cmd
+   * handler, stop both machines, and tea has no lock-up detector. Use `send`
+   * there.
+   *
+   * ```ts
+   * const worker = yield* (yield* run(machine, handlers)).ready;
+   * const answer = yield* worker.send({ _tag: "job", id });
+   * ```
+   */
+  readonly send: (msg: M) => Effect.Effect<TellAnswer>;
 }
 
 /** Run a loop call, ending with the typed Exit its rejection maps to. */
@@ -183,20 +224,28 @@ function settled<A, Err>(
   );
 }
 
-/** Build the Effect handle over the loop's Promise one. */
+/**
+ * Build the Effect handle over the loop's Promise one. A booted run is an object
+ * of its own, so the booting handle never has a `send`, not even once boot is
+ * done. The spread keeps the symbol-keyed probes.
+ */
 export function effectHandle<
   S,
   M extends { _tag: string },
   E extends { _tag: string },
   Err,
 >(
+  machine: Parameters<typeof tellRun>[0],
   loop: Runtime<S, M, E> &
     LiveWorkProbe &
     Postable<S, M> &
     WokeOwingProbe &
     InstalledStateRead<S>,
-): EffectRun<S, M, E, Err> & LiveWorkProbe & InstalledStateRead<S> {
-  const handle: EffectRun<S, M, E, Err> &
+): EffectBootingRun<S, M, E, Err> &
+  LiveWorkProbe &
+  Postable<S, M> &
+  InstalledStateRead<S> {
+  const booting: Omit<EffectRun<S, M, E, Err>, "send"> &
     LiveWorkProbe &
     WokeOwingProbe &
     InstalledStateRead<S> = {
@@ -215,9 +264,9 @@ export function effectHandle<
     getState: () => loop.getState(),
     result: () => loop.result(),
     // Boot never passes the dispatch gate, so `ready` never fails `Stopped`.
-    // Suspended: `handle` is not built yet when this line runs.
+    // Suspended: `ready` is not built yet when this line runs.
     ready: Effect.suspend(() =>
-      settled<unknown, Err>(() => loop.ready).pipe(Effect.as(handle)),
+      settled<unknown, Err>(() => loop.ready).pipe(Effect.as(ready)),
     ) as Effect.Effect<EffectRun<S, M, E, Err>, Err | StoreFailed>,
     // `idle` rejects only on a livelock, and `stop` never does.
     idle: () => Effect.promise(() => loop.idle()),
@@ -229,5 +278,9 @@ export function effectHandle<
       ),
     stop: () => Effect.promise(() => loop.stop()),
   };
-  return handle;
+  const ready: EffectRun<S, M, E, Err> = {
+    ...booting,
+    send: (msg) => Effect.sync(() => tellRun<S, M>(machine, loop, msg)),
+  };
+  return booting;
 }

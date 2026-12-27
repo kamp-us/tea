@@ -1,6 +1,6 @@
 # @kampus/tea/promise
 
-> the Promise engine: `run` boots a machine and drives its serial dispatch loop on Promises, `driveToDone` runs one to its terminal state, and `tell` puts a Msg on a run's line without waiting for it.
+> the Promise engine: `run` boots a machine and drives its serial dispatch loop on Promises, and `driveToDone` runs one to its terminal state. The run `ready` gives has `send`, which puts a Msg on its line without waiting for it.
 
 Tier: `stable`
 
@@ -8,7 +8,7 @@ Tier: `stable`
 import { … } from "@kampus/tea/promise";
 ```
 
-## Exports (14)
+## Exports (13)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -22,9 +22,8 @@ import { … } from "@kampus/tea/promise";
 | [`RecoveryDeclared`](#RecoveryDeclared) | Interface | stable | An interpret cell that says how operation `Op` recovers. |
 | [`RecoveryUndeclaredError`](#RecoveryUndeclaredError) | Class | stable | A run on a store that keeps a log has a cell that does not say how it recovers. |
 | [`run`](#run) | Function | stable | Start a machine on the Promise engine and return its runtime. |
-| [`Run`](#Run) | Interface | stable | What a BootingRun's `ready` resolves to: a booted Runtime that also carries the run's line, which is what `tell` asks for. |
-| [`tell`](#tell) | Function | stable | Put `msg` on a run's line and return at once. |
-| [`TellAnswer`](#TellAnswer) | Type | stable | What `tell` answers, at once, about the Msg it was handed. |
+| [`Run`](#Run) | Interface | stable | What a BootingRun's `ready` resolves to: a booted Runtime with `send`, which puts a Msg on this run's line without waiting for it. |
+| [`TellAnswer`](#TellAnswer) | Type | stable | What a ready run's `send` answers, at once, about the Msg it was handed, the same on both engines. |
 | [`UnresolvedDeliveryNotice`](#UnresolvedDeliveryNotice) | Class | stable | Reported to `onError` under `"interpret"`, and warned about by the default sink: a restart found this operation owed and could not settle it. |
 
 ## Declarations
@@ -318,29 +317,47 @@ function run<
 ### `Run`
 
 ```ts
-interface Run<S, M extends { _tag: string }, E extends { _tag: string } = never> extends Runtime<S, M, E>, Postable<S, M> {
+interface Run<S, M extends { _tag: string }, E extends { _tag: string } = never> extends Runtime<S, M, E> {
   /** Resolves to this same `Runtime` once boot completes. Idempotent. */
   ready: Promise<Run<S, M, E>>;
+  /**
+   * Put `msg` on this run's line and return at once. The answer means queued,
+   * not handled: this run's step has not started, and any result comes back
+   * later as its own Msg. So two machines can send to each other from their Cmd
+   * handlers and neither stops.
+   *
+   * The answer is `"stopped"` for a run that is stopping or has stopped, else
+   * `"no_cell"` when its current State has no cell for the Msg, else `"queued"`.
+   * Msgs already in line have not folded yet, so a Msg that only a queued one
+   * makes acceptable answers `"no_cell"`.
+   *
+   * It is bound to its run: `const { send } = worker` and a spread of the handle
+   * both keep working. It checks the State and not the shape of `msg`, so a host
+   * validates a Msg that came from outside the program before sending it.
+   *
+   * What happens after `"queued"` is this run's. Two sends from one sender fold
+   * in the order they were made. A failed save or a handler's throw goes to this
+   * run's `onError`, never back to the sender. A `stop()` that gives up drops
+   * what is still in line and counts it, per Msg type, in its
+   * `DrainTimeoutNotice`.
+   *
+   * A Msg whose cell is gone by its turn changes no State. Without a logged store
+   * it is dropped without a word. A logged store has it on record already, so it
+   * records the refusal too, and this run's `onError` gets the `NoCellError`
+   * under `"follow-up"`.
+   *
+   * `dispatch` waits for the step and its handlers. Two hand-written
+   * `await runtime.dispatch(...)` calls into each other, one from each machine's
+   * Cmd handler, stop both machines, and tea has no lock-up detector. Use `send`
+   * there.
+   *
+   * ```ts
+   * const worker = await run(machine, handlers).ready;
+   * const answer = worker.send({ _tag: "job", id });
+   * ```
+   */
+  readonly send: (msg: M) => TellAnswer;
 }
-```
-
-<a id="tell"></a>
-
-### `tell`
-
-```ts
-function tell<
-  S,
-  M extends { _tag: string },
-  C extends Cmd,
-  U extends Sub,
-  Ctx,
-  E extends { _tag: string } = never,
->(
-  machine: Machine<S, M, C, U, Ctx>,
-  runtime: Run<S, M, E>,
-  msg: NoInfer<M>,
-): TellAnswer
 ```
 
 <a id="TellAnswer"></a>
