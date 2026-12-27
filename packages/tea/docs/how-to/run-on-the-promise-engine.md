@@ -218,18 +218,17 @@ export const shop = defineMachine({
       ],
     },
     waiting: {
-      // An answer to another order changes nothing here.
-      order_packed: (s, m) =>
-        m.orderId === s.orderId
-          ? [{ _tag: "packed", orderId: s.orderId }, []]
-          : [s, []],
-      warehouse_closed: (s, m) =>
-        m.orderId === s.orderId
-          ? [{ _tag: "refused", orderId: s.orderId }, []]
-          : [s, []],
+      order_packed: (s) => [{ _tag: "packed", orderId: s.orderId }, []],
+      warehouse_closed: (s) => [{ _tag: "refused", orderId: s.orderId }, []],
     },
     packed: {},
     refused: {},
+  },
+  // An answer to another order never reaches `update`. `place` starts an order,
+  // so it is addressed to none.
+  identity: {
+    ofState: (s) => (s._tag === "browsing" ? undefined : s.orderId),
+    ofMsg: (m) => (m._tag === "place" ? undefined : m.orderId),
   },
 });
 
@@ -318,8 +317,11 @@ What to know about `send`:
 - **A result is a Msg of its own.** `send` answers before the receiver starts,
   and the shop's `dispatch({ _tag: "place", orderId })` can settle while the
   order is still being packed. The machine that asked keeps the id in its State
-  and matches the answer to it, as `waiting` does above. Making ids, deciding who
-  may send, and retrying stay in your host.
+  and declares it as its `identity`, as `shop` does above. An answer to another
+  order still answers `"queued"`, but it is dropped before `update` runs, and
+  `onError` gets an `IdentityDropNotice`. See
+  [Ignore an answer that arrives too late](./ignore-a-late-answer.md). Making
+  ids, deciding who may send, and retrying stay in your host.
 - **Hand out a narrow callback, not the run.** `shopRun.send` fits `Checkout`,
   and an editor completes only `place` there. A reply you add to `ShopMsg` later
   does not reach the page.

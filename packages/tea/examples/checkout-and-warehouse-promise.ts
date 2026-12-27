@@ -34,18 +34,17 @@ export const shop = defineMachine({
       ],
     },
     waiting: {
-      // An answer to another order changes nothing here.
-      order_packed: (s, m) =>
-        m.orderId === s.orderId
-          ? [{ _tag: "packed", orderId: s.orderId }, []]
-          : [s, []],
-      warehouse_closed: (s, m) =>
-        m.orderId === s.orderId
-          ? [{ _tag: "refused", orderId: s.orderId }, []]
-          : [s, []],
+      order_packed: (s) => [{ _tag: "packed", orderId: s.orderId }, []],
+      warehouse_closed: (s) => [{ _tag: "refused", orderId: s.orderId }, []],
     },
     packed: {},
     refused: {},
+  },
+  // An answer to another order never reaches `update`. `place` starts an order,
+  // so it is addressed to none.
+  identity: {
+    ofState: (s) => (s._tag === "browsing" ? undefined : s.orderId),
+    ofMsg: (m) => (m._tag === "place" ? undefined : m.orderId),
   },
 });
 

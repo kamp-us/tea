@@ -21,7 +21,7 @@ worker.send(msg);
 - `send` answers what `tell` did, at the call: `"stopped"` first, then `"no_cell"`, else `"queued"`. `TellAnswer` keeps its name. A failure after `"queued"` still reaches the receiver's `onError`.
 - `send` is bound to its run, so a detached `send` and a spread of the run both work.
 - The handle `run` returns has no `send`. Wait for `ready`, which now resolves to an object of its own and no longer to that same handle.
-- `Run` no longer carries tea's private line key in its type. A test double for a `Run` is a `Runtime` with a `send`.
+- `Run` no longer carries tea's private line key in its type.
 - A handle cast past its type (`{} as Run<S, M>`) throws JavaScript's `TypeError` at the call, where `tell` threw "`tell` needs a run handle from `run`".
 - `send` checks the State, not the shape of the Msg. Validate a Msg from outside the program before you send it.
 
