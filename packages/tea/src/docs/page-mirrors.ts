@@ -431,6 +431,7 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
       ...regions(
         "examples/live-search.ts",
         "reply-check",
+        "settle",
         "request",
         "decoder",
         "submit",

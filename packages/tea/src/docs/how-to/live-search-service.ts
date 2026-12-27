@@ -5,6 +5,12 @@
  * still be answered, as a service that ignores the abort would.
  */
 
+import {
+  type Find,
+  type LiveMsg,
+  liveRunners,
+} from "../../../examples/live-search";
+
 /** One call the service holds. */
 export interface HeldRead {
   readonly query: string;
@@ -46,4 +52,18 @@ export function heldService() {
     queries: () => reads.map((read) => read.query),
     cleanups: () => reads.filter((read) => read.signal?.aborted).length,
   };
+}
+
+/** The example's own runners, with every Msg they hand to `dispatch` kept. */
+export function countedRunners(find: Find) {
+  const dispatched: LiveMsg[] = [];
+  const own = liveRunners(find);
+  const subscribe: typeof own = {
+    search_service: (sub, ctx, dispatch) =>
+      own.search_service(sub, ctx, (msg) => {
+        dispatched.push(msg);
+        dispatch(msg);
+      }),
+  };
+  return { subscribe, dispatched };
 }

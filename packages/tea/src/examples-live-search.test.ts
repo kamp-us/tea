@@ -19,18 +19,22 @@ import {
   emptySearch,
   type Find,
   type FindCmd,
-  type FindSub,
   type LiveMsg,
   liveRunners,
   liveSearch,
   lookUp,
   type Reply,
   type Search,
+  type SearchServiceSub,
   type SubmitMsg,
   submitHandlers,
   submitSearch,
 } from "../examples/live-search";
-import { heldService, quiet } from "./docs/how-to/live-search-service";
+import {
+  countedRunners,
+  heldService,
+  quiet,
+} from "./docs/how-to/live-search-service";
 import {
   cacheDir,
   PKG_ROOT,
@@ -50,24 +54,19 @@ import { memoryJournal, memoryStore } from "./mem";
 import { eventSourcedStore } from "./persistence";
 import { run } from "./promise";
 
-// The walk is a script: importing it runs it, and this keeps what it prints.
+// The walk is a script that prints when it is imported.
 const log = vi.spyOn(console, "log").mockImplementation(() => {});
-const { background, byText } = await import("../examples/live-search-walk");
-const printed = log.mock.calls.map(([line]) => line).join("\n");
+const walk = await import("../examples/live-search-walk");
 log.mockRestore();
-const page = readFileSync(
-  join(PKG_ROOT, "docs/how-to/ignore-a-late-answer.md"),
-  "utf8",
-);
 
 type FieldName = Ask["field"];
 const edited = (query: string, field: FieldName = "title"): LiveMsg => ({
-  _tag: "edited",
+  _tag: "user_edited",
   field,
   query,
 });
 const submitted = (query: string, field: FieldName = "title"): SubmitMsg => ({
-  _tag: "submitted",
+  _tag: "user_submitted",
   field,
   query,
 });
@@ -120,8 +119,8 @@ const unguardedHandlers = (
 });
 const unguardedRunners = (
   find: Find,
-): Subscribe<LiveMsg, FindSub, unknown> => ({
-  find: (sub, _ctx, dispatch) => {
+): Subscribe<LiveMsg, SearchServiceSub, unknown> => ({
+  search_service: (sub, _ctx, dispatch) => {
     void lookUp(find, sub.deps).then(dispatch);
     return () => {};
   },
@@ -298,9 +297,9 @@ describe("submit: the Cmd's order", () => {
     await rt.idle();
 
     expect(tags()).toEqual([
-      "submitted",
-      "submitted",
-      "submitted",
+      "user_submitted",
+      "user_submitted",
+      "user_submitted",
       "found",
       "found",
       "found",
@@ -323,28 +322,31 @@ describe("live: the Sub's life", () => {
   /** A live run on the example's own runners, checked against `replay`. */
   async function live(store?: Store<Search>) {
     const service = heldService();
+    const { subscribe, dispatched } = countedRunners(service.find);
     const rt = await run(liveSearch, {
-      subscribe: liveRunners(service.find),
+      subscribe,
       ...(store === undefined ? {} : { store }),
     }).ready;
     const { check, tags } = followed(liveSearch, rt);
-    return { service, rt, check, tags };
+    return { service, dispatched, rt, check, tags };
   }
 
   it("starts one read per attempt and retires the one it replaces", async () => {
-    const { service, rt, check } = await live();
+    const { service, dispatched, rt, check } = await live();
     for (const [i, query] of ["tea", "team", "tea"].entries()) {
       await rt.dispatch(edited(query));
       expect(check().subs.map((sub) => sub.deps)).toEqual([ask(i + 1, query)]);
       expect(service.reads).toHaveLength(i + 1);
       expect(service.cleanups()).toBe(i);
     }
-    // A retired read's callback runs and dispatches nothing.
+    // Retired before their replies arrive, so their runners dispatch nothing.
     await service.read(1).answer(["old"]);
     await service.read(2).refuse();
+    expect(dispatched).toEqual([]);
     expect(check().state.title).toMatchObject({ _tag: "waiting", attempt: 3 });
 
     await service.read(3).answer(["new"]);
+    expect(dispatched).toHaveLength(1);
     expect(check().subs).toEqual([]);
     expect(rt.getState().title).toMatchObject({ results: ["new"] });
     expect([service.reads.length, service.cleanups()]).toEqual([3, 3]);
@@ -357,7 +359,7 @@ describe("live: the Sub's life", () => {
     const inner = memoryStore<Search>();
     let release = () => {};
     let hold = false;
-    const { service, rt, check, tags } = await live({
+    const { service, dispatched, rt, check, tags } = await live({
       load: () => inner.load(),
       migrate: (raw) => inner.migrate(raw),
       save: async (s) => {
@@ -379,11 +381,19 @@ describe("live: the Sub's life", () => {
     // Attempt 1 is not retired yet, so its runner hands the reply over.
     expect(service.cleanups()).toBe(0);
     await service.read(1).answer(["old"]);
+    expect(dispatched).toEqual([
+      { _tag: "found", ask: ask(1, "tea"), results: ["old"] },
+    ]);
     release();
     await Promise.all([team, tea]);
     await rt.idle();
 
-    expect(tags()).toEqual(["edited", "edited", "edited", "found"]);
+    expect(tags()).toEqual([
+      "user_edited",
+      "user_edited",
+      "user_edited",
+      "found",
+    ]);
     expect(check().state.title).toEqual({
       _tag: "waiting",
       query: "tea",
@@ -399,7 +409,7 @@ describe("live: the Sub's life", () => {
     await rt.dispatch(edited("kay", "author"));
     const author = rt.getState().author;
 
-    await rt.dispatch({ _tag: "refreshed", field: "title" });
+    await rt.dispatch({ _tag: "user_refreshed", field: "title" });
     expect(service.queries()).toEqual(["tea", "kay", "tea"]);
     expect(check().state).toEqual({
       title: { _tag: "waiting", query: "tea", attempt: 2 },
@@ -411,7 +421,7 @@ describe("live: the Sub's life", () => {
 
   it("starts nothing for a refresh of a field nobody searched", async () => {
     const { service, rt } = await live();
-    await rt.dispatch({ _tag: "refreshed", field: "title" });
+    await rt.dispatch({ _tag: "user_refreshed", field: "title" });
     expect(rt.getState()).toBe(emptySearch);
     expect(service.reads).toHaveLength(0);
     await rt.stop();
@@ -434,8 +444,14 @@ describe("live: the Sub's life", () => {
 });
 
 describe("a wait that is restored", () => {
+  const author: Search["author"] = {
+    _tag: "found",
+    query: "kay",
+    attempt: 1,
+    results: ["Alan Kay"],
+  };
   const waiting: Search = {
-    ...emptySearch,
+    author,
     title: { _tag: "waiting", query: "tea", attempt: 4 },
   };
   const versionsWithStore = [
@@ -461,11 +477,9 @@ describe("a wait that is restored", () => {
     await service.read(1).answer(["tea"]);
     const rt = await handle.ready;
     await rt.idle();
-    expect(rt.getState().title).toEqual({
-      _tag: "found",
-      query: "tea",
-      attempt: 4,
-      results: ["tea"],
+    expect(rt.getState()).toEqual({
+      author,
+      title: { _tag: "found", query: "tea", attempt: 4, results: ["tea"] },
     });
     expect(service.reads).toHaveLength(1);
     await rt.stop();
@@ -542,7 +556,11 @@ describe("a wait that is restored", () => {
       eventSourcedStore(submitJournal, {
         state,
         message: z.discriminatedUnion("_tag", [
-          z.object({ _tag: z.literal("submitted"), field, query: z.string() }),
+          z.object({
+            _tag: z.literal("user_submitted"),
+            field,
+            query: z.string(),
+          }),
           ...reply,
         ]),
         command: z.object({ _tag: z.literal("find"), ask: asked }),
@@ -552,8 +570,12 @@ describe("a wait that is restored", () => {
       eventSourcedStore(liveJournal, {
         state,
         message: z.discriminatedUnion("_tag", [
-          z.object({ _tag: z.literal("edited"), field, query: z.string() }),
-          z.object({ _tag: z.literal("refreshed"), field }),
+          z.object({
+            _tag: z.literal("user_edited"),
+            field,
+            query: z.string(),
+          }),
+          z.object({ _tag: z.literal("user_refreshed"), field }),
           ...reply,
         ]),
         command: z.never(),
@@ -608,9 +630,18 @@ describe("a wait that is restored", () => {
 });
 
 describe("examples/live-search-walk.ts", () => {
-  it("prints what the how-to says it prints", () => {
-    expect(printed).toContain("stuck row: waiting, 1 read still on");
-    expect(page).toContain(`\`\`\`text\n${printed}\n\`\`\``);
+  it("ends both versions on the answer, and the stuck row still waiting", () => {
+    const title = {
+      _tag: "found",
+      query: "tea",
+      attempt: 1,
+      results: ["tea from the service"],
+    };
+    expect(walk.submit).toEqual({ ...emptySearch, title });
+    expect(walk.live).toEqual({ ...emptySearch, title });
+
+    expect(walk.stuck.state.title._tag).toBe("waiting");
+    expect(walk.stuck.subs).toHaveLength(1);
   });
 
   it.each([
@@ -637,18 +668,18 @@ describe("examples/live-search-walk.ts", () => {
       .map((_, i) => i + 1)
       .filter((n) => {
         const right = JSON.stringify(after(liveSearch, n));
-        return JSON.stringify(after(byText, n)) !== right;
+        return JSON.stringify(after(walk.byText, n)) !== right;
       });
     expect(differs).toEqual([6]);
     expect(after(liveSearch, 6).title).toMatchObject({
       _tag: latest,
       attempt: 3,
     });
-    expect(after(byText, 6).title._tag).toBe(first);
+    expect(after(walk.byText, 6).title._tag).toBe(first);
   });
 
   it("keeps a one-sided row outside the promise", () => {
-    expect(Object.keys(background.found)).toEqual(["found"]);
+    expect(Object.keys(walk.background.found)).toEqual(["found"]);
   });
 });
 
@@ -663,52 +694,34 @@ describe("what the compiler says", { timeout: 120_000 }, () => {
       new Map(Object.entries({ "live-search.ts": example, ...files })),
       { noUnusedLocals: false },
     );
-  const row = (cells: string) => ({
-    "row.ts": `import { type WaitingRow, waitingRow } from "./live-search";
-const { found, failed } = waitingRow;
-export const row: WaitingRow = { ${cells} };`,
+  const compiled = (file: string) =>
+    compile({ "wrong.ts": file }).map((line) => line.split("\n")[0]);
+
+  it("names each part the how-to's wrong.ts leaves out", () => {
+    const page = readFileSync(
+      join(PKG_ROOT, "docs/how-to/ignore-a-late-answer.md"),
+      "utf8",
+    );
+    const file = /cat > wrong\.ts <<'EOF'\n([\s\S]*?)\nEOF\n/.exec(page)?.[1];
+    if (file === undefined) throw new Error("the page has no wrong.ts");
+    expect(compiled(file)).toEqual([
+      expect.stringContaining("Property 'field' is missing"),
+      expect.stringContaining("Property 'attempt' is missing"),
+      expect.stringContaining("Property 'failed' is missing"),
+      expect.stringContaining("Property 'found' is missing"),
+      // Compilers differ on which of the two they list first.
+      expect.stringMatching(/properties.*: (found, failed|failed, found)$/),
+    ]);
   });
 
-  it("accepts the row with both cells", () => {
-    expect(compile(row("found, failed"))).toEqual([]);
-  });
-
-  it.each([
-    { cells: "found", says: "Property 'failed' is missing in type" },
-    { cells: "failed", says: "Property 'found' is missing in type" },
-    { cells: "", says: "Type '{}' is missing the following properties" },
-  ])("names what a row of { $cells } leaves out", ({ cells, says }) => {
-    const diagnostics = compile(row(cells));
-    expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0]).toContain(`row.ts:3 ${says}`);
-    if (cells === "") expect(diagnostics[0]).toMatch(/: found, failed$/);
-    // The how-to quotes the same words.
-    expect(page).toContain(`\n${says}`);
-  });
-
-  it.each([
-    {
-      wrong: 'query: "tea", attempt: 1',
-      says: "Property 'field' is missing in type",
-    },
-    {
-      wrong: 'field: "title", query: "tea"',
-      says: "Property 'attempt' is missing in type",
-    },
-    {
-      wrong: 'field: "titel", query: "tea", attempt: 1',
-      says: `Type '"titel"' is not assignable to type 'FieldName'`,
-    },
-    {
-      wrong: 'field: "title", query: "tea", attempt: "1"',
-      says: "Type 'string' is not assignable to type 'number'",
-    },
-  ])("refuses a reply whose ask is { $wrong }", ({ wrong, says }) => {
-    const diagnostics = compile({
-      "reply.ts": `import type { Reply } from "./live-search";
-export const reply: Reply = { _tag: "found", ask: { ${wrong} }, results: [] };`,
-    });
-    expect(diagnostics).toHaveLength(1);
-    expect(diagnostics[0]).toContain(says);
+  it("refuses a misspelled field and an attempt that is not a number", () => {
+    expect(
+      compiled(`import type { Ask } from "./live-search.ts";
+export const field: Ask = { field: "titel", query: "tea", attempt: 1 };
+export const attempt: Ask = { field: "title", query: "tea", attempt: "1" };`),
+    ).toEqual([
+      expect.stringContaining(`'"titel"' is not assignable`),
+      expect.stringContaining("'string' is not assignable to type 'number'"),
+    ]);
   });
 });

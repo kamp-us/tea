@@ -9,11 +9,11 @@ import { describe, expect, it } from "vitest";
 import {
   emptySearch,
   type Find,
-  type FindSub,
   type LiveMsg,
   liveSearch,
   lookUp,
   type Search,
+  type SearchServiceSub,
   submitSearch,
 } from "../../examples/live-search";
 import { heldService, quiet } from "../docs/how-to/live-search-service";
@@ -21,7 +21,7 @@ import { replay, type Store } from "../index";
 import { memoryStore } from "../mem";
 
 const edited = (query: string): LiveMsg => ({
-  _tag: "edited",
+  _tag: "user_edited",
   field: "title",
   query,
 });
@@ -42,7 +42,7 @@ const live = <A>(
       store,
       onError: () => {},
       subscribe: {
-        find: (sub: FindSub) =>
+        search_service: (sub: SearchServiceSub) =>
           Stream.fromEffect(
             Effect.promise((signal) => lookUp(find, sub.deps, signal)),
           ),
@@ -79,7 +79,7 @@ describe("examples/live-search.ts on the Effect engine", () => {
     { order: "3 lands, 1 fails", latest: "found" },
   ])("keeps attempt 3's outcome: $order", async ({ latest }) => {
     const service = heldService();
-    await live(memoryStore<Search>(), service.find, ({ send, state }) =>
+    await live(memoryStore<Search>(), service.find, ({ send, state, tags }) =>
       Effect.gen(function* () {
         for (const query of ["tea", "team", "tea"]) yield* send(edited(query));
         yield* settled;
@@ -96,6 +96,8 @@ describe("examples/live-search.ts on the Effect engine", () => {
         yield* end(1, latest === "failed");
         expect(state().title).toMatchObject({ _tag: latest, attempt: 3 });
         expect(state().author).toBe(emptySearch.author);
+        // Attempt 1's read was interrupted, so its reply never became a Msg.
+        expect(tags().filter((tag) => tag !== "user_edited")).toEqual([latest]);
       }),
     );
   });
@@ -134,7 +136,12 @@ describe("examples/live-search.ts on the Effect engine", () => {
         yield* settled;
         yield* settled;
         expect(rest.pollUnsafe()?._tag).toBe("Success");
-        expect(tags()).toEqual(["edited", "edited", "edited", "found"]);
+        expect(tags()).toEqual([
+          "user_edited",
+          "user_edited",
+          "user_edited",
+          "found",
+        ]);
         expect(state().title).toMatchObject({ _tag: "waiting", attempt: 3 });
       }),
     );
@@ -180,8 +187,16 @@ describe("examples/live-search.ts on the Effect engine", () => {
         },
       });
       const rt = yield* handle.ready;
-      yield* rt.dispatch({ _tag: "submitted", field: "title", query: "tea" });
-      yield* rt.dispatch({ _tag: "submitted", field: "author", query: "kay" });
+      yield* rt.dispatch({
+        _tag: "user_submitted",
+        field: "title",
+        query: "tea",
+      });
+      yield* rt.dispatch({
+        _tag: "user_submitted",
+        field: "author",
+        query: "kay",
+      });
       return rt.getState();
     }).pipe(Effect.scoped, Effect.runPromise);
     expect(queries).toEqual(["tea", "kay"]);

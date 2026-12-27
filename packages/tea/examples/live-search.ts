@@ -103,6 +103,7 @@ export const waitingRow: WaitingRow = {
 };
 // #endregion waiting-row
 
+// #region settle
 /** Fold a reply into the field it names, or leave the State alone. */
 export function settle(
   s: Search,
@@ -116,6 +117,7 @@ export function settle(
     reply._tag === "found" ? row.found(field, reply) : row.failed(field, reply);
   return { ...s, [reply.ask.field]: next };
 }
+// #endregion settle
 const onReply = (s: Search, m: Reply) => [settle(s, m), []] as const;
 
 type Entered<T extends string> = {
@@ -124,7 +126,7 @@ type Entered<T extends string> = {
   readonly query: string;
 };
 
-export type SubmitMsg = Entered<"submitted"> | Reply;
+export type SubmitMsg = Entered<"user_submitted"> | Reply;
 export type FindCmd = Cmd<"find"> & { readonly ask: Ask };
 
 const findFor = (s: Search, field: FieldName): readonly FindCmd[] => {
@@ -141,7 +143,7 @@ export const submitSearch = defineMachine({
   },
   update: {
     // #region submit
-    submitted: (s, m) => {
+    user_submitted: (s, m) => {
       const next = start(s, m.field, m.query);
       return [next, findFor(next, m.field)];
     },
@@ -158,20 +160,24 @@ export const submitHandlers = (
 });
 
 export type LiveMsg =
-  | Entered<"edited">
-  | { readonly _tag: "refreshed"; readonly field: FieldName }
+  | Entered<"user_edited">
+  | { readonly _tag: "user_refreshed"; readonly field: FieldName }
   | Reply;
-export type FindSub = Sub<"find", Ask>;
+export type SearchServiceSub = Sub<"search_service", Ask>;
 
 export const liveSearch = defineMachine({
-  types: { model: {} as Search, msg: {} as LiveMsg, sub: {} as FindSub },
+  types: {
+    model: {} as Search,
+    msg: {} as LiveMsg,
+    sub: {} as SearchServiceSub,
+  },
   // A restored wait turns its Sub on again. `init` starts nothing.
   init: (loaded) => [loaded ?? emptySearch, []],
   update: {
     // #region live
-    edited: (s, m) => [start(s, m.field, m.query), []],
+    user_edited: (s, m) => [start(s, m.field, m.query), []],
     // #endregion live
-    refreshed: (s, { field }) => [
+    user_refreshed: (s, { field }) => [
       s[field]._tag === "idle" ? s : start(s, field, s[field].query),
       [],
     ],
@@ -180,8 +186,8 @@ export const liveSearch = defineMachine({
   },
   // #region subs
   subs: [
-    { _tag: "find", deps: (s) => pending(s, "title") },
-    { _tag: "find", deps: (s) => pending(s, "author") },
+    { _tag: "search_service", deps: (s) => pending(s, "title") },
+    { _tag: "search_service", deps: (s) => pending(s, "author") },
   ],
   // #endregion subs
 });
@@ -189,8 +195,8 @@ export const liveSearch = defineMachine({
 // #region runner
 export const liveRunners = (
   find: Find,
-): Subscribe<LiveMsg, FindSub, unknown> => ({
-  find: (sub, _ctx, dispatch) => {
+): Subscribe<LiveMsg, SearchServiceSub, unknown> => ({
+  search_service: (sub, _ctx, dispatch) => {
     const retired = new AbortController();
     void lookUp(find, sub.deps, retired.signal).then((reply) => {
       if (!retired.signal.aborted) dispatch(reply);

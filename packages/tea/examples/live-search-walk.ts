@@ -48,7 +48,7 @@ const sameText: ReplyCheck = (field, ask): field is Waiting =>
 export const byText = liveWith(sameText);
 
 const edit = (query: string): LiveMsg => ({
-  _tag: "edited",
+  _tag: "user_edited",
   field: "title",
   query,
 });
@@ -97,7 +97,7 @@ export const background: Pick<
 // #region stuck
 // Both cells are there, so this compiles. `failed` never leaves `waiting`.
 const stuckRow: WaitingRow = { ...waitingRow, failed: (s) => [s, []] };
-const stuck = replay(liveWith(isCurrent, stuckRow), {
+export const stuck = replay(liveWith(isCurrent, stuckRow), {
   msgs: [...edits, fails(3)],
   ctx: undefined,
 });
@@ -110,12 +110,12 @@ console.log(
 const find = async (query: string) => [`${query} from the service`];
 const answered = ({ title }: Search) =>
   title._tag === "found" || title._tag === "failed";
-const submit = await driveToDone(
+export const submit = await driveToDone(
   run(submitSearch, { interpret: submitHandlers(find) }),
-  { _tag: "submitted", field: "title", query: "tea" },
+  { _tag: "user_submitted", field: "title", query: "tea" },
   answered,
 );
-const live = await driveToDone(
+export const live = await driveToDone(
   run(liveSearch, { subscribe: liveRunners(find) }),
   edit("tea"),
   answered,
