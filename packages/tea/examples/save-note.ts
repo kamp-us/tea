@@ -1,4 +1,4 @@
-import { Cmd, defineMachine, type OnError } from "@kampus/tea";
+import { Cmd, defineMachine, type OnError, Outcome } from "@kampus/tea";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { run } from "@kampus/tea/promise";
 import { z } from "zod";
@@ -114,13 +114,20 @@ export const notebookStore = (journal: Journal, snapshotEvery = 100) =>
     snapshotEvery,
   });
 
+/** The note's number, or `"rejected"` when the service definitely refused it. */
+export type SaveReply = number | "rejected";
+export const saveOutcome = (reply: SaveReply) =>
+  reply === "rejected"
+    ? Outcome.err({ _tag: "rejected" as const })
+    : Outcome.ok({ note: reply });
+
 /**
  * `saveOnce` answers a repeated `requestId` with the note it already made.
  * If it throws, `onError` hears of it and the save stays owed for the next wake.
  */
 export const openNotebook = (
   journal: Journal,
-  saveOnce: (requestId: string, text: string) => Promise<number>,
+  saveOnce: (requestId: string, text: string) => Promise<SaveReply>,
   onError: OnError = (error, { phase }) =>
     console.error(`notebook, ${phase}:`, error),
 ) =>
@@ -128,7 +135,6 @@ export const openNotebook = (
     store: notebookStore(journal),
     onError,
     interpret: {
-      save: async (cmd, { ok }) =>
-        ok({ note: await saveOnce(cmd.requestId, cmd.text) }),
+      save: async (cmd) => saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
     },
   }).ready;

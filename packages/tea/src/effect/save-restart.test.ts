@@ -32,15 +32,14 @@ import {
   notebookStore,
   openNotebook,
   type SaveCmd,
+  type SaveReply,
   save,
+  saveOutcome,
 } from "../../examples/save-note";
 import { run as runEffect } from "./index";
 
 type Store = ReturnType<typeof notebookStore>;
-type Handler = (
-  cmd: SaveCmd,
-  id: DeliveryId | undefined,
-) => Promise<number | "rejected">;
+type Handler = (cmd: SaveCmd, id: DeliveryId | undefined) => Promise<SaveReply>;
 type Live = {
   request(requestId: string, text: string): Promise<void>;
   getState(): NotebookState;
@@ -56,12 +55,8 @@ const openPromise: Open = async (store, handle, onError) => {
     store,
     ...(onError && { onError }),
     interpret: {
-      save: async (cmd, ctx) => {
-        const note = await handle(cmd, deliveryIdOf(ctx));
-        return note === "rejected"
-          ? ctx.err({ _tag: "rejected" })
-          : ctx.ok({ note });
-      },
+      save: async (cmd, ctx) =>
+        saveOutcome(await handle(cmd, deliveryIdOf(ctx))),
     },
   }).ready;
   return {
@@ -80,10 +75,11 @@ const openEffect: Open = async (store, handle, onError) => {
       interpret: {
         save: (cmd, ctx) =>
           Effect.promise(() => handle(cmd, deliveryIdOf(ctx))).pipe(
-            Effect.flatMap((note) =>
-              note === "rejected"
-                ? Effect.fail({ _tag: "rejected" as const })
-                : Effect.succeed({ note }),
+            Effect.map(saveOutcome),
+            Effect.flatMap((outcome) =>
+              outcome._tag === "Ok"
+                ? Effect.succeed(outcome.value)
+                : Effect.fail(outcome.error),
             ),
           ),
       },
@@ -728,6 +724,69 @@ it.each([
   await last.stop();
   expect(Object.entries(last.getState().requests)).toEqual(stored);
   expect(saveOnce.mock.calls).toEqual(calls);
+});
+
+describe.each(logs)("examples/save-note.ts, reopening from $log", ({
+  snapshotEvery,
+}) => {
+  it.each([
+    {
+      reply: "a definite refusal",
+      status: "rejected",
+      notes: [],
+      answer: () => "rejected" as const,
+    },
+    {
+      reply: "unreadable, after the write",
+      status: "needs_reconciling",
+      notes: [["milk-1", 7]],
+      answer: (note: () => number) => String(note()) as unknown as number,
+    },
+  ])("reads as $status and is not sent again when the reply is $reply", async ({
+    status,
+    notes,
+    answer,
+  }) => {
+    const { journal: live, batches } = recordingJournal();
+    const remote = receiver();
+    const saveOnce = vi.fn(async (requestId: string, _text: string) =>
+      answer(() => remote.save(requestId)),
+    );
+    // The page's cadence leaves the answer in the tail; the other run checkpoints it.
+    const first =
+      snapshotEvery === 100
+        ? await openNotebook(live, saveOnce)
+        : await runPromise(notebook, {
+            store: notebookStore(live, snapshotEvery),
+            interpret: {
+              save: async (cmd) =>
+                saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
+            },
+          }).ready;
+    await first.dispatch(requested("milk-1", "milk"));
+    await first.stop();
+    const journal = await cutWhere(
+      batches,
+      (log) => log.pending.length === 0 && log.confirmed.length === 0,
+    );
+    const requests = { "request:milk-1": { status, text: "milk" } };
+    expect(await checkpointed(journal)).toEqual(
+      snapshotEvery === 1 ? { requests } : undefined,
+    );
+    expect((await readLog(journal)).surviving).toEqual([[1, "milk-1"]]);
+
+    const again = await openNotebook(journal, saveOnce);
+    await again.dispatch(requested("milk-1", "milk"));
+    await again.stop();
+    expect(again.getState()).toEqual({ requests });
+    expect(await readLog(journal)).toMatchObject({
+      pending: [],
+      confirmed: [1],
+      surviving: [],
+    });
+    expect(saveOnce.mock.calls).toEqual([["milk-1", "milk"]]);
+    expect([...remote.notes]).toEqual(notes);
+  });
 });
 
 it("examples/save-note.ts reports each throw after the write, then recovers on a reopen", async () => {

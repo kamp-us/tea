@@ -452,7 +452,7 @@ this request was answered.
 This notebook saves a note through a remote service. The block is a file of its own:
 
 ```ts
-import { Cmd, defineMachine, type OnError } from "@kampus/tea";
+import { Cmd, defineMachine, type OnError, Outcome } from "@kampus/tea";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { run } from "@kampus/tea/promise";
 import { z } from "zod";
@@ -568,13 +568,20 @@ export const notebookStore = (journal: Journal, snapshotEvery = 100) =>
     snapshotEvery,
   });
 
+/** The note's number, or `"rejected"` when the service definitely refused it. */
+export type SaveReply = number | "rejected";
+export const saveOutcome = (reply: SaveReply) =>
+  reply === "rejected"
+    ? Outcome.err({ _tag: "rejected" as const })
+    : Outcome.ok({ note: reply });
+
 /**
  * `saveOnce` answers a repeated `requestId` with the note it already made.
  * If it throws, `onError` hears of it and the save stays owed for the next wake.
  */
 export const openNotebook = (
   journal: Journal,
-  saveOnce: (requestId: string, text: string) => Promise<number>,
+  saveOnce: (requestId: string, text: string) => Promise<SaveReply>,
   onError: OnError = (error, { phase }) =>
     console.error(`notebook, ${phase}:`, error),
 ) =>
@@ -582,8 +589,7 @@ export const openNotebook = (
     store: notebookStore(journal),
     onError,
     interpret: {
-      save: async (cmd, { ok }) =>
-        ok({ note: await saveOnce(cmd.requestId, cmd.text) }),
+      save: async (cmd) => saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
     },
   }).ready;
 ```
@@ -644,7 +650,8 @@ fails, and how the handler ends decides what the wake does:
 to report it elsewhere. Watch that callback, because `dispatch` still resolves. Do not leave
 `onError` out of your own `run`: the default rethrows the error and can end the process.
 
-Return `rejected` only when the receiver definitely refused the write. After a throw, the
+`saveOnce` returns `"rejected"` for a refusal. Use it only when the receiver definitely refused
+the write: throwing instead would send the refused save again on every wake. After a throw, the
 repeat is safe only because the receiver answers the same `requestId` with the note it already
 made. Before you retry a `needs_reconciling` save, ask the receiver about the same `requestId`.
 Do not send a fresh id instead: the receiver takes it for a new request and can write the note
