@@ -405,6 +405,34 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
     only: true,
   },
   {
+    page: "docs/how-to/find-a-lost-draft.md",
+    shows: regions(
+      "examples/find-a-lost-draft.ts",
+      "document",
+      "recorded",
+      "record",
+      "find",
+      "fix",
+      "window",
+    ),
+    only: true,
+  },
+  {
+    page: "docs/how-to/preview-an-edit.md",
+    shows: [
+      // Both guides are about one document, so its types are written once.
+      ...regions("examples/find-a-lost-draft.ts", "document"),
+      ...regions(
+        "examples/preview-an-edit.ts",
+        "table",
+        "ask",
+        "deliver",
+        "outcomes",
+      ),
+    ],
+    only: true,
+  },
+  {
     page: "docs/how-to/handle-a-tool-failure.md",
     shows: regions("examples/agent-tool-failure.ts", "lookup", "agent"),
   },

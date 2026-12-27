@@ -98,7 +98,9 @@ const PAGES: readonly Page[] = [
     ],
   },
   { path: "docs/how-to/convert-stored-runs-once.md" },
+  { path: "docs/how-to/find-a-lost-draft.md" },
   { path: "docs/how-to/make-durable.md" },
+  { path: "docs/how-to/preview-an-edit.md" },
   { path: "docs/how-to/restart-a-node-run.md" },
   {
     path: "docs/how-to/run-many-machines.md",

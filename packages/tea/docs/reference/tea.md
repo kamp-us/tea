@@ -252,6 +252,7 @@ function acceptedTypes<
 Recommended for:
 
 - [Check which Msgs the full current State accepts](../README.md#accepted-now)
+- [Preview a Msg, then recheck it on delivery](../README.md#preview)
 
 Complete example:
 
@@ -3369,6 +3370,7 @@ Recommended for:
 
 - [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
 - [Step once and read a refusal as data](../README.md#refusal-as-data)
+- [Preview a Msg, then recheck it on delivery](../README.md#preview)
 
 Complete example:
 

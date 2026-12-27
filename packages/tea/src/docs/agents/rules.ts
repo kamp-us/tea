@@ -213,6 +213,22 @@ export const rules: readonly Rule[] = [
     example: "examples/recommended/step-a-machine.ts",
   },
   {
+    id: "lost-draft",
+    when: "Find which recorded Msg lost data",
+    use: "recorder, replayTrace",
+    from: "@kampus/tea/persistence",
+    page: "docs/how-to/find-a-lost-draft.md",
+    example: { steps: 4 },
+  },
+  {
+    id: "preview",
+    when: "Preview a Msg, then recheck it on delivery",
+    use: "acceptedTypes, tryApplyCell",
+    from: "@kampus/tea",
+    page: "docs/how-to/preview-an-edit.md",
+    example: { steps: 4 },
+  },
+  {
     id: "agent-progress",
     when: "Show an agent run's progress in a UI while it runs",
     use: "defineAgent",

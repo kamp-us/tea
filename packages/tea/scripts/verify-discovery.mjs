@@ -40,6 +40,14 @@ check.deepEqual(decided._tag === "Err" && decided.error.acceptedTypes, []);`,
   // Its commands run in processes of their own, in verifyRestart below.
   "docs/how-to/restart-a-node-run.md": `
 check.equal(existsSync(dir), false, "the program acted with no command");`,
+  "docs/how-to/find-a-lost-draft.md": `
+check.equal(whole.finalState._tag, "closed");
+check.deepEqual(editor.actual, { ...whole.steps?.[0]?.state, decision: "keep_draft" });
+check.equal(viewer.matches, true);`,
+  "docs/how-to/preview-an-edit.md": `
+check.equal(decide(opened, edit).allowed, true);
+check.equal(decide(current, edit).allowed, false);
+check.deepEqual(again.state, kept);`,
   "docs/how-to/ignore-a-late-answer.md": `
 check.deepEqual([broken, fixed, manual].map((s) => s.results[0]), ["result 1", "result 3", "result 3"]);
 check.equal(matchesIdentity(definedSearch.identity, latestState, oldReply), false);
@@ -149,6 +157,54 @@ function verifyRestart(project, page, { exec, tsc, write, env }) {
   rmSync(join(project, "tsconfig.json"));
   assert.equal(strict.status, 0, strict.stdout);
   assertExperimental(project, "restart.ts", program, "fileJournal");
+}
+
+/** What a page says its program prints: its `text` blocks, compiler errors aside. */
+export const printedOn = (page) =>
+  [...page.matchAll(/^```text\n([\s\S]*?)^```/gm)]
+    .map((block) => block[1])
+    .filter((text) => !/ error TS\d+: /.test(text))
+    .join("");
+
+/** Follow the two guides about one shared document: their own commands and output. */
+function verifySharedDocument(project, read, { env, tsc, write }) {
+  const sh = (line) =>
+    spawnSync("sh", ["-c", line], { cwd: project, encoding: "utf8", env });
+  const pages = {
+    "draft.ts": "find-a-lost-draft",
+    "preview.ts": "preview-an-edit",
+  };
+  for (const [file, name] of Object.entries(pages)) {
+    const page = read(`docs/how-to/${name}.md`);
+    write(file, pageProgram(page, 4));
+    const commands = [...page.matchAll(/^```sh\n([\s\S]*?)^```/gm)]
+      .map((block) => block[1])
+      .find((text) => text.includes("npx tsc"));
+    assert.ok(commands, `${name} shows no command that checks its program`);
+    const ran = sh(`set -e\n${commands}`);
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    assert.equal(ran.stdout, printedOn(page), `${name} prints something else`);
+  }
+
+  // The mistake the guide shows, the error it prints, and the editor's answers.
+  const page = read("docs/how-to/preview-an-edit.md");
+  const program = pageProgram(page, 4);
+  const [, removed, added] = page.match(/^```diff\n-(.+)\n\+(.+)\n```/m);
+  assert.ok(program.includes(removed));
+  write("preview.ts", program.replace(removed, added));
+  const refused = tsc("preview.ts");
+  assert.notEqual(refused.status, 0);
+  assert.ok(page.includes(refused.stdout.trim()), refused.stdout);
+  for (const [call, answers] of [
+    ["acceptedTypes(doc", /state: Doc\)/],
+    ["acceptsOf(doc", /stateType: string\)/],
+    ["msgKeysOf(doc", /across all of its\s+states/],
+  ]) {
+    const name = call.split("(")[0];
+    const editor = editorView(project, "preview.ts", program, name, call);
+    assert.ok(editor.completions.includes(name), `no ${name} completion`);
+    assert.match(editor.hover, answers);
+  }
 }
 
 /** Hover and completion both offer `name` and say it is experimental. */
@@ -303,18 +359,19 @@ export function verifyDiscovery(project) {
     write,
     env,
   });
+  verifySharedDocument(project, read, { env, tsc, write });
 
   console.log(
-    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file and from its log, rowStore and fileJournal read experimental in the editor`,
+    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file and from its log, rowStore and fileJournal read experimental in the editor, the shared-document guides print what they show`,
   );
 }
 
-/** What TypeScript's language service offers for `name`: completion, its details, hover. */
-function editorView(project, file, text, name) {
+/** What TypeScript's language service offers for `name` where `text` first has `place`. */
+function editorView(project, file, text, name, place = `${name} }`) {
   const ts = createRequire(pathToFileURL(join(project, "x.js")))("typescript");
   const path = join(project, file);
-  // The import's own braces, with the name not yet typed.
-  const edited = text.replace(`${name} }`, " }");
+  // The same place, with the name not yet typed.
+  const edited = text.replace(place, place.slice(name.length));
   let current = text;
   const service = ts.createLanguageService({
     getScriptFileNames: () => [path],
@@ -340,9 +397,9 @@ function editorView(project, file, text, name) {
     getDirectories: ts.sys.getDirectories,
   });
   const names = (info) => (info?.tags ?? []).map((tag) => tag.name);
-  const hover = service.getQuickInfoAtPosition(path, text.indexOf(`${name} }`));
+  const at = text.indexOf(place);
+  const hover = service.getQuickInfoAtPosition(path, at);
   current = edited;
-  const at = text.indexOf(`${name} }`);
   const completions = service.getCompletionsAtPosition(path, at, {});
   const details = service.getCompletionEntryDetails(
     path,
@@ -355,6 +412,9 @@ function editorView(project, file, text, name) {
   );
   return {
     completions: (completions?.entries ?? []).map((entry) => entry.name),
+    hover: [hover?.displayParts, hover?.documentation]
+      .map((parts) => ts.displayPartsToString(parts))
+      .join("\n"),
     tags: { hover: names(hover), completion: names(details) },
   };
 }

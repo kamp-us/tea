@@ -266,6 +266,10 @@ function recorder<
 ): Recorder<S, M>
 ```
 
+Recommended for:
+
+- [Find which recorded Msg lost data](../README.md#lost-draft)
+
 <a id="Recorder"></a>
 
 ### `Recorder`
@@ -501,6 +505,10 @@ function replayTrace<
   _ctx?: Ctx,
 ): ReplayResult<S, M>
 ```
+
+Recommended for:
+
+- [Find which recorded Msg lost data](../README.md#lost-draft)
 
 <a id="RowPort"></a>
 
