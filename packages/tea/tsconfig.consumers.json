@@ -11,5 +11,5 @@
     "noEmit": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },
-  "include": ["examples/**/*.ts"]
+  "include": ["examples/**/*.ts", "docs/**/*.ts"]
 }

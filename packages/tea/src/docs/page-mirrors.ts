@@ -409,8 +409,12 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
     shows: regions("examples/agent-tool-failure.ts", "lookup", "agent"),
   },
   {
-    page: "docs/how-to/import-once-with-a-receipt.md",
-    shows: regions("examples/import-receipt.ts", "once", "open", "control"),
+    page: "docs/how-to/import-once-with-a-saved-answer.md",
+    shows: regions(
+      "docs/how-to/import-once-with-a-saved-answer.ts",
+      "once",
+      "awaited",
+    ),
     only: true,
   },
   {

@@ -47,7 +47,7 @@ guides use are each defined in the [glossary](../glossary.md).
   storage can append atomically and read in order, write a `Journal` and use
   `eventSourcedStore` for a crash-safe log whose owed work survives. If you only
   keep the latest State, use a [`Store`](../glossary.md#store).
-- [Import once with a numbered receipt](./import-once-with-a-receipt.md) — on
+- [Import once with a saved answer](./import-once-with-a-saved-answer.md) — on
   the Effect engine, save an import's result as answer part 1, so a wake that
   lost the log's acknowledgement does not import again.
 - [Reopen an investigation with retained history](./reopen-a-retained-case.md) —
