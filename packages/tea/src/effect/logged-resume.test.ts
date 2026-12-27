@@ -6,7 +6,7 @@ import { Effect, Layer, ManagedRuntime } from "effect";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { type AgentTurn, agentCancelMsg, defineAgent, tool } from "../agent";
-import { recover, runIn } from "../effect";
+import { autoBoot, createAgentHost } from "../do";
 import {
   type Cmd,
   DriveStalledError,
@@ -18,7 +18,7 @@ import {
 import { memoryJournal, memoryStore } from "../mem";
 import { eventSourcedStore } from "../persistence";
 import { run, UnresolvedDeliveryNotice } from "../promise";
-import { autoBoot, createAgentHost } from "./index";
+import { recover, runIn } from "./index";
 
 const anything = <T>(): Schema<T> => ({
   safeParse: (raw: unknown) => ({ success: true, data: raw as T }),
