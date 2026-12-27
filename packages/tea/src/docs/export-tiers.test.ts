@@ -58,4 +58,44 @@ describe("docs/explanation/export-tiers.md agrees with MAINTAINING.md", async ()
 
     expect(named).toEqual(stamped(maintaining, "experimental"));
   });
+
+  it("names every experimental export of the stable `./persistence` that is stamped by name", () => {
+    /** The names in the paragraph that opens with `eventSourcedStore`, up to its subpath. */
+    const named = (text: string) =>
+      [
+        ...(text
+          .split("\n\n")
+          .find((paragraph) => paragraph.startsWith("`eventSourcedStore`"))
+          ?.split("`./persistence`")[0]
+          ?.matchAll(/`([^`]+)`/g) ?? []),
+      ]
+        .map((mention) => mention[1])
+        .sort();
+
+    expect(named(maintaining)).toContain("LogGuard");
+    expect(named(page)).toEqual(named(maintaining));
+  });
+
+  it("names the root's experimental log reads, which its reference page stamps the same", async () => {
+    const named = (text: string) =>
+      [
+        ...(text
+          .split("\n\n")
+          .find((paragraph) => paragraph.startsWith("`logOwed`"))
+          ?.matchAll(/`(log\w+|Stored\w+)`/g) ?? []),
+      ]
+        .map((mention) => mention[1])
+        .sort();
+    const stamps = [
+      ...(await read("docs/reference/tea.md")).matchAll(
+        /^\| \[`(log\w+|Stored\w+)`\]\([^)]+\) \| \w+ \| experimental \|/gm,
+      ),
+    ]
+      .map((row) => row[1])
+      .sort();
+
+    expect(stamps).toContain("logOwed");
+    expect(named(maintaining)).toEqual(stamps);
+    expect(named(page)).toEqual(stamps);
+  });
 });

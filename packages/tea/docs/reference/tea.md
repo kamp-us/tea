@@ -8,7 +8,7 @@ Tier: `stable`
 import { … } from "@kampus/tea";
 ```
 
-## Exports (209)
+## Exports (214)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -116,6 +116,7 @@ import { … } from "@kampus/tea";
 | [`liftSlice`](#liftSlice) | Function | stable | Lift a battery verb's result into the host state that carries its slice. |
 | [`ListenerTarget`](#ListenerTarget) | Interface | stable | The imperative listener target, expressed as the `add`/`remove` pair the substrate pairs into a reconciled resource. |
 | [`LogAppend`](#LogAppend) | Interface | stable | The canonical admission and whether it was newly appended. |
+| [`logBirth`](#logBirth) | Function | experimental | The State a log was born with, the provenance its birth recorded and the bytes its frame holds, read from the first frame alone; `null` for a log nothing has written to. |
 | [`LogCommit`](#LogCommit) | Interface | stable | The decoded State and deliveries returned by a committed transition. |
 | [`LogConfirmation`](#LogConfirmation) | Interface | stable | The result of acknowledging an owed delivery. |
 | [`LogDisposition`](#LogDisposition) | Type | stable | The durable result of consuming a message. |
@@ -125,10 +126,13 @@ import { … } from "@kampus/tea";
 | [`LoggedTimer`](#LoggedTimer) | Interface | stable | A committed timer decision. |
 | [`logLedger`](#logLedger) | Function | stable | Restore the single delivery ledger, including its consumed high-water mark. |
 | [`LogMessage`](#LogMessage) | Interface | stable | A canonical admitted message, saved before reduction. |
+| [`logOwed`](#logOwed) | Function | experimental | The deliveries the store's log still owes, oldest first: what `logLedger(await store.readLog()).surviving()` gives, read from the newest checkpoint and the frames after it instead of from the whole log. |
 | [`LogRead`](#LogRead) | Interface | stable | A coherent validated log and its derived checkpoint. |
 | [`LogRecord`](#LogRecord) | Type | stable | The atomic records retained by a durable log. |
 | [`logState`](#logState) | Function | stable | The State a stored run stands for now, read in one call without waking it. |
 | [`LogStep`](#LogStep) | Type | stable | An atomic birth or source transition request. |
+| [`logStepCount`](#logStepCount) | Function | experimental | How many steps the store's log has applied, read from its newest checkpoint on. |
+| [`logSteps`](#logSteps) | Function | experimental | The steps `logUpdates` would give from `fromSeq` to `toSeq`, one at a time, read from the store's journal a page at a time. |
 | [`logUpdates`](#logUpdates) | Function | stable | Every applied message in commit order, with the State after it and the Cmds that step started. |
 | [`Machine`](#Machine) | Type | stable | A machine as plain data: `init`, `update`, and optionally `subs`, `cmds` and `identity`. |
 | [`MachineShape`](#MachineShape) | Type | stable | What `describeMachine` returns: the Msg types a machine handles and, for a transitions machine, its states and the Msg types each one accepts. |
@@ -186,6 +190,7 @@ import { … } from "@kampus/tea";
 | [`Store`](#Store) | Interface | stable | Where an engine loads and saves a machine's state. |
 | [`StoreAndOnError`](#StoreAndOnError) | Type | stable | The `store` and `onError` options of a run: a fenced store needs an `onError`, and the mistake does not compile (ADR 0031). |
 | [`StoreConflictError`](#StoreConflictError) | Class | stable | Thrown when a fenced save finds a version other than the one it expected — another live writer has this run. |
+| [`StoredLogUpdate`](#StoredLogUpdate) | Type | experimental | A step with what the journal holds for it. |
 | [`StoreRefusedError`](#StoreRefusedError) | Class | stable | `ready` rejects with this when the saved state could not be restored: `migrate` returned refuse, or `load` / `migrate` threw (that throw is the `cause`). |
 | [`structuralHash`](#structuralHash) | Function | stable | Turn a plain-data value into a stable string that does not depend on object key order. |
 | [`Sub`](#Sub) | Type | stable | A running subscription as its runner sees it: its `_tag`, the `deps` value the machine's `subs` entry returned, and an `id` derived from both. |
@@ -237,9 +242,15 @@ function absurd(x: never): never
 ### `acceptedTypes`
 
 ```ts
-function acceptedTypes<S>(
-  machine: { __form?: UpdateForm; update: object },
-  state: S,
+function acceptedTypes<
+  S,
+  T extends InspectedTable = InspectedTable,
+  State = unknown,
+>(
+  machine: T & (InspectedTable | {
+    init?: (...args: never) => readonly [State, unknown];
+  }),
+  state: StateArg<S, T, State>,
 ): readonly string[]
 ```
 
@@ -1869,10 +1880,34 @@ interface ListenerTarget<Args extends readonly unknown[], S extends Sub, Ctx> {
 
 ```ts
 interface LogAppend<M> {
+  /**
+   * `false` when the log already had this message, so nothing was written. The engine then
+   * tells from `entry.seq` alone whether it still has to apply the message.
+   */
   readonly appended: boolean;
+  /**
+   * The admission as the log holds it. For a message the log keeps, pending or applied,
+   * `seq` is the exact position of its first admission, the one `readLog()` gives it. It is
+   * `0` only for a repeat whose message is settled and dropped from the store, never for a
+   * pending one: the engine takes `0` as settled, and this run would not apply the message.
+   */
   readonly entry: PersistedLogRecord<LogMessage<M>>;
   readonly version: number;
 }
+```
+
+<a id="logBirth"></a>
+
+### `logBirth`
+
+```ts
+function logBirth<S, M extends { _tag: string }, C>(
+  store: LoggedStore<S, M, C>,
+): Promise<{
+  readonly bytes: number;
+  readonly provenance: unknown;
+  readonly state: S;
+} | null>
 ```
 
 <a id="LogCommit"></a>
@@ -1936,10 +1971,12 @@ interface LoggedCmd<C> {
   readonly keep: (cmd: C) => C;
   /**
    * The Cmd to run, from the one the log kept and the State the run holds when
-   * it hands the Cmd out: right after the step that issued it, or on a wake.
-   * Returns `null` when that State no longer asks for the Cmd, and the engine
-   * then confirms the delivery without running it. A Cmd that was written whole
-   * comes back as it is.
+   * it hands the Cmd out: right after the step that issued it, on a wake, or on a
+   * repeat of an input whose Cmd a refused read kept from starting.
+   * Returns `null` when that State no longer asks for the Cmd, and a wake or such a
+   * repeat then confirms the delivery without running it. That holds for a Cmd that was
+   * written whole too: it comes back as it is only while the State asks for it,
+   * where the def can tell.
    */
   readonly restore: (kept: C, state: unknown) => C | null;
 }
@@ -1995,10 +2032,6 @@ interface LoggedTimer<M> {
 function logLedger<S, M, C>(log: LogRead<S, M, C>): PendingEffectsRecorder<C>
 ```
 
-Recommended for:
-
-- [List what is still waiting for an answer](../README.md#pending-work)
-
 <a id="LogMessage"></a>
 
 ### `LogMessage`
@@ -2013,6 +2046,20 @@ interface LogMessage<M> {
   readonly msg: M;
 }
 ```
+
+<a id="logOwed"></a>
+
+### `logOwed`
+
+```ts
+function logOwed<S, M extends { _tag: string }, C>(
+  store: LoggedStore<S, M, C>,
+): Promise<readonly OwedEffect<C>[]>
+```
+
+Recommended for:
+
+- [List work still owed](../README.md#pending-work)
 
 <a id="LogRead"></a>
 
@@ -2108,6 +2155,31 @@ type LogStep<S, M, C> =
     readonly timers: readonly LoggedTimer<M>[];
   }
   | Extract<LogRecord<S, M, C>, { _tag: "receipt" }>
+```
+
+<a id="logStepCount"></a>
+
+### `logStepCount`
+
+```ts
+function logStepCount<S, M extends { _tag: string }, C>(
+  store: LoggedStore<S, M, C>,
+): Promise<number>
+```
+
+<a id="logSteps"></a>
+
+### `logSteps`
+
+```ts
+function logSteps<S, M extends { _tag: string }, C>(
+  machine: CellTable<S, M> & { readonly cmds?: readonly AnyCmdDef[] },
+  store: LoggedStore<S, M, C>,
+  range?: {
+    readonly fromSeq?: number;
+    readonly toSeq?: number;
+  },
+): AsyncGenerator<StoredLogUpdate<S, M, C>>
 ```
 
 <a id="logUpdates"></a>
@@ -3009,6 +3081,23 @@ class StoreConflictError extends Error {
   readonly actualVersion: number;
   readonly expectedVersion: number;
   readonly name: "StoreConflictError";
+}
+```
+
+<a id="StoredLogUpdate"></a>
+
+### `StoredLogUpdate`
+
+```ts
+type StoredLogUpdate<S, M, C> = {
+  /** UTF-8 bytes the journal holds for the step: its message and the commit that applied it. */
+  readonly bytes: number;
+  readonly cmds: readonly C[];
+  readonly event: M;
+  /** UTF-8 bytes the journal holds for the step's message. */
+  readonly messageBytes: number;
+  readonly seq: number;
+  readonly state: S;
 }
 ```
 

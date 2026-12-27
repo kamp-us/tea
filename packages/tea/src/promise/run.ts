@@ -21,10 +21,11 @@ import {
   type LoopHandler,
   type LoopRunner,
   liveWork,
-  type Postable,
   startLoop,
+  type TellAnswer,
 } from "../internal/engine/loop";
 import { subGateOf } from "../internal/engine/sub-gate";
+import { tellRun } from "../internal/engine/tell";
 import type {
   Dispose,
   Interpret,
@@ -42,6 +43,8 @@ import type {
   TelemetrySink,
 } from "../runtime-types";
 import { DriveFailedError, DriveStalledError } from "../runtime-types";
+
+export type { TellAnswer } from "../internal/engine/loop";
 
 // `ctx` is a plain object (ADR 0020): tea does no dependency injection, so
 // a handler's services are whatever the host put on it. The Cmd handlers
@@ -178,7 +181,7 @@ export type PromiseRunOptions<
 
 /**
  * The handle `run` returns: a {@link BootingRuntime} whose `ready` resolves to a
- * {@link Run}. It does not compile as `tell`'s argument: wait for `ready`.
+ * {@link Run}. It has no `send`: wait for `ready`.
  */
 export interface BootingRun<
   S,
@@ -189,19 +192,53 @@ export interface BootingRun<
 }
 
 /**
- * What a {@link BootingRun}'s `ready` resolves to: a booted {@link Runtime} that
- * also carries the run's line, which is what `tell` asks for. A spread keeps the
- * line. An object built by hand cannot have one, because tea does not export its
- * key, so a {@link Runtime} that is not one of these does not compile as `tell`'s
- * argument. It fits anywhere a `Runtime` is asked for.
+ * What a {@link BootingRun}'s `ready` resolves to: a booted {@link Runtime} with
+ * `send`, which puts a Msg on this run's line without waiting for it. It fits
+ * anywhere a `Runtime` is asked for.
  */
 export interface Run<
   S,
   M extends { _tag: string },
   E extends { _tag: string } = never,
-> extends Runtime<S, M, E>,
-    Postable<S, M> {
+> extends Runtime<S, M, E> {
   ready: Promise<Run<S, M, E>>;
+  /**
+   * Put `msg` on this run's line and return at once. The answer means queued,
+   * not handled: this run's step has not started, and any result comes back
+   * later as its own Msg. So two machines can send to each other from their Cmd
+   * handlers and neither stops.
+   *
+   * The answer is `"stopped"` for a run that is stopping or has stopped, else
+   * `"no_cell"` when its current State has no cell for the Msg, else `"queued"`.
+   * Msgs already in line have not folded yet, so a Msg that only a queued one
+   * makes acceptable answers `"no_cell"`.
+   *
+   * It is bound to its run: `const { send } = worker` and a spread of the handle
+   * both keep working. It checks the State and not the shape of `msg`, so a host
+   * validates a Msg that came from outside the program before sending it.
+   *
+   * What happens after `"queued"` is this run's. Two sends from one sender fold
+   * in the order they were made. A failed save or a handler's throw goes to this
+   * run's `onError`, never back to the sender. A `stop()` that gives up drops
+   * what is still in line and counts it, per Msg type, in its
+   * `DrainTimeoutNotice`.
+   *
+   * A Msg whose cell is gone by its turn changes no State. Without a logged store
+   * it is dropped without a word. A logged store has it on record already, so it
+   * records the refusal too, and this run's `onError` gets the `NoCellError`
+   * under `"follow-up"`.
+   *
+   * `dispatch` waits for the step and its handlers. Two hand-written
+   * `await runtime.dispatch(...)` calls into each other, one from each machine's
+   * Cmd handler, stop both machines, and tea has no lock-up detector. Use `send`
+   * there.
+   *
+   * ```ts
+   * const worker = await run(machine, handlers).ready;
+   * const answer = worker.send({ _tag: "job", id });
+   * ```
+   */
+  readonly send: (msg: M) => TellAnswer;
 }
 
 // === run ===
@@ -269,7 +306,7 @@ export function run<
     return (sub, ctx, dispatch) => runner(sub, ctx, dispatch);
   }
 
-  const handle = startLoop<S, M, C, Ctx>({
+  const booting = startLoop<S, M, C, Ctx>({
     init: machine.init,
     reduce: (state, msg) => applyCellOrIgnore<S, M, C>(machine, state, msg),
     subs: machine.subs ?? [],
@@ -290,10 +327,17 @@ export function run<
     // (ADR 0033). Deferred: a runner that throws during a storeless boot fails
     // before `startLoop` has returned the handle.
     stopOnFailure: () => {
-      queueMicrotask(() => void handle.stop());
+      queueMicrotask(() => void booting.stop());
     },
   });
-  return handle as unknown as BootingRun<S, M, E> & LiveWorkProbe;
+  // A booted run is an object of its own, so the booting handle never has a
+  // `send`, not even once boot is done. The spread keeps the symbol-keyed probes.
+  const ready = booting.ready.then(() => ({
+    ...booting,
+    send: (msg: M) => tellRun<S, M>(machine, booting, msg),
+  }));
+  booting.ready = ready;
+  return booting as unknown as BootingRun<S, M, E> & LiveWorkProbe;
 }
 
 /** A runner as a caller hands it to `run` in `subscribe`. */

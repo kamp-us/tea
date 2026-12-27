@@ -12,20 +12,30 @@
  *     the State after the step is applied to it, so the model is asked what it was asked;
  *   - the log's size grows with the turns, not with their square;
  *   - a log written before this change, with its prompts in it, still wakes and runs its call;
- *   - a call the State no longer waits on is not made again.
+ *   - a call the State no longer waits on is not made again, whichever released writer logged it;
+ *   - a call logged with no id refuses the wake, and the log stays as it was.
  */
 import { cpSync, mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { Cmd, Schema } from "../index";
-import { logLedger, logUpdates } from "../index";
-import { memoryJournal } from "../mem";
+import { applyCell, logLedger, logUpdates, StoreRefusedError } from "../index";
+import { memoryJournal, memoryStore } from "../mem";
 import { fileJournal } from "../node";
 import { eventSourcedStore } from "../persistence";
 import { run } from "../promise";
 import { type AnyCmdDef, cmdContractOver } from "../pure/core";
+import {
+  expectOwedCallKept,
+  expectWakeRefused,
+  releasedLogs,
+  unidentifiedLogs,
+  type Wake,
+  wiredFor,
+} from "./fixtures/released-writer-wake";
 import {
   type AgentMessage,
   type AgentTurn,
@@ -63,6 +73,7 @@ type Running = {
   idle(): Promise<unknown>;
   stop(): Promise<unknown>;
 };
+type Brain = (...args: unknown[]) => unknown;
 type Wiring = { readonly machine: { readonly cmds?: readonly AnyCmdDef[] } };
 
 /** Run a wired agent, over `store` when it has one. */
@@ -367,5 +378,238 @@ describe("a call the State no longer waits on", () => {
     await woken.stop();
     expect(asked).toBe(0);
     expect(logLedger(await store.readLog()).surviving()).toEqual([]);
+  });
+});
+
+// The same cases on the Effect engine are in `src/effect/logged-prompt.test.ts`.
+describe("a call owed by a released writer's log, on the Promise engine", () => {
+  const wake: Wake = async ({ store, onError, handed, wired }) => {
+    const rt = await start(
+      {
+        ...wired,
+        interpret: {
+          ...wired.interpret,
+          ...Object.fromEntries(
+            (["resilient_run", "compact_run"] as const).map((call) => [
+              call,
+              (...args: Parameters<Brain>) => {
+                handed.push(args[0]);
+                return (wired.interpret[call] as Brain)(...args);
+              },
+            ]),
+          ),
+        },
+      } as Wiring,
+      store,
+      onError,
+    );
+    await rt.idle();
+    await rt.stop();
+  };
+
+  it.each(
+    releasedLogs,
+  )("$writer $lost ($prompt prompt), $tail, $stand", async (log) => {
+    await expectOwedCallKept(log, wake);
+  });
+
+  it.each(
+    releasedLogs,
+  )("$writer $lost ($prompt prompt), $tail, $stand, woken for another request", async (log) => {
+    await expectOwedCallKept(log, wake, "CHANGED");
+  });
+
+  it.each(
+    unidentifiedLogs,
+  )("0.40.1 (no call id), $lostIn, $tail, $stand: the wake is refused", async (log) => {
+    await expectWakeRefused(log, wake);
+  });
+
+  // An app can hold two installs of tea: the agent built by one, and `run` and the store of the
+  // other.
+  describe("with the agent built by another install", () => {
+    const otherAgent = async () => {
+      vi.resetModules();
+      const other = await import("./fixtures/released-writer-wake");
+      expect(other.wiredFor).not.toBe(wiredFor);
+      return other.wiredFor;
+    };
+
+    it.each(
+      releasedLogs,
+    )("$writer $lost ($prompt prompt), $tail, $stand", async (log) => {
+      await expectOwedCallKept(log, wake, "CHANGED", await otherAgent());
+    });
+
+    it.each(
+      unidentifiedLogs,
+    )("0.40.1 (no call id), $lostIn, $tail, $stand: the wake is refused", async (log) => {
+      await expectWakeRefused(log, wake, await otherAgent());
+    });
+  });
+
+  it("refuses a call with neither an id nor its prompt, and confirms nothing", async () => {
+    const wired = wiredFor();
+    const [initial] = wired.machine.init(null, {});
+    const [state, cmds] = applyCell(wired.machine, initial, begin);
+    const store = storeOver(memoryJournal());
+    await store.commitStep({
+      _tag: "birth",
+      at: 1,
+      state: initial,
+      cmds: [],
+      timers: [],
+    });
+    await store.appendMessage({
+      _tag: "message",
+      id: "begin",
+      at: 1,
+      msg: begin,
+    });
+    const unidentified = cmds.map((cmd) => ({
+      ...cmd,
+      id: undefined,
+      input: { purpose: "act", payload: null },
+    }));
+    await store.commitStep({
+      _tag: "applied",
+      sourceId: "begin",
+      state,
+      cmds: unidentified,
+      kept: true,
+      timers: [],
+    });
+    const before = await store.readLog();
+    const handed: unknown[] = [];
+    await expect(
+      wake({ store, onError: () => {}, handed, wired }),
+    ).rejects.toBeInstanceOf(StoreRefusedError);
+    expect(handed).toEqual([]);
+    expect(await store.readLog()).toEqual(before);
+    expect(logLedger(before).surviving()).toHaveLength(1);
+    // The log still reads, and shows the call as it is held.
+    const updates = logUpdates(wired.machine as never, before as never);
+    expect(updates.at(-1)?.cmds).toMatchObject([{ input: { payload: null } }]);
+  });
+});
+
+describe("the request a run answers", () => {
+  /** An agent that records the request each model call was made for. */
+  const recording = (hangs = false) => {
+    const asked: string[] = [];
+    const agent = defineAgent({
+      model: async (messages): Promise<AgentTurn> => {
+        for (const message of messages)
+          if (message.role === "user") asked.push(String(message.content));
+        return hangs
+          ? new Promise<AgentTurn>(() => {})
+          : { content: "done", toolCalls: [] };
+      },
+      tools: [read],
+      instructions: INSTRUCTIONS,
+    });
+    return { agent, asked };
+  };
+
+  it.each([
+    1, 1_000,
+  ])("agent.run resumes a logged run for the request it was born with, a checkpoint every %i steps", async (snapshotEvery) => {
+    const journal = memoryJournal();
+    const lost = recording(true);
+    const first = await start(
+      lost.agent.machine("Hello") as unknown as Wiring,
+      storeOver(journal, snapshotEvery),
+      () => {},
+    );
+    void first.dispatch(begin);
+    await vi.waitFor(() => expect(lost.asked).toEqual(["Hello"]));
+
+    const { agent, asked } = recording();
+    const state = await agent.run("CHANGED", {
+      store: storeOver(journal, snapshotEvery) as never,
+      ctx: {},
+    });
+    expect(asked).toEqual(["Hello"]);
+    expect(state.input).toBe("Hello");
+  });
+
+  // No call is owed yet, so nothing refuses the wake: the host has to know the request.
+  it.each([
+    { writer: "0.40.1/first-call", asks: "CHANGED", birth: "holds none" },
+    { writer: "0.44.0", asks: "Summarize the documents", birth: "holds it" },
+  ])("a first start $writer admitted and never applied asks for $asks: the birth $birth", async ({
+    writer,
+    asks,
+  }) => {
+    const written = new URL(
+      `./fixtures/written-by-old-writers/${writer}/long-tail-active/`,
+      import.meta.url,
+    );
+    const { records } = await eventSourcedStore(
+      fileJournal(fileURLToPath(written)),
+      {
+        state: anything<unknown>(),
+        message: anything<{ _tag: string }>(),
+        command: anything<Cmd>(),
+      },
+    ).readLog();
+    const [birth, admitted] = records.map(({ record }) => record);
+    if (birth?._tag !== "birth" || admitted?._tag !== "message")
+      throw new Error("the log does not open with a birth and a start");
+    const journal = memoryJournal();
+    const { state, at } = birth;
+    await storeOver(journal).commitStep({
+      _tag: "birth",
+      at,
+      state,
+      cmds: [],
+      timers: [],
+    });
+    const store = storeOver(journal);
+    await store.readLog();
+    await store.appendMessage(admitted);
+
+    const { agent, asked } = recording();
+    await agent.run("CHANGED", {
+      store: storeOver(journal) as never,
+      ctx: {},
+    });
+    expect(asked).toEqual([asks]);
+  });
+
+  it("a first start answers the request it was given", async () => {
+    const { agent, asked } = recording();
+    await agent.run("Hello", {
+      store: storeOver(memoryJournal()) as never,
+      ctx: {},
+    });
+    expect(asked).toEqual(["Hello"]);
+  });
+
+  it.each([
+    1, 1_000,
+  ])("a new run on a finished run's log answers the new request, a checkpoint every %i steps", async (snapshotEvery) => {
+    const journal = memoryJournal();
+    await recording().agent.run("Hello", {
+      store: storeOver(journal, snapshotEvery) as never,
+      ctx: {},
+    });
+    const { agent, asked } = recording();
+    const rt = await start(
+      agent.machine("Second") as unknown as Wiring,
+      storeOver(journal, snapshotEvery),
+    );
+    await rt.dispatch({ ...begin, runId: "run-2" });
+    await rt.stop();
+    expect(asked).toEqual(["Second"]);
+  });
+
+  it("a State saved before its run began, in a store with no log, begins for the current request", async () => {
+    const saved = recording().agent.machine("Hello").machine.init(null, {})[0];
+    const store = memoryStore<typeof saved>();
+    await store.save(saved);
+    const { agent, asked } = recording();
+    await agent.run("CHANGED", { store: store as never, ctx: {} });
+    expect(asked).toEqual(["CHANGED"]);
   });
 });

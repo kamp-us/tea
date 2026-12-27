@@ -8,6 +8,7 @@
 import { Effect, Exit, Schema } from "effect";
 import { describe, expect, it } from "vitest";
 import { type LoggedStore, StoreConflictError } from "../index";
+import { withoutView } from "../internal/persistence/durable-store.fixture";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore, type FencedJournal } from "../persistence";
 import { Cmd, Machine, run } from "./index";
@@ -71,6 +72,7 @@ const retryOnce =
 
 function storeOver(
   journal: FencedJournal,
+  view: boolean,
 ): LoggedStore<Model, unknown, unknown> {
   const base = eventSourcedStore(journal, {
     state: reader(Schema.Array(Schema.Int)),
@@ -80,7 +82,7 @@ function storeOver(
     fenced: true,
   }) as LoggedStore<Model, unknown, unknown>;
   return {
-    ...base,
+    ...(view ? base : withoutView(base)),
     appendMessage: retryOnce(base.appendMessage.bind(base)),
     commitStep: retryOnce(base.commitStep.bind(base)),
     confirmEffect: retryOnce(base.confirmEffect.bind(base)),
@@ -136,11 +138,20 @@ async function drive(
 
 const three = [{ n: 1 }, { n: 2 }, { n: 3 }];
 
-describe("a won admission retried once still runs its cell (#1069)", () => {
+// The engine tells a won retry from a repeat by its log position, with or without the view (#1072).
+describe.each([
+  { kind: "the store's view", view: true },
+  { kind: "a custom store with no view", view: false },
+])("a won admission retried once still runs its cell (#1069): $kind", ({
+  view,
+}) => {
   for (const wonAt of [1, 2, 3]) {
     it(`won at append ${wonAt}: three dispatches, three cell runs, [1,2,3]`, async () => {
       const inner = memoryJournal({ fenced: true });
-      const first = await drive(storeOver(wonJournal(inner, wonAt)), three);
+      const first = await drive(
+        storeOver(wonJournal(inner, wonAt), view),
+        three,
+      );
       expect(first.exits).toEqual(["ok", "ok", "ok"]);
       expect(first.cellRuns).toBe(3);
       expect(first.state).toEqual([1, 2, 3]);
@@ -149,8 +160,8 @@ describe("a won admission retried once still runs its cell (#1069)", () => {
 
     it(`won at append ${wonAt}: a fresh run over the journal wakes at [1,2,3] and takes a fourth`, async () => {
       const inner = memoryJournal({ fenced: true });
-      await drive(storeOver(wonJournal(inner, wonAt)), three);
-      const rerun = await drive(storeOver(inner), [{ n: 4 }]);
+      await drive(storeOver(wonJournal(inner, wonAt), view), three);
+      const rerun = await drive(storeOver(inner, view), [{ n: 4 }]);
       expect(rerun.woke).toEqual([1, 2, 3]);
       expect(rerun.ranAtWake).toBe(0);
       expect(rerun.exits).toEqual(["ok"]);
@@ -161,13 +172,13 @@ describe("a won admission retried once still runs its cell (#1069)", () => {
 
   it("a repeat of an applied message answers appended: false and runs no cell", async () => {
     const inner = memoryJournal({ fenced: true });
-    const first = await drive(storeOver(inner), [
+    const first = await drive(storeOver(inner, view), [
       { n: 1, id: "a" },
       { n: 2, id: "b" },
     ]);
     expect(first.state).toEqual([1, 2]);
     expect(first.cellRuns).toBe(2);
-    const repeat = await drive(storeOver(inner), [{ n: 1, id: "a" }]);
+    const repeat = await drive(storeOver(inner, view), [{ n: 1, id: "a" }]);
     expect(repeat.exits).toEqual(["ok"]);
     expect(repeat.cellRuns).toBe(0);
     expect(repeat.state).toEqual([1, 2]);
