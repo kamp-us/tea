@@ -573,6 +573,9 @@ export function createAgent<T extends AnyToolDef, D = never>(
       : { ...s, compactionFailures: { consecutive: 0, disabled: false } };
   }
 
+  /** The request the host makes now. */
+  const requested = config.input ?? null;
+
   /** The starting slice — every brick's `init`, no conversation yet. */
   function init(): State {
     return withDomain({
@@ -586,8 +589,19 @@ export function createAgent<T extends AnyToolDef, D = never>(
       failure: null,
       output: null,
       instructions: config.instructions ?? null,
-      input: config.input ?? null,
+      input: requested,
     });
+  }
+
+  /**
+   * A State a store with no log hands back. One whose run has not begun takes the
+   * request the host makes now: nothing has been asked for the saved one. A log
+   * never comes this way, so its start replays for the request it was born with.
+   */
+  function reopened(s: State): State {
+    return s.run.phase === "idle" && s.input !== requested
+      ? { ...s, input: requested }
+      : s;
   }
 
   function withDomain(base: AgentState<R>): State {
@@ -849,14 +863,15 @@ export function createAgent<T extends AnyToolDef, D = never>(
   /**
    * Begin the run for `runId` at `at`, entering the agentic loop: seed the
    * run, seed a fresh conversation, and fire the first
-   * brain call. It always resets: whether a Model should be reset is decided in
-   * `entering.start` ({@link STARTS}), before this runs. PURE — `at` is the only
-   * clock.
+   * brain call. It always resets: whether a Model should be reset, and which
+   * `input` the run answers, is decided in `entering.start` ({@link STARTS}),
+   * before this runs. PURE — `at` is the only clock.
    */
   function start(
     s: State,
     runId: string,
     at: number,
+    input: string | null,
   ): readonly [State, readonly AgentCmd<TC>[]] {
     const [runSlice] = run.start(s.run, runId, at);
     const conversation = freshConversation<R>();
@@ -877,7 +892,7 @@ export function createAgent<T extends AnyToolDef, D = never>(
       // the prior run cannot consume a new wait.
       resilience: initCalls(s.resilience.waitSequence),
       compaction: initCalls(s.compaction.waitSequence),
-      input: config.input ?? null,
+      input,
       ...(config.domain === undefined ? {} : { domain: config.domain.init() }),
     };
     return fireBrainCall(withRun, at);
@@ -1733,7 +1748,7 @@ export function createAgent<T extends AnyToolDef, D = never>(
     > & {
       readonly update: Reducer<State, M, ACmd>;
     } = {
-      init: (loaded) => (loaded !== null ? [loaded, []] : [init(), []]),
+      init: (loaded) => [loaded === null ? init() : reopened(loaded), []],
       update,
       // An answer is addressed to what it settles: a model answer to its call
       // (`callIdFor`), a tool answer to its turn's batch (`toolBatchIdOf`). The
@@ -1831,17 +1846,30 @@ export function createAgent<T extends AnyToolDef, D = never>(
         : "restart";
 
   type Entered = readonly [State, readonly AgentCmd<TC>[]];
-  const begun = (s: State, runId: string, at: number): Entered =>
-    transition(s, at, (e) => start(e, runId, at));
+  const begun = (
+    s: State,
+    runId: string,
+    at: number,
+    input: string | null,
+  ): Entered => transition(s, at, (e) => start(e, runId, at, input));
   /**
    * One interpreter for the start decision, one row per {@link StartCase}. A
    * `repeat` is the Model itself and no Cmd, ahead of `transition`, so it leaves
    * a Model with lifecycle notes exactly as it found it and a settled run
    * settled. Only a `begin` or a `restart` runs the one reset, `start`.
+   *
+   * A `begin` answers the request the Model was born with, as it follows the
+   * `instructions` it was born with: a wake replays the logged start, and the
+   * host that wakes the run may be asking for something else by then. A Model
+   * from before `input` was saved has none. A `restart` answers the request the
+   * host makes now.
    */
   const STARTS = {
-    begin: begun,
-    restart: begun,
+    begin: (s, runId, at) => {
+      const born: string | null | undefined = s.input;
+      return begun(s, runId, at, born === undefined ? requested : born);
+    },
+    restart: (s, runId, at) => begun(s, runId, at, requested),
     repeat: (s): Entered => [s, []],
   } satisfies Record<
     StartCase,

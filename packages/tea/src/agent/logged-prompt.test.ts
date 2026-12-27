@@ -22,7 +22,7 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { Cmd, Schema } from "../index";
 import { applyCell, logLedger, logUpdates, StoreRefusedError } from "../index";
-import { memoryJournal } from "../mem";
+import { memoryJournal, memoryStore } from "../mem";
 import { fileJournal } from "../node";
 import { eventSourcedStore } from "../persistence";
 import { run } from "../promise";
@@ -385,8 +385,8 @@ describe("a call the State no longer waits on", () => {
 describe("a call owed by a released writer's log, on the Promise engine", () => {
   const wakeOn =
     (engine: typeof run): Wake =>
-    async ({ store, onError, handed }) => {
-      const wired = wiredFor();
+    async ({ store, onError, handed, input }) => {
+      const wired = wiredFor(input);
       const rt = await start(
         {
           ...wired,
@@ -411,6 +411,12 @@ describe("a call owed by a released writer's log, on the Promise engine", () => 
     releasedLogs,
   )("$writer ($prompt prompt), $tail, $stand", async (log) => {
     await expectOwedCallKept(log, wake);
+  });
+
+  it.each(
+    releasedLogs,
+  )("$writer ($prompt prompt), $tail, $stand, woken for another request", async (log) => {
+    await expectOwedCallKept(log, wake, "CHANGED");
   });
 
   it.each(
@@ -470,5 +476,82 @@ describe("a call owed by a released writer's log, on the Promise engine", () => 
     // The log still reads, and shows the call as it is held.
     const updates = logUpdates(wired.machine as never, before as never);
     expect(updates.at(-1)?.cmds).toMatchObject([{ input: { payload: null } }]);
+  });
+});
+
+describe("the request a run answers", () => {
+  /** An agent that records the request each model call was made for. */
+  const recording = (hangs = false) => {
+    const asked: string[] = [];
+    const agent = defineAgent({
+      model: async (messages): Promise<AgentTurn> => {
+        for (const message of messages)
+          if (message.role === "user") asked.push(String(message.content));
+        return hangs
+          ? new Promise<AgentTurn>(() => {})
+          : { content: "done", toolCalls: [] };
+      },
+      tools: [read],
+      instructions: INSTRUCTIONS,
+    });
+    return { agent, asked };
+  };
+
+  it.each([
+    1, 1_000,
+  ])("agent.run resumes a logged run for the request it was born with, a checkpoint every %i steps", async (snapshotEvery) => {
+    const journal = memoryJournal();
+    const lost = recording(true);
+    const first = await start(
+      lost.agent.machine("Hello") as unknown as Wiring,
+      storeOver(journal, snapshotEvery),
+      () => {},
+    );
+    void first.dispatch(begin);
+    await vi.waitFor(() => expect(lost.asked).toEqual(["Hello"]));
+
+    const { agent, asked } = recording();
+    const state = await agent.run("CHANGED", {
+      store: storeOver(journal, snapshotEvery) as never,
+      ctx: {},
+    });
+    expect(asked).toEqual(["Hello"]);
+    expect(state.input).toBe("Hello");
+  });
+
+  it("a first start answers the request it was given", async () => {
+    const { agent, asked } = recording();
+    await agent.run("Hello", {
+      store: storeOver(memoryJournal()) as never,
+      ctx: {},
+    });
+    expect(asked).toEqual(["Hello"]);
+  });
+
+  it.each([
+    1, 1_000,
+  ])("a new run on a finished run's log answers the new request, a checkpoint every %i steps", async (snapshotEvery) => {
+    const journal = memoryJournal();
+    await recording().agent.run("Hello", {
+      store: storeOver(journal, snapshotEvery) as never,
+      ctx: {},
+    });
+    const { agent, asked } = recording();
+    const rt = await start(
+      agent.machine("Second") as unknown as Wiring,
+      storeOver(journal, snapshotEvery),
+    );
+    await rt.dispatch({ ...begin, runId: "run-2" });
+    await rt.stop();
+    expect(asked).toEqual(["Second"]);
+  });
+
+  it("a State saved before its run began, in a store with no log, begins for the current request", async () => {
+    const saved = recording().agent.machine("Hello").machine.init(null, {})[0];
+    const store = memoryStore<typeof saved>();
+    await store.save(saved);
+    const { agent, asked } = recording();
+    await agent.run("CHANGED", { store: store as never, ctx: {} });
+    expect(asked).toEqual(["CHANGED"]);
   });
 });

@@ -19,8 +19,8 @@ import { run } from "./index";
 describe("a call owed by a released writer's log, on the Effect engine", () => {
   const wakeOn =
     (engine: typeof run): Wake =>
-    async ({ store, onError, handed }) => {
-      const wired = wiredFor();
+    async ({ store, onError, handed, input }) => {
+      const wired = wiredFor(input);
       const options = {
         store,
         onError,
@@ -59,6 +59,12 @@ describe("a call owed by a released writer's log, on the Effect engine", () => {
     releasedLogs,
   )("$writer ($prompt prompt), $tail, $stand", async (log) => {
     await expectOwedCallKept(log, wake);
+  });
+
+  it.each(
+    releasedLogs,
+  )("$writer ($prompt prompt), $tail, $stand, woken for another request", async (log) => {
+    await expectOwedCallKept(log, wake, "CHANGED");
   });
 
   it.each(

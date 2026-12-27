@@ -26,8 +26,11 @@ const anything = <T>(): Schema<T> => ({
 /** What the model answers when a wake asks it. */
 export const answer: AgentTurn = { content: "all read", toolCalls: [] };
 
+/** The request the writers' runs were born with. */
+const INPUT = "Summarize the documents";
+
 /** The agent the writers ran, on the build under test. */
-export const wiredFor = () =>
+export const wiredFor = (input = INPUT) =>
   defineAgent({
     model: async () => answer,
     tools: [
@@ -43,7 +46,7 @@ export const wiredFor = () =>
       ),
     ],
     instructions: "Read two documents, then answer.",
-  }).machine("Summarize the documents");
+  }).machine(input);
 
 /**
  * Every log: how its writer kept the prompt, how much of the run is after the latest State,
@@ -106,17 +109,20 @@ export type Wake = (run: {
   readonly onError: (error: unknown) => void;
   /** The wake pushes each model call its handler is given. */
   readonly handed: unknown[];
+  /** What the waking host asks for. Left out, it is what the run was born with. */
+  readonly input?: string;
 }) => Promise<void>;
 
 /**
  * Wake a copy of `log` through `wake`, which pushes each model call its handler is given onto
  * `handed` and runs to quiescence. An awaited call is made once, with the prompt it was logged
  * with; one a waiting cancel ends is made not at all. Either way it is confirmed once, nothing
- * stays owed, and no answer is dropped.
+ * stays owed, and no answer is dropped. `input` is what the waking host asks for.
  */
 export async function expectOwedCallKept(
   log: (typeof releasedLogs)[number],
   wake: Wake,
+  input?: string,
 ): Promise<void> {
   const active = log.stand === "active";
   const name = `${log.tail}-${log.stand}`;
@@ -142,9 +148,13 @@ export async function expectOwedCallKept(
     store: copy.store(),
     onError: (error) => errors.push(error),
     handed,
+    input,
   });
 
   expect(handed).toHaveLength(active ? 1 : 0);
+  // The call is made for the request it was logged for, whatever the waking host asks for.
+  if (active)
+    expect(handed[0]).toMatchObject({ input: { payload: { input: INPUT } } });
   if (active) expect(JSON.stringify(handed[0])).toContain("document 2");
   if (active && log.prompt === "full")
     expect(JSON.stringify(handed[0])).toBe(JSON.stringify(logged));
