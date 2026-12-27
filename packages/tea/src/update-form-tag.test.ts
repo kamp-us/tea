@@ -119,6 +119,35 @@ describe("__form is authoritative over the structural heuristic (#57)", () => {
     expect(formOf(raw as { update: object })).toBe("reducer");
     expect(detectUpdateForm(raw.update)).toBe("reducer");
   });
+
+  it.each([
+    ["only a hidden row", {}, { idle: {} }, "transitions"],
+    ["only a hidden cell", {}, { tick: () => {} }, "reducer"],
+    [
+      "a hidden number, then a hidden row",
+      {},
+      { v: 1, idle: {} },
+      "transitions",
+    ],
+    [
+      "a visible cell and a hidden record",
+      { tick: () => {} },
+      { meta: {} },
+      "reducer",
+    ],
+    [
+      "a class with only a hidden cell",
+      class {},
+      { tick: () => {} },
+      "reducer",
+    ],
+    ["a class with only a hidden row", class {}, { idle: {} }, "transitions"],
+    ["nothing but a hidden number", {}, { v: 1 }, "reducer"],
+  ] as const)("detectUpdateForm reads hidden entries: %s", (_name, table, hidden, form) => {
+    for (const [key, value] of Object.entries(hidden))
+      Object.defineProperty(table, key, { value, enumerable: false });
+    expect(detectUpdateForm(table)).toBe(form);
+  });
 });
 
 describe("run and replay agree on the tagged form (#57)", () => {

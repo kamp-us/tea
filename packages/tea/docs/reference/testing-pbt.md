@@ -190,7 +190,7 @@ const journalConformance: (make: JournalKitFactory, options: KitOptions) => Prom
 
 Recommended for:
 
-- [Check whether your storage driver preserves order and atomic batches](../README.md#check-a-journal)
+- [Check that your storage driver keeps order and atomic batches](../README.md#check-a-journal)
 
 <a id="JournalKitFactory"></a>
 

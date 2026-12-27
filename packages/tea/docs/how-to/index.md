@@ -37,6 +37,9 @@ guides use are each defined in the [glossary](../glossary.md).
 - [Ignore an answer that arrives too late](./ignore-a-late-answer.md) — keep
   newer search results when replies arrive out of order with the machine's
   `identity`, including a host that steps by hand with `applyCell`.
+- [Preview an edit](./preview-an-edit.md) — ask what a State, a phase
+  or the whole machine accepts, ask again on delivery with `tryApplyCell`, and tell a
+  refused message from an unchanged State and a dropped one.
 - [Run a machine on the Promise engine](./run-on-the-promise-engine.md) — hand
   `run` from `@kampus/tea/promise` Promise handlers for a
   [machine](../glossary.md#machine) file that
@@ -105,6 +108,9 @@ guides use are each defined in the [glossary](../glossary.md).
 - [Replay a recorded run in a test](./replay-in-a-test.md) — assert what a machine
   did by [re-folding](../glossary.md#fold) its messages with [`replay`](../glossary.md#replay) and the `@kampus/tea/testing`
   assertions — pure, synchronous, no effects.
+- [Find a lost draft](./find-a-lost-draft.md) — record a run with
+  `recorder`, replay it to the row that lost the draft, change that row alone, and
+  see why a short history needs its own starting State.
 - [Test a machine with `drive`](./test-a-machine-with-drive.md) — hand `drive`
   from `@kampus/tea/testing` or `@kampus/tea/testing/effect` fake
   [handlers](../glossary.md#handler), then assert on the final Model, on the

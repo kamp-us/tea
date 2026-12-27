@@ -98,12 +98,14 @@ const PAGES: readonly Page[] = [
     ],
   },
   { path: "docs/how-to/convert-stored-runs-once.md" },
+  { path: "docs/how-to/find-a-lost-draft.md" },
   {
     path: "docs/how-to/make-durable.md",
     // A file of its own, mirrored from `examples/save-note.ts`, which
     // `typecheck:consumers` compiles against the built package.
     skip: ["## 9. Retire a save the log already answers"],
   },
+  { path: "docs/how-to/preview-an-edit.md" },
   { path: "docs/how-to/restart-a-node-run.md" },
   {
     path: "docs/how-to/run-many-machines.md",

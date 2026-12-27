@@ -242,15 +242,22 @@ function absurd(x: never): never
 ### `acceptedTypes`
 
 ```ts
-function acceptedTypes<S>(
-  machine: { __form?: UpdateForm; update: object },
-  state: S,
+function acceptedTypes<
+  S,
+  T extends InspectedTable = InspectedTable,
+  State = unknown,
+>(
+  machine: T & (InspectedTable | {
+    init?: (...args: never) => readonly [State, unknown];
+  }),
+  state: StateArg<S, T, State>,
 ): readonly string[]
 ```
 
 Recommended for:
 
 - [Check which Msgs the full current State accepts](../README.md#accepted-now)
+- [Recheck edits on delivery](../README.md#preview)
 
 Complete example:
 
@@ -312,7 +319,7 @@ function acceptsOf(
 
 Recommended for:
 
-- [Inspect which Msgs a named phase accepts, with no State in hand](../README.md#accepted-in-a-phase)
+- [Check which Msgs a named phase accepts, with no State in hand](../README.md#accepted-in-a-phase)
 
 <a id="AnyCmdDef"></a>
 
@@ -858,7 +865,7 @@ function defineMachine<
   m: NoInfer<Omit<Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>, "cmds">> & {
     readonly cmds: readonly D[];
     readonly types: MachineTypes<S, M, Cmd<never>, U, Ctx>;
-  },
+  } | TableContext<S>,
 ): Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>
 function defineMachine<
   S,
@@ -871,6 +878,22 @@ function defineMachine<
     readonly types: MachineTypes<S, M, C, U, Ctx>;
   },
 ): Machine<S, M, C, U, Ctx>
+function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  const I extends { readonly _tag: string } | readonly [S & { readonly _tag: string }, readonly C[]],
+  U extends Sub,
+  Ctx,
+  Subs,
+>(
+  m: [S] extends [{ _tag: string }] ? TableRest<S, M, C, U, Ctx> & {
+    init: (loaded: NoInfer<S> | null, ctx: Ctx) => I & NoExtra<I, S>;
+    readonly subs?: Subs;
+    readonly types?: undefined;
+    update: Transitions<S, M, C>;
+  } : never,
+): Machine<S, M, C, TableSub<Subs, U>, Ctx>
 function defineMachine<
   S,
   M extends { _tag: string },
@@ -902,7 +925,7 @@ function defineMachine<
   U extends Sub,
   Ctx,
 >(
-  m: Omit<Machine<S, M, C, U, Ctx>, "update"> & {
+  m: Omit<Machine<S, M, NoInfer<C>, U, Ctx>, "update"> & {
     update: [S] extends [{ _tag: string }] ? Transitions<S, M, C> : never;
   },
 ): Machine<S, M, C, U, Ctx>
@@ -915,12 +938,29 @@ function defineMachine<
 >(
   m: Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
 ): Machine<S, M, C, U, Ctx>
+function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  U extends Sub,
+  Ctx,
+  TS,
+  TM extends { _tag: string },
+  TC extends Cmd,
+  const TI extends { readonly _tag: string } | readonly [TS & { readonly _tag: string }, readonly TC[]],
+>(
+  m: [TS] extends [{ _tag: string }] ? TableRest<TS, TM, TC, U, Ctx> & {
+    init: (loaded: NoInfer<TS> | null, ctx: Ctx) => TI & NoExtra<TI, TS>;
+    readonly types?: undefined;
+    update: Transitions<TS, TM, TC>;
+  } : Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
+): Machine<S, M, C, U, Ctx>
 ```
 
 Recommended for:
 
 - [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
-- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
+- [One current request: replies arrive out of order and an old answer overwrites newer state; ignore late answers](../README.md#late-answers)
 
 <a id="defineManagedResource"></a>
 
@@ -1754,7 +1794,7 @@ interface Identity<S, M> {
 
 Recommended for:
 
-- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
+- [One current request: replies arrive out of order and an old answer overwrites newer state; ignore late answers](../README.md#late-answers)
 
 <a id="IdentityDropNotice"></a>
 
@@ -3308,7 +3348,7 @@ type TimerSub<M> = Sub<"timer", TimerDeps<M>>
 ### `Transitions`
 
 ```ts
-type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
+type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd = never> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
 ```
 
 <a id="Transport"></a>
@@ -3413,6 +3453,7 @@ Recommended for:
 
 - [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
 - [Step once and read a refusal as data](../README.md#refusal-as-data)
+- [Recheck edits on delivery](../README.md#preview)
 
 Complete example:
 

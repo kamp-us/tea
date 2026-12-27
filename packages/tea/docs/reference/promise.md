@@ -231,7 +231,7 @@ function recover<
 
 Recommended for:
 
-- [A run on a log store is refused because an operation does not say what a restart may do](../README.md#recovery)
+- [A log store refuses a run: an operation does not say what a restart may do](../README.md#recovery)
 
 <a id="RecoveryAnswer"></a>
 

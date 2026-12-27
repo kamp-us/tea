@@ -37,12 +37,12 @@ export const rules: readonly Rule[] = [
   },
   {
     id: "late-answers",
-    when: "One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers",
+    when: "One current request: replies arrive out of order and an old answer overwrites newer state; ignore late answers",
     use: "defineMachine, Identity",
     from: "@kampus/tea",
     page: "docs/how-to/ignore-a-late-answer.md",
     instead:
-      "comparing a request id in every update cell; give defineMachine an identity: { ofState, ofMsg }. It names one current request, not one per field",
+      "comparing request ids in every cell; give defineMachine an identity: { ofState, ofMsg }, one per machine, not per field",
     example: { steps: 4 },
   },
   {
@@ -51,8 +51,7 @@ export const rules: readonly Rule[] = [
     use: "applyCell",
     from: "@kampus/tea",
     page: "docs/how-to/ignore-a-late-answer.md#3-step-the-machine-in-your-own-host",
-    instead:
-      "a custom filter; applyCell drops the Msgs the machine's identity drops",
+    instead: "a custom filter; applyCell drops what the identity drops",
     example: { steps: 4 },
   },
   {
@@ -80,11 +79,11 @@ export const rules: readonly Rule[] = [
     use: "FencedJournal, eventSourcedStore",
     from: "@kampus/tea/persistence",
     page: "docs/reference/persistence.md#eventSourcedStore",
-    instead: "unchecked appends; supply a FencedJournal and { fenced: true }",
+    instead: "unchecked appends; use a FencedJournal and { fenced: true }",
   },
   {
     id: "check-a-journal",
-    when: "Check whether your storage driver preserves order and atomic batches",
+    when: "Check that your storage driver keeps order and atomic batches",
     use: "journalConformance",
     from: "@kampus/tea/testing/pbt",
     page: "docs/reference/persistence.md#check-a-host-written-journal",
@@ -97,16 +96,16 @@ export const rules: readonly Rule[] = [
     from: "@kampus/tea",
     page: "docs/how-to/make-durable.md#6-hand-long-work-to-an-external-owner",
     instead:
-      "awaiting the whole job; hand off durably, return owed(), then dispatch(msg, { answerTo }) on a later call (logged store only)",
+      "awaiting the whole job; hand off durably, return owed(), then dispatch(msg, { answerTo }) later (logged store only)",
   },
   {
     id: "recovery",
-    when: "A run on a log store is refused because an operation does not say what a restart may do",
+    when: "A log store refuses a run: an operation does not say what a restart may do",
     use: "recover",
     from: "@kampus/tea/promise",
     page: "docs/how-to/make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work",
     instead:
-      "repeat everywhere; choose repeat, receipt, query or hold by what the receiver does with a second request (an agent: recovery on tool(), modelRecovery on defineAgent)",
+      "repeat everywhere; choose repeat, receipt, query or hold by what the receiver does with a second request (agents: recovery on tool(), modelRecovery on defineAgent)",
   },
   {
     id: "pending-work",
@@ -123,16 +122,16 @@ export const rules: readonly Rule[] = [
     from: "@kampus/tea",
     page: "docs/how-to/make-durable.md#5-end-each-call-and-return-the-next-alarm",
     instead:
-      "folding all history, whose Msgs today's update may refuse; logState(machine, store) starts at the newest checkpoint",
+      "folding the whole log; logState(machine, store) starts at the newest checkpoint",
   },
   {
     id: "restart",
-    when: "Restart a Node process and see what its run still owes before anything runs again",
+    when: "Restart a Node process and see what its run owes before it acts",
     use: "fileJournal",
     from: "@kampus/tea/node",
     page: "docs/how-to/restart-a-node-run.md",
     instead:
-      "a snapshot plus your own pending list; run eventSourcedStore(fileJournal(dir), schemas), never the journal itself. logState and logLedger only read; run acts. One owner at a time: { fenced: true } guards only log writes, so fence or deduplicate outside actions too",
+      "your own pending list; run eventSourcedStore(fileJournal(dir), schemas), never the journal itself. logState and logLedger only read; run acts. One owner at a time: { fenced: true } guards only log writes, so fence or dedupe outside actions too",
     example: { steps: 3 },
   },
   {
@@ -152,7 +151,7 @@ export const rules: readonly Rule[] = [
     from: "@kampus/tea",
     page: "docs/how-to/run-on-the-promise-engine.md",
     instead:
-      "hand-written outcome Msgs; declare input and ok schemas and err tags. Plain Cmd and Sub handlers may share one reply decoder instead",
+      "hand-written outcome Msgs; declare input and ok schemas and err tags. Plain Cmds and Subs may share a reply decoder",
   },
   {
     id: "saved-state-shape",
@@ -169,8 +168,7 @@ export const rules: readonly Rule[] = [
     use: "eventSourcedStore",
     from: "@kampus/tea/persistence",
     page: "docs/how-to/migrate-a-saved-state.md#5-read-a-logged-run-whose-shape-changed",
-    instead:
-      "rewriting the log; upgrade old records in the state, message and command schemas",
+    instead: "rewriting the log; upgrade old records in the store's schemas",
   },
   {
     id: "accepted-now",
@@ -182,7 +180,7 @@ export const rules: readonly Rule[] = [
   },
   {
     id: "accepted-in-a-phase",
-    when: "Inspect which Msgs a named phase accepts, with no State in hand",
+    when: "Check which Msgs a named phase accepts, with no State in hand",
     use: "acceptsOf",
     from: "@kampus/tea",
     page: "docs/reference/tea.md#acceptsOf",
@@ -221,13 +219,29 @@ export const rules: readonly Rule[] = [
     example: "examples/recommended/step-a-machine.ts",
   },
   {
+    id: "lost-draft",
+    when: "Find which Msg lost data",
+    use: "recorder, replayTrace",
+    from: "@kampus/tea/persistence",
+    page: "docs/how-to/find-a-lost-draft.md",
+    example: { steps: 4 },
+  },
+  {
+    id: "preview",
+    when: "Recheck edits on delivery",
+    use: "acceptedTypes, tryApplyCell",
+    from: "@kampus/tea",
+    page: "docs/how-to/preview-an-edit.md",
+    example: { steps: 4 },
+  },
+  {
     id: "agent-progress",
     when: "Show an agent run's progress in a UI while it runs",
     use: "defineAgent",
     from: "@kampus/tea/agent",
     page: "docs/how-to/show-a-run-in-progress.md",
     instead:
-      "driving the kernel loop; pass agent.run(input, { onEvent }). It reports this process's steps, each turn once it settles: no tokens, and no steps settled before a resume",
+      "driving the kernel loop; pass agent.run(input, { onEvent }). It reports this process's steps, each turn once it settles: no tokens, no steps from before a resume",
     example: "examples/recommended/agent-progress.ts",
   },
   {
@@ -237,7 +251,7 @@ export const rules: readonly Rule[] = [
     from: "@kampus/tea/otel",
     page: "docs/how-to/trace-an-agent-run-in-langfuse.md",
     instead:
-      "hand-written spans; pass agent.run(input, { onEvent: spans.onEvent }) and call spans.end() in a finally: a throw leaves spans open",
+      "hand-written spans; pass agent.run(input, { onEvent: spans.onEvent }) and call spans.end() in a finally",
     example: "examples/recommended/agent-trace.ts",
   },
   {
@@ -247,7 +261,7 @@ export const rules: readonly Rule[] = [
     from: "@kampus/tea/jev",
     page: "docs/how-to/ask-jev-a-typed-question.md",
     instead:
-      "parsing free text; call ask.attempt in update, list ask.run in cmds and return ask.decode(cmd.input, reply) from its handler. A call has no deadline: time out a slow request there and return ask.rejected(cause)",
+      "parsing free text; call ask.attempt in update, list ask.run in cmds and return ask.decode(cmd.input, reply) from its handler. It has no deadline: time out there and return ask.rejected(cause)",
     example: "examples/recommended/jev-question.ts",
   },
 ] satisfies readonly Rule[];
