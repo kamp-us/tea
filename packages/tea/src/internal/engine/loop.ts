@@ -88,7 +88,10 @@ import { integer } from "../persistence/durable-log/codec";
 import type { OwedEffect } from "../persistence/durable-log/durable-effects";
 import { messageId, replayApplied } from "../persistence/durable-log/format";
 import type { AnswerDecision } from "../persistence/durable-log/operations";
-import { refusalMessage } from "../persistence/durable-log/refusals";
+import {
+  MessageRefusedError,
+  refusalMessage,
+} from "../persistence/durable-log/refusals";
 import { deepEqual } from "../persistence/trace-replay";
 import { type InstalledStateRead, installedState } from "./installed-state";
 import {
@@ -99,7 +102,12 @@ import {
   UnresolvedDeliveryNotice,
 } from "./recovery";
 import { restore } from "./restore";
-import { handlerFailed, keptAnswer, storeSession } from "./store-session";
+import {
+  handlerFailed,
+  handlerOwed,
+  keptAnswer,
+  storeSession,
+} from "./store-session";
 import type { SubAdmission } from "./sub-gate";
 
 // === The extension points ===
@@ -195,6 +203,8 @@ export interface Extension<S, M, C> {
   readonly logged?: {
     readonly keep: (cmd: C) => C;
     readonly restore: (cmd: C, state: S) => C | null;
+    /** What a receiver's record of this Cmd settles as; throws on one that is none. */
+    readonly recorded: (cmd: C, record: unknown) => unknown;
   };
   readonly update?: (next: Step<S, M, C>) => Step<S, M, C>;
   readonly interpret?: (next: InterpretStep<C, M>) => InterpretStep<C, M>;
@@ -348,6 +358,8 @@ export interface DriveWatch {
    * to the sink under the phase it had. A later call finds nothing held.
    */
   release(take: boolean): { readonly error: unknown } | undefined;
+  /** An operation this run left owed, when there is one: why nothing is coming. */
+  owed(): UnresolvedDeliveryNotice | undefined;
   /** A failure the drive did not reject with, and can no longer hold: to the sink. */
   late(error: unknown): void;
 }
@@ -626,8 +638,6 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     ordinal: number;
     readonly detached: Promise<unknown>[];
     readonly admissions: Promise<unknown>[];
-    /** The receiver's own first outcome, in place of the handler's return. */
-    readonly receipt: { readonly answer: unknown } | undefined;
   }
   let invocation: Invocation | undefined;
   let refused = false;
@@ -1033,6 +1043,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         for (const { error, phase } of held) report(error, phase);
         return taken;
       },
+      owed: () => standing.values().next().value,
       late: reportUndelivered,
     };
   }
@@ -1088,8 +1099,6 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   // for a miswired consumer.
   function callHandler(cmd: C, dispatch: HandlerDispatch<M>): Promise<unknown> {
     const { _tag: type } = cmd as { _tag: string };
-    if (invocation?.receipt !== undefined)
-      return Promise.resolve(invocation.receipt.answer);
     const handler = config.handlerFor(type);
     if (handler === undefined) {
       if (session && invocation) invocation.failed = true;
@@ -1108,6 +1117,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         (await logged.admitted(answerPartId(own.id, part)))?.msg,
       [handlerFailed]: () => {
         own.failed = true;
+      },
+      [handlerOwed]: () => {
+        own.owed = true;
       },
       [detachWork]: (work: Promise<unknown>) => {
         const tracked = work.catch((error) => {
@@ -1169,9 +1181,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   async function runDeliveries(
     owed: readonly { readonly id: DeliveryId; readonly effect: C | null }[],
     recoveredState?: S,
-    // Set for work an earlier activation may have sent; `receipt` when the receiver
-    // answered for it, so its handler is not called.
-    again?: { readonly receipt?: { readonly answer: unknown } },
+    // Work an earlier activation may have sent.
+    again = false,
   ): Promise<void> {
     for (const { id, effect } of owed) {
       if (gate === "abandoned" || session?.poisoned() || storeClosed) return;
@@ -1190,7 +1201,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           throw error;
         }
         // On a wake, the def's restore found that the State no longer asks for this Cmd.
-        await session.write((store) => store.confirmEffect(id));
+        await confirm(id);
         continue;
       }
       const recovery = recoveryOf(effect);
@@ -1202,7 +1213,6 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         ordinal: 0,
         detached: [],
         admissions: [],
-        receipt: again?.receipt,
       };
       // A caller-chosen `part` names the answer's id; without one the id
       // follows send order, and a returned single Msg is answer 0.
@@ -1234,8 +1244,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         turn.folded.catch(reportUndelivered);
         return turn.admitted;
       };
-      // An answer the receiver already gave starts nothing, so no start is reported.
-      if (recoveredState !== undefined && own.receipt === undefined) {
+      if (recoveredState !== undefined) {
         for (const ext of extensions)
           ext.recoveredDelivery?.(effect, recoveredState);
         if (!canCompleteDelivery()) return;
@@ -1261,11 +1270,23 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           await Promise.all(own.detached);
           own.closed = true;
           await Promise.all(own.admissions);
-          if (!own.failed && !own.owed && canCompleteDelivery())
-            await session?.write((store) => store.confirmEffect(id));
+          if (own.failed || !canCompleteDelivery()) return;
+          if (!own.owed) return confirm(id);
+          // The handler said so itself, so it is kept for a drive to end on, not reported.
+          standing.set(
+            id,
+            notice(
+              { id, effect },
+              recovery.key,
+              "its handler returned owed(), so its outcome is not known",
+              recovery.choice?._tag === "hold"
+                ? recovery.choice.check
+                : `dispatch its answer with { answerTo: ${id} } once it is known`,
+            ),
+          );
         })();
         detachInFlight(
-          again === undefined
+          !again
             ? completion
             : completion.finally(() => {
                 if (own.failed)
@@ -1306,24 +1327,102 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     return { choice, key };
   }
 
-  /** Say that an operation is still owed, by its key and what would settle it. */
-  function unresolved(
+  // The operations this run knows are owed and is not working on. A drive that finds
+  // nothing live ends on the first one.
+  const standing = new Map<DeliveryId, UnresolvedDeliveryNotice>();
+
+  async function confirm(id: DeliveryId): Promise<void> {
+    await session?.write((store) => store.confirmEffect(id));
+    standing.delete(id);
+  }
+
+  function notice(
     delivery: { readonly id: DeliveryId; readonly effect: C },
     key: string | undefined,
     why: string,
     nextCheck: string,
     cause?: unknown,
-  ): void {
-    report(
-      new UnresolvedDeliveryNotice(
-        (delivery.effect as { _tag: string })._tag,
-        delivery.id,
+  ): UnresolvedDeliveryNotice {
+    return new UnresolvedDeliveryNotice(
+      (delivery.effect as { _tag: string })._tag,
+      delivery.id,
+      key,
+      why,
+      nextCheck,
+      cause === undefined ? undefined : { cause },
+    );
+  }
+
+  /** Say that an operation is still owed, by its key and what would settle it. */
+  function unresolved(...facts: Parameters<typeof notice>): void {
+    const said = notice(...facts);
+    standing.set(facts[0].id, said);
+    report(said, "interpret");
+  }
+
+  const ASKS_AGAIN = "the next restart asks the receiver again";
+
+  /**
+   * Settle a delivery with the outcome the receiver recorded for it, without calling
+   * the handler. The record crosses the Cmd's own contract and the log's own message
+   * schema, each once. One that either refuses, or that contradicts an answer this
+   * log already keeps for the delivery, proves nothing and leaves it owed.
+   */
+  async function settleRecorded(
+    delivery: { readonly id: DeliveryId; readonly effect: C },
+    key: string | undefined,
+    record: unknown,
+  ): Promise<void> {
+    const { id, effect } = delivery;
+    if (!session || !(await session.owes(id)) || !canCompleteDelivery()) return;
+    try {
+      const minted =
+        logged === undefined ? record : logged.recorded(effect, record);
+      const single = !Array.isArray(minted);
+      for (const [i, msg] of followUps<M>(minted).entries()) {
+        if (typeof (msg as Partial<M> | null)?._tag !== "string")
+          throw new Error("the record is not a Msg, a list of them, or []");
+        // The ids a handler's own return gets, so a second reading meets the first.
+        const inputId = messageId("answer", id, single ? 0 : i + 1);
+        const kept = await session.admitted(inputId);
+        if (kept !== null && !sameAnswer(kept.msg, msg, minted !== record))
+          throw new Error("the log already keeps another answer for it");
+        const turn = admitLogged(msg, "loop", inputId, undefined, true);
+        turn.folded.catch((error) => {
+          if (!(error instanceof MessageRefusedError)) reportUndelivered(error);
+        });
+        await turn.admitted;
+      }
+    } catch (error) {
+      if (session.poisoned()) throw error;
+      unresolved(
+        delivery,
         key,
-        why,
-        nextCheck,
-        cause === undefined ? undefined : { cause },
-      ),
-      "interpret",
+        `the receiver's record could not be used: ${error instanceof Error ? error.message : String(error)}`,
+        ASKS_AGAIN,
+        error,
+      );
+      return;
+    }
+    if (canCompleteDelivery()) await confirm(id);
+  }
+
+  /**
+   * Whether a record says what the log already keeps. The log keeps what its schema
+   * parsed, so a field the schema dropped is no difference. `clocked`: tea minted the
+   * Msg, so its `at` is when it was read; in a hand-written Msg `at` is the answer's.
+   */
+  function sameAnswer(kept: unknown, read: unknown, clocked: boolean): boolean {
+    const covers = (a: unknown, b: unknown): boolean =>
+      typeof a === "object" && a !== null && typeof b === "object" && b !== null
+        ? Array.isArray(a) === Array.isArray(b) &&
+          Object.entries(a).every(([field, value]) =>
+            covers(value, (b as Record<string, unknown>)[field]),
+          )
+        : Object.is(a, b);
+    return covers(
+      clocked ? { ...(kept as object), at: 0 } : kept,
+      clocked ? { ...(read as object), at: 0 } : read,
     );
   }
 
@@ -1403,37 +1502,30 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       return undefined;
     }
     if (choice?._tag !== "query")
-      return () => runDeliveries([{ id, effect }], at, {});
+      return () => runDeliveries([{ id, effect }], at, true);
     detachInFlight(
       askReceiver(choice, effect).then((answer) => {
         if (answer._tag === "unknown") {
-          unresolved(
-            { id, effect },
-            key,
-            answer.why,
-            "the next restart asks the receiver again",
-            answer.cause,
-          );
+          unresolved({ id, effect }, key, answer.why, ASKS_AGAIN, answer.cause);
           return;
         }
         // Back on the one queue, against the State of that moment: a cancel that
         // folded while the question was out is what `restore` reads there.
         const turn = tail.then(async () => {
           if (gate !== "open") {
-            unresolved(
-              { id, effect },
-              key,
-              STOPPED,
-              "the next restart asks the receiver again",
-            );
+            unresolved({ id, effect }, key, STOPPED, ASKS_AGAIN);
             return;
           }
           const now = state as S;
-          await runDeliveries(
-            restored([offered], now),
-            now,
-            answer._tag === "settled" ? { receipt: answer } : {},
-          );
+          const [current] = restored([offered], now);
+          if (current === undefined) return;
+          if (answer._tag === "settled" && current.effect !== null)
+            await settleRecorded(
+              { id, effect: current.effect },
+              key,
+              answer.answer,
+            );
+          else await runDeliveries([current], now, true);
         });
         tail = turn.catch((error) => reportHandlerFailure(error, "interpret"));
         return tail;
@@ -1579,6 +1671,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     origin: "caller" | "loop",
     inputId: string,
     answerTo?: DeliveryId,
+    // A record read back from a receiver: a store that refuses it goes on.
+    refusable = false,
   ) {
     const existing = turns.get(inputId);
     if (existing && answerTo === undefined) return existing;
@@ -1586,14 +1680,16 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       throw new Error("Durable admission requires a logged store");
     const at = Date.now();
     const append = () =>
-      session.write((store) =>
-        store.appendMessage({
-          _tag: "message",
-          id: inputId,
-          at,
-          msg,
-          ...(answerTo === undefined ? {} : { answerTo }),
-        }),
+      session.write(
+        (store) =>
+          store.appendMessage({
+            _tag: "message",
+            id: inputId,
+            at,
+            msg,
+            ...(answerTo === undefined ? {} : { answerTo }),
+          }),
+        refusable,
       );
     const prepareAnswer = async (id: DeliveryId) => {
       const parsed = integer(id, 1);
@@ -1634,7 +1730,9 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       previous === undefined ? prepare() : previous.then(prepare, prepare),
     );
     lastAdmission = appended;
-    const admitted = appended.then(() => {});
+    const admitted = appended.then(() => {
+      if (answerTo !== undefined) standing.delete(answerTo);
+    });
     // Reserve the turn synchronously; append acknowledgement never waits for a fold.
     const folded = enqueueStep(msg, origin, async () => {
       const ack = await appended;

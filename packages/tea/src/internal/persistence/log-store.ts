@@ -61,6 +61,7 @@ import {
 import {
   isRefusal,
   type LogRefusal,
+  MessageRefusedError,
   type Result,
   refusalMessage,
 } from "./durable-log/refusals";
@@ -545,6 +546,11 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
         });
       return reply;
     };
+    const requireFrame = <T>(result: Result<T>): T => {
+      if (result._tag !== "ok" && input._tag === "append_message")
+        throw new MessageRefusedError(refusalMessage(result));
+      return requireValue(result);
+    };
     let writeStarted = false;
     try {
       let newest = checkpointAt;
@@ -557,7 +563,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
           newest = seq;
           stamped = storedAnchor(write.checkpoint.anchor);
         }
-        return requireValue(
+        return requireFrame(
           encodeFrame(
             write.record,
             seq,

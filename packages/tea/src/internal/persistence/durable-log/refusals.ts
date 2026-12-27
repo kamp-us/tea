@@ -56,3 +56,11 @@ export function refusalMessage(refusal: LogRefusal): string {
   const table = messages satisfies Record<LogRefusal["_tag"], string>;
   return table[refusal._tag];
 }
+
+/**
+ * A message the store's schemas refuse, thrown before anything is written. The log
+ * is as it was, so a caller that can do without the message may go on.
+ */
+export class MessageRefusedError extends Error {
+  override readonly name = "MessageRefusedError";
+}

@@ -608,6 +608,13 @@ export interface CmdContract {
     ) => C | null;
   };
   /**
+   * What a receiver's own record of an earlier send settles as: the same mint as
+   * {@link settle}, but a record that breaks the contract or fails the `ok` schema
+   * throws. A handler that returned one did reply, so it settles
+   * `malformed_result`; a record nobody can read says nothing about the send.
+   */
+  readonly recorded: CmdEdge;
+  /**
    * The dispatch half of the ban. A `Cmd.define`d handler may dispatch other
    * Msgs (progress, say), and may dispatch a `<name>_ok` / `<name>_err` that
    * `settle` minted — a detached handler settling through `cmdEdgeOf(ctx)`
@@ -632,6 +639,20 @@ export function cmdContractOver(
   assertDistinctCmdNames(list);
   const byType = new Map(list.map((def) => [def.cmdType, def]));
   const minted = new WeakSet<object>();
+  const settle: CmdEdge = (cmd, returned) => {
+    const def = byType.get(cmd._tag);
+    if (def === undefined) return returned;
+    if (returned === undefined || returned === null) return undefined;
+    if (!isOutcome(returned)) {
+      throw new OutcomeContractError(
+        def.cmdType,
+        describeReturn(def, returned),
+      );
+    }
+    const msg = mint(def, cmd, returned, clock());
+    minted.add(msg);
+    return msg;
+  };
   return {
     answer: (cmd, raw) => {
       if (typeof raw !== "object" || raw === null)
@@ -679,18 +700,17 @@ export function cmdContractOver(
           : (hook.restore(kept, state) as typeof kept | null);
       },
     },
-    settle: (cmd, returned) => {
-      const def = byType.get(cmd._tag);
-      if (def === undefined) return returned;
-      if (returned === undefined || returned === null) return undefined;
-      if (!isOutcome(returned)) {
-        throw new OutcomeContractError(
-          def.cmdType,
-          describeReturn(def, returned),
+    settle,
+    recorded: (cmd, record) => {
+      const msg = settle(cmd, record);
+      const error = (
+        msg as { readonly error?: Partial<MalformedResult> } | undefined
+      )?.error;
+      if (byType.has(cmd._tag) && error?._tag === "malformed_result")
+        throw new Error(
+          `the record does not fit the "${cmd._tag}" Cmd's ok schema`,
+          { cause: error.issues },
         );
-      }
-      const msg = mint(def, cmd, returned, clock());
-      minted.add(msg);
       return msg;
     },
     checkDispatch: (cmd, msg) => {

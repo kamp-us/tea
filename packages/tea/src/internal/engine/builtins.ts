@@ -156,6 +156,7 @@ export function cmdDefinitions<S, M extends { _tag: string }, C>(
       checkDispatch: check,
       answer,
       logged,
+      recorded,
     } = cmdContractOver(defs, clock);
     const defined = new Set(defs.map((d) => d.cmdType));
     return {
@@ -164,6 +165,7 @@ export function cmdDefinitions<S, M extends { _tag: string }, C>(
         keep: (cmd) => logged.keep(cmd as { _tag: string }) as C,
         restore: (cmd, state) =>
           logged.restore(cmd as { _tag: string }, state) as C | null,
+        recorded: (cmd, record) => recorded(cmd as { _tag: string }, record),
       },
       interpret: (next) => async (cmd, dispatch, failed) => {
         const type = (cmd as { _tag: string })._tag;

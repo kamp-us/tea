@@ -593,7 +593,10 @@ export async function driveToDone<
       const stalled = !settles(parked) && isStalled(runtime);
       const cause = watch?.release(stalled);
       if (stalled) {
-        throw cause === undefined ? new DriveStalledError(parked) : cause.error;
+        // An operation left owed is why nothing is coming, and says what to check.
+        throw cause === undefined
+          ? (watch?.owed() ?? new DriveStalledError(parked))
+          : cause.error;
       }
       return terminal;
     });

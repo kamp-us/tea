@@ -25,9 +25,12 @@ import {
 
 /**
  * Where `recover` keeps the declaration on the cell. Enumerable, so a wrapper
- * that changes nothing about the effect can carry it with `Object.assign`.
+ * that changes nothing about the effect can carry it with `Object.assign`. A
+ * shared symbol, so a cell one installed copy of tea declared is read by another.
  */
-export const recoveryChoice: unique symbol = Symbol("tea.recoveryChoice");
+export const recoveryChoice: unique symbol = Symbol.for(
+  "@kampus/tea/recovery",
+) as never;
 
 /**
  * An interpret cell that says how operation `Op` recovers. A cell gets it from
@@ -226,22 +229,36 @@ export function declareRecovery(handler: unknown, choice: unknown): unknown {
   });
 }
 
-/** The choice on this cell, or `undefined` for a cell that declares none. */
+/**
+ * Put `from`'s declaration on `cell`, for a wrapper of tea's own that changes
+ * nothing about what a second send does. A cell that declares none stays bare.
+ */
+export function carryRecovery<F>(cell: F, from: unknown): F {
+  const choice = choiceOf(from);
+  return choice === undefined
+    ? cell
+    : (Object.assign(cell as object, { [recoveryChoice]: choice }) as F);
+}
+
+/**
+ * The choice on this cell, or `undefined` for a cell that declares none. Throws on
+ * one that is not a choice: the property can be written without `recover`.
+ */
 export function choiceOf<Ask>(
   cell: unknown,
 ): RecoveryChoice<never, Ask> | undefined {
-  return typeof cell === "function"
-    ? (cell as { [recoveryChoice]?: RecoveryChoice<never, Ask> })[
-        recoveryChoice
-      ]
-    : undefined;
+  if (typeof cell !== "function") return undefined;
+  const choice = (cell as { [recoveryChoice]?: unknown })[recoveryChoice];
+  if (choice === undefined) return undefined;
+  assertChoice(choice);
+  return choice as RecoveryChoice<never, Ask>;
 }
 
 /**
  * Refuse a run on a log store whose cells do not all declare a choice. Each
  * engine's `run` calls it before the loop starts, so nothing is loaded.
  *
- * It asks about every cell it can see: the table's own keys, and the machine's
+ * It asks about every cell it can see: the table's own names, enumerable or not, and the machine's
  * `Cmd.define`d names, which a get-only proxy answers for. A hand-written Cmd
  * behind a proxy that lists no keys is invisible here; the loop refuses that one
  * when it is about to run it.
@@ -253,7 +270,7 @@ export function refuseUndeclaredRecovery<S>(
 ): void {
   if (store === undefined || !isLoggedStore(store)) return;
   const names = new Set([
-    ...Object.keys(table),
+    ...Object.getOwnPropertyNames(table),
     ...defs.map((def) => def.cmdType),
   ]);
   const undeclared = [...names].filter(

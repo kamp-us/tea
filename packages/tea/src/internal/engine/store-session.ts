@@ -3,6 +3,7 @@ import type { DeliveryId } from "../../pure/core";
 import type { LoggedStore, Store } from "../../runtime-types";
 import { isLoggedStore, StoreRefusedError } from "../../runtime-types";
 import { viewOf } from "../persistence/durable-log/format";
+import { MessageRefusedError } from "../persistence/durable-log/refusals";
 
 /** A failed durable mutation, carried to the engine edge with its original cause. */
 export class LogWriteFailure {
@@ -45,13 +46,18 @@ export function storeSession<S, M, C>(
         () => tail.then(() => view.pending(inputId)),
         "durable log could not be read",
       ),
-    write<T>(use: (store: LoggedStore<S, M, C>) => Promise<T>): Promise<T> {
+    /** `refusable`: a {@link MessageRefusedError} is the caller's, not the session's end. */
+    write<T>(
+      use: (store: LoggedStore<S, M, C>) => Promise<T>,
+      refusable = false,
+    ): Promise<T> {
       const next = tail.then(async () => {
         if (failed) throw failed;
         if (!open()) throw new Error("Durable store session is closed");
         try {
           return await use(logged);
         } catch (cause) {
+          if (refusable && cause instanceof MessageRefusedError) throw cause;
           failed = new LogWriteFailure(cause);
           throw failed;
         }
@@ -65,6 +71,19 @@ export function storeSession<S, M, C>(
 
 /** Invocation-local failure signal used by engine adapters for interrupted work. */
 export const handlerFailed: unique symbol = Symbol("tea.handlerFailed");
+
+/** Invocation-local signal of a cell whose detached work ended in `owed()`. */
+export const handlerOwed: unique symbol = Symbol("tea.handlerOwed");
+
+/** End this invocation as `owed()` does, for work its cell did not return. */
+export function oweHandler(ctx: unknown): void {
+  const owe =
+    typeof ctx === "object" && ctx !== null
+      ? (ctx as { [handlerOwed]?: () => void })[handlerOwed]
+      : undefined;
+  if (owe === undefined) throw new Error("Owed requires a logged invocation");
+  owe();
+}
 
 /** Mark an interrupted handler without turning it into successful void. */
 export function failHandler(ctx: unknown): void {

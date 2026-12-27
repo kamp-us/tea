@@ -121,6 +121,48 @@ describe("a missing declaration is refused at start", () => {
     ).toThrow(/"post", "other" do not say/);
   });
 
+  it("a cell its table does not enumerate is found too", () => {
+    const { journal, calls } = counted();
+    const post = vi.fn();
+    expect(() =>
+      jsRun(plain, {
+        store: plainStore(journal),
+        interpret: Object.defineProperty({}, "post", { value: post }),
+      }),
+    ).toThrow(/"post" does not say/);
+    expect([calls(), post.mock.calls.length]).toEqual([0, 0]);
+  });
+
+  it("a cell declared with another installed copy of tea is read by this one", async () => {
+    vi.resetModules();
+    const other = await import("../promise");
+    expect(other.recover).not.toBe(promise.recover);
+    const service = new BuildService();
+    const live = await jsRun(deskMachine(), {
+      store: deskStore(memoryJournal()),
+      interpret: {
+        start_build: other.recover(
+          async (cmd: StartBuild) => service.start(buildKey(cmd), cmd),
+          { _tag: "receipt", key: buildKey },
+        ),
+      },
+    }).ready;
+    await live.dispatch({ _tag: "ask", request: "A", commit: "C" });
+    expect(service.writes).toEqual(["A/C"]);
+    await live.stop();
+  });
+
+  it("a declaration written by hand is held to the same shape", () => {
+    const cell = Object.assign(async () => {}, {
+      [Symbol.for("@kampus/tea/recovery")]: { _tag: "receipt" },
+    });
+    const { journal, calls } = counted();
+    expect(() =>
+      jsRun(plain, { store: plainStore(journal), interpret: { post: cell } }),
+    ).toThrow(/needs `key`, a function/);
+    expect(calls()).toBe(0);
+  });
+
   it("a wrapper loses the declaration, and carries it with Object.assign when it changes nothing", async () => {
     const service = new BuildService();
     const cell = promise.recover(
