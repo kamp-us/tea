@@ -13,7 +13,8 @@ Choose the storage seam your database already supports:
   An object that ran on the removed `doEventSourcedStore` has its run moved once
   with `convertDoLog`: see [step 7](#7-move-a-durable-object-off-the-old-log).
   Steps [5](#5-end-each-call-and-return-the-next-alarm) and
-  [6](#6-hand-long-work-to-an-external-owner) show the logged path across calls.
+  [6](#6-hand-long-work-to-an-external-owner) show the logged path across calls, and
+  step [8](#8-retire-a-save-the-log-already-answers) recovers a write cut off around its reply.
 - **It only keeps the latest State:** give `run` a persistent `Store`. This
   saves the Model before running commands and loads it on the next boot, with
   no event log. Keep pending work in the Model so a resume handler can
@@ -21,7 +22,8 @@ Choose the storage seam your database already supports:
 
 The machine saved here is the download from
 [Build and replay your first machine](../tutorial/build-your-first-machine.md).
-The blocks on this page are one file, in order, and this is its top:
+The blocks in steps 1–7 are one file, in order, and this is its top
+(step 8 is a file of its own):
 
 ```ts
 import { defineMachine } from "@kampus/tea";
@@ -438,3 +440,196 @@ A conversion cut off part way leaves the old cells, and the next call carries on
 from the last step written. The old cells are deleted once every step is in the
 new log. A log holding a marker the old store wrote in place of an oversized
 step answers `refused` and is left as it is: that step's Msg is gone.
+
+## 8. Retire a save the log already answers
+
+A process can die between a remote write and the log's record that the write is
+finished. On the next wake the delivery is still owed, so by default its handler
+runs again, even when the log already holds the reply. A `Cmd.define`d def can stop
+that repeat with `loggedCmd.restore`: it answers `null` when the State shows that
+this request was answered.
+
+This notebook saves a note through a remote service. The block is a file of its own:
+
+```ts
+import { Cmd, defineMachine } from "@kampus/tea";
+import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
+import { run } from "@kampus/tea/promise";
+import { z } from "zod";
+
+// One entry per request, kept after its answer: this is what a wake reads to
+// tell a completed save from an uncertain one.
+const request = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("saving"), text: z.string() }),
+  z.object({
+    status: z.literal("saved"),
+    text: z.string(),
+    note: z.number(),
+  }),
+  z.object({
+    status: z.literal("failed"),
+    text: z.string(),
+    reason: z.string(),
+  }),
+]);
+const notebookState = z.object({ requests: z.record(z.string(), request) });
+export type NotebookState = z.infer<typeof notebookState>;
+
+const saveInput = z.object({ requestId: z.string(), text: z.string() });
+export const save = Cmd.define("save", {
+  input: saveInput,
+  ok: z.object({ note: z.number() }),
+  err: ["rejected"],
+  loggedCmd: {
+    keep: (cmd) => cmd, // The log writes the whole Cmd.
+    restore: (cmd, state) => {
+      const { requests } = state as NotebookState;
+      const status = requests[cmd.requestId]?.status;
+      // Retire only this request's completed work. With no answer in the
+      // State, the write may or may not have happened: hand the Cmd out again.
+      return status === "saved" || status === "failed" ? null : cmd;
+    },
+  },
+});
+export type SaveCmd = ReturnType<typeof save>;
+
+const saveRequested = z.object({
+  _tag: z.literal("save_requested"),
+  ...saveInput.shape,
+});
+
+export const notebook = defineMachine({
+  types: {
+    model: {} as NotebookState,
+    msg: {} as z.infer<typeof saveRequested>,
+  },
+  cmds: [save],
+  init: (loaded) => [loaded ?? { requests: {} }, []],
+  update: {
+    save_requested: (s, { requestId, text }) =>
+      s.requests[requestId] === undefined
+        ? [
+            {
+              requests: {
+                ...s.requests,
+                [requestId]: { status: "saving", text },
+              },
+            },
+            [save({ requestId, text })],
+          ]
+        : [s, []], // A repeated request reads the entry it already has.
+    save_ok: (s, { cmd: { requestId, text }, value }) => [
+      {
+        requests: {
+          ...s.requests,
+          [requestId]: { status: "saved", text, note: value.note },
+        },
+      },
+      [],
+    ],
+    save_err: (s, { cmd: { requestId, text }, error }) => [
+      {
+        requests: {
+          ...s.requests,
+          [requestId]: { status: "failed", text, reason: error._tag },
+        },
+      },
+      [],
+    ],
+  },
+});
+
+const saveCommand = z.object({ _tag: z.literal("save"), ...saveInput.shape });
+const notebookMessage = z.discriminatedUnion("_tag", [
+  saveRequested,
+  z.object({
+    _tag: z.literal("save_ok"),
+    cmd: saveCommand,
+    value: z.object({ note: z.number() }),
+    at: z.number(),
+  }),
+  z.object({
+    _tag: z.literal("save_err"),
+    cmd: saveCommand,
+    error: z.discriminatedUnion("_tag", [
+      z.object({ _tag: z.literal("rejected") }),
+      z.object({
+        _tag: z.literal("malformed_result"),
+        issues: z.array(z.object({ path: z.string(), message: z.string() })),
+      }),
+    ]),
+    at: z.number(),
+  }),
+]);
+
+export const notebookStore = (journal: Journal, snapshotEvery = 100) =>
+  eventSourcedStore(journal, {
+    state: notebookState,
+    message: notebookMessage,
+    command: saveCommand,
+    snapshotEvery,
+  });
+
+/** `saveOnce` answers a repeated `requestId` with the note it already made. */
+export const openNotebook = (
+  journal: Journal,
+  saveOnce: (requestId: string, text: string) => Promise<number>,
+) =>
+  run(notebook, {
+    store: notebookStore(journal),
+    interpret: {
+      save: async (cmd, { ok }) =>
+        ok({ note: await saveOnce(cmd.requestId, cmd.text) }),
+    },
+  }).ready;
+```
+
+`openNotebook` boots on any `Journal`. Send
+`{ _tag: "save_requested", requestId: "milk-1", text: "milk" }` and the State
+records the note the service made. The Effect engine runs the same `notebook` and
+`notebookStore`; its `save` handler succeeds with `{ note }`.
+
+A wake does this, in order:
+
+1. It reads the newest checkpoint and runs the messages applied since through `update`.
+2. It applies every message that was admitted and not yet applied, a waiting reply included.
+3. It calls `restore` for each delivery still owed, with the State that steps 1 and 2 made.
+4. For `null` it confirms the delivery without calling the handler. For a Cmd it calls
+   the handler, with the delivery id the Cmd had before.
+
+So what happens to `save("milk")` depends on how far its reply got:
+
+| The process died | On the wake |
+| --- | --- |
+| before the reply was admitted | `restore` returns the Cmd, and the handler runs again with the same delivery id |
+| after admission, before the reply was applied | the reply is applied first, then `restore` returns `null` |
+| after the reply was applied, before the delivery was confirmed | the State already holds the reply, and `restore` returns `null` |
+
+**Keep the answer under its request id.** `restore` sees only the Cmd and the State, so
+the State has to say which request was answered. Two requests can carry the same text: a
+"last save succeeded" flag, or a match on `"milk"`, would let one request's answer retire
+the other's save, and that note would never be written. Keep the entry after the answer,
+at least until the delivery is confirmed. Without it, `restore` hands the Cmd out again.
+The entry also lets a repeated `save_requested` find its note without a new Cmd.
+
+**A missing answer does not mean the write failed.** The service may have stored the note
+just before the process died, and the log cannot tell that from a write that never
+arrived. `null` prevents a repeat only when the reply is in the log. In every other case
+the write may be repeated, so make the repeat safe at the receiver:
+
+- Send a key the receiver stores in the same transaction as the write, and have it answer a
+  repeated key with the first result. Here the key is `requestId`: `milk-1` gets note 7
+  every time, and a new request with the same text gets note 8. A delivery id survives a
+  wake, but it is unique only within one log.
+- If the receiver cannot do that, look the request up there before writing again. If it
+  cannot be looked up either, do not repeat the write automatically: leave it for someone to
+  reconcile.
+
+An idempotent receiver also hides a wrong `restore`: the note count stays right while the
+handler runs once too often. When you test a wake, count the handler calls as well as the
+notes.
+
+`loggedCmd` is marked `@experimental`: its shape may change in a later release. It is read
+only by a store with a durable log; a run on a snapshot `Store` never calls `restore`.
+[The tests for this page's example](https://github.com/kamp-us/tea/blob/main/packages/tea/src/effect/save-restart.test.ts)
+interrupt it at each point above on both engines.

@@ -1,0 +1,130 @@
+import { Cmd, defineMachine } from "@kampus/tea";
+import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
+import { run } from "@kampus/tea/promise";
+import { z } from "zod";
+
+// One entry per request, kept after its answer: this is what a wake reads to
+// tell a completed save from an uncertain one.
+const request = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("saving"), text: z.string() }),
+  z.object({
+    status: z.literal("saved"),
+    text: z.string(),
+    note: z.number(),
+  }),
+  z.object({
+    status: z.literal("failed"),
+    text: z.string(),
+    reason: z.string(),
+  }),
+]);
+const notebookState = z.object({ requests: z.record(z.string(), request) });
+export type NotebookState = z.infer<typeof notebookState>;
+
+const saveInput = z.object({ requestId: z.string(), text: z.string() });
+export const save = Cmd.define("save", {
+  input: saveInput,
+  ok: z.object({ note: z.number() }),
+  err: ["rejected"],
+  loggedCmd: {
+    keep: (cmd) => cmd, // The log writes the whole Cmd.
+    restore: (cmd, state) => {
+      const { requests } = state as NotebookState;
+      const status = requests[cmd.requestId]?.status;
+      // Retire only this request's completed work. With no answer in the
+      // State, the write may or may not have happened: hand the Cmd out again.
+      return status === "saved" || status === "failed" ? null : cmd;
+    },
+  },
+});
+export type SaveCmd = ReturnType<typeof save>;
+
+const saveRequested = z.object({
+  _tag: z.literal("save_requested"),
+  ...saveInput.shape,
+});
+
+export const notebook = defineMachine({
+  types: {
+    model: {} as NotebookState,
+    msg: {} as z.infer<typeof saveRequested>,
+  },
+  cmds: [save],
+  init: (loaded) => [loaded ?? { requests: {} }, []],
+  update: {
+    save_requested: (s, { requestId, text }) =>
+      s.requests[requestId] === undefined
+        ? [
+            {
+              requests: {
+                ...s.requests,
+                [requestId]: { status: "saving", text },
+              },
+            },
+            [save({ requestId, text })],
+          ]
+        : [s, []], // A repeated request reads the entry it already has.
+    save_ok: (s, { cmd: { requestId, text }, value }) => [
+      {
+        requests: {
+          ...s.requests,
+          [requestId]: { status: "saved", text, note: value.note },
+        },
+      },
+      [],
+    ],
+    save_err: (s, { cmd: { requestId, text }, error }) => [
+      {
+        requests: {
+          ...s.requests,
+          [requestId]: { status: "failed", text, reason: error._tag },
+        },
+      },
+      [],
+    ],
+  },
+});
+
+const saveCommand = z.object({ _tag: z.literal("save"), ...saveInput.shape });
+const notebookMessage = z.discriminatedUnion("_tag", [
+  saveRequested,
+  z.object({
+    _tag: z.literal("save_ok"),
+    cmd: saveCommand,
+    value: z.object({ note: z.number() }),
+    at: z.number(),
+  }),
+  z.object({
+    _tag: z.literal("save_err"),
+    cmd: saveCommand,
+    error: z.discriminatedUnion("_tag", [
+      z.object({ _tag: z.literal("rejected") }),
+      z.object({
+        _tag: z.literal("malformed_result"),
+        issues: z.array(z.object({ path: z.string(), message: z.string() })),
+      }),
+    ]),
+    at: z.number(),
+  }),
+]);
+
+export const notebookStore = (journal: Journal, snapshotEvery = 100) =>
+  eventSourcedStore(journal, {
+    state: notebookState,
+    message: notebookMessage,
+    command: saveCommand,
+    snapshotEvery,
+  });
+
+/** `saveOnce` answers a repeated `requestId` with the note it already made. */
+export const openNotebook = (
+  journal: Journal,
+  saveOnce: (requestId: string, text: string) => Promise<number>,
+) =>
+  run(notebook, {
+    store: notebookStore(journal),
+    interpret: {
+      save: async (cmd, { ok }) =>
+        ok({ note: await saveOnce(cmd.requestId, cmd.text) }),
+    },
+  }).ready;

@@ -442,6 +442,7 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
         "guard",
         "convert",
       ),
+      { file: "examples/save-note.ts" },
     ],
     only: true,
   },
