@@ -1644,7 +1644,8 @@ type TableRest<
 // The machine for a definition whose `init` may return the State alone: a copy
 // whose `init` always returns `[State, Cmd[]]`, so every reader gets the tuple.
 // The definition is left as its author wrote it, because its type still says what
-// its own `init` returns. The copy keeps every property as it was declared.
+// its own `init` returns. The copy keeps every property as it was declared, and a
+// getter still runs on the definition, the only object that has its private fields.
 const pairedInits = new WeakSet<object>();
 function withPairedInit<S, C, Ctx, T extends object>(
   definition: T & { init: (loaded: S | null, ctx: Ctx) => Start<S, C> },
@@ -1666,10 +1667,12 @@ function withPairedInit<S, C, Ctx, T extends object>(
       "_tag" in start;
     return alone ? [start, []] : start;
   }
-  const machine: T = Object.create(Object.getPrototypeOf(definition), {
+  const members: Record<PropertyKey, PropertyDescriptor> = {
     ...Object.getOwnPropertyDescriptors(definition),
+    ...gettersOn(definition),
     init: {
-      value: paired,
+      // A spread machine brings an `init` that already returns the pair.
+      value: pairedInits.has(init) ? init : paired,
       enumerable: Object.prototype.propertyIsEnumerable.call(
         definition,
         "init",
@@ -1677,9 +1680,37 @@ function withPairedInit<S, C, Ctx, T extends object>(
       writable: true,
       configurable: true,
     },
-  });
+  };
+  const machine: T = Object.create(Object.getPrototypeOf(definition), members);
   pairedInits.add(paired);
   return machine;
+}
+
+// The getters and setters of `definition`, its own and its class's, each still
+// reading and writing `definition`.
+function gettersOn(
+  definition: object,
+): Record<PropertyKey, PropertyDescriptor> {
+  const found: Record<PropertyKey, PropertyDescriptor> = {};
+  for (
+    let from = definition;
+    from !== null && from !== Object.prototype;
+    from = Object.getPrototypeOf(from)
+  ) {
+    for (const key of Reflect.ownKeys(from)) {
+      const declared = Object.getOwnPropertyDescriptor(from, key);
+      if (!declared || "value" in declared || Object.hasOwn(found, key))
+        continue;
+      if (from !== definition && Object.hasOwn(definition, key)) continue;
+      found[key] = {
+        get: declared.get?.bind(definition),
+        set: declared.set?.bind(definition),
+        enumerable: from === definition && declared.enumerable === true,
+        configurable: true,
+      };
+    }
+  }
+  return found;
 }
 
 // `types` + `cmds` — `C` and the settled half of `M` derive from the defs.
@@ -1872,10 +1903,12 @@ export function defineMachine<
   // the same rule at `run` and `drive`.
   assertDistinctCmdNames(m.cmds ?? []);
   const form = m.__form ?? detectUpdateForm(m.update as object);
-  // Pair a State returned alone ONCE, here. `init` is not called, a machine that
-  // was already paired is not copied again, and a flat machine never is.
-  const machine =
-    form === "transitions" && !pairedInits.has(m.init) ? withPairedInit(m) : m;
+  // Pair a State returned alone ONCE, here, without calling `init`. A machine this
+  // function made is tagged and paired, and is returned as it is. A copy spread
+  // from one is paired but not tagged: that is a new definition. A flat machine is
+  // never copied.
+  const made = m.__form !== undefined && pairedInits.has(m.init);
+  const machine = form === "transitions" && !made ? withPairedInit(m) : m;
   // Tag the update form ONCE, here at the typed construction boundary, so no
   // downstream reader re-derives it structurally. Non-enumerable so it does not
   // serialize, show up in `Object.keys`, or collide with a Msg._tag key.
