@@ -51,12 +51,19 @@ describe(
       expect(acceptedTypes(untyped, "closed")).toEqual([]);
     });
 
+    // The State is long and unnamed on purpose: a diagnostic that printed it would
+    // be cut off before the guidance.
     it("puts the compile error on the phase name and names acceptsOf", () => {
       const call = 'acceptedTypes(doc, "closed")';
       const text = `import { acceptedTypes, type Cmd, type Machine, type Sub } from "@kampus/tea";
-type Doc = { readonly _tag: "open" } | { readonly _tag: "closed" };
 type Msg = { readonly _tag: "idle" } | { readonly _tag: "reopen" };
-declare const doc: Machine<Doc, Msg, Cmd<never>, Sub<never>, unknown>;
+declare const doc: Machine<
+  | { readonly _tag: "draft"; readonly title: string; readonly body: string }
+  | { readonly _tag: "review"; readonly reviewer: string; readonly since: number }
+  | { readonly _tag: "approved"; readonly by: string; readonly at: number }
+  | { readonly _tag: "published"; readonly url: string; readonly at: number }
+  | { readonly _tag: "closed"; readonly by: string; readonly reason: string },
+  Msg, Cmd<never>, Sub<never>, unknown>;
 export const answer = ${call};
 `;
       const dir = join(cacheDir("tea-accepted-types-diagnostics"), "doc");

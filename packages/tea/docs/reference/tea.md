@@ -240,10 +240,12 @@ function absurd(x: never): never
 function acceptedTypes<
   S,
   T extends InspectedTable = InspectedTable,
-  Init = unknown,
+  State = unknown,
 >(
-  machine: T & (InspectedTable | { init?: Init }),
-  state: StateArg<S, T, Init>,
+  machine: T & (InspectedTable | {
+    init?: (...args: never) => readonly [State, unknown];
+  }),
+  state: StateArg<S, T, State>,
 ): readonly string[]
 ```
 

@@ -1200,34 +1200,39 @@ type InspectedTable = { update: object; __form?: UpdateForm };
 
 /** The State a typed machine declares, and `unknown` for a bare table. */
 type DeclaredState<T> = T extends {
-  init: (...args: never) => readonly [infer State, ...(readonly unknown[])];
+  init: (...args: never) => readonly [infer State, unknown];
 }
   ? State
   : unknown;
 
-// `S` as the caller gave it, or the refusal. Three things hold it together:
+// `S` as the caller gave it, or the refusal. Two things hold it together:
 //
 //   - It is the WHOLE parameter type. Beside other union members, TypeScript
 //     infers `S` from one member of a union argument and refuses the rest.
-//   - `Init` is `unknown` for a table with no `init`, even where the table is a
-//     caller's own type parameter, so a generic inspection helper resolves here.
 //   - Where a caller's `S` cannot be resolved, TypeScript asks for a value that
-//     fits every branch, so the refusal admits what is certainly not a name.
+//     fits every branch, so the refusal admits what is certainly not a name. It
+//     does not admit `State`: that would print in the diagnostic, and a State of
+//     a few phases is long enough for TypeScript to cut the guidance off. The
+//     cost is a `Q extends S` over a generic `S`, which has to be written
+//     `acceptedTypes<S>(machine, q)`.
 //
-// The machine parameter reads the table twice: as `T`, which keeps the State of
-// each member of a union of machines, and for `Init`. The `InspectedTable`
-// beside `Init` accepts any `init` at all, so reading it refuses no machine.
+// The machine parameter reads the table twice. `State` comes from what `init`
+// returns: it is known even where the machine is a caller's own type parameter,
+// and `unknown` for a table with no `init`. `T` keeps the State of each member
+// of a union of machines, which one inferred `State` cannot. The
+// `InspectedTable` beside `init` accepts any `init` at all, so reading it
+// refuses no machine.
 //
 // A written type argument is believed: `acceptedTypes<string>(machine, name)`
-// infers no `Init`, so nothing is checked beyond `S`.
+// infers no `State`, so nothing is checked beyond `S`.
 //
 // The refusal has no alias, because its key IS the diagnostic: a named type
 // would print as its name.
-type StateArg<S, T, Init> = [unknown] extends [Init]
+type StateArg<S, T, State> = [unknown] extends [State]
   ? S
   : [Extract<S, string>] extends [never]
     ? S
-    : [S] extends [DeclaredState<T> | null | undefined]
+    : [S] extends [State | null | undefined]
       ? S
       : [DeclaredState<T>] extends [{ readonly _tag: string }]
         ?
@@ -1252,14 +1257,19 @@ type StateArg<S, T, Init> = [unknown] extends [Init]
  * name here is a compile error for a typed machine with a tagged State. For
  * every Msg type the machine handles across all of its phases, call
  * `msgKeysOf(machine)`.
+ *
+ * Only an inferred argument is checked that way. A type argument you write is
+ * believed: `acceptedTypes<string>(machine, "closed")` compiles, and answers
+ * `[]` for a transitions machine.
  */
 export function acceptedTypes<
   S,
   T extends InspectedTable = InspectedTable,
-  Init = unknown,
+  State = unknown,
 >(
-  machine: T & (InspectedTable | { init?: Init }),
-  state: StateArg<S, T, Init>,
+  machine: T &
+    (InspectedTable | { init?: (...args: never) => readonly [State, unknown] }),
+  state: StateArg<S, T, State>,
 ): readonly string[] {
   if (state === undefined || state === null) return [];
   return cellKeysOf(cellsFor(machine, state).cells);

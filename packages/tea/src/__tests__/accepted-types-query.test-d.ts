@@ -266,3 +266,49 @@ const stringQuery: (machine: { update: object }, state: string) => unknown =
   acceptedTypes;
 void stringQuery;
 stampedTable(doc, state);
+
+// ── 10. a machine or an argument LINKED to the State by a constraint ────────
+
+export function linkedMachine<S, M extends Plain<S>>(m: M, s: S): void {
+  acceptedTypes(m, s);
+  acceptedTypes(m, k);
+  acceptedTypes<S>(m, s);
+}
+export function linkedState<S, Q extends S>(m: Plain<S>, q: Q): void {
+  // @ts-expect-error — a `Q extends S` over a generic `S` is not resolved…
+  acceptedTypes(m, q);
+  // …so the State is written out.
+  acceptedTypes<S>(m, q);
+}
+export function linkedBoth<S, M extends Plain<S>, Q extends S>(
+  m: M,
+  q: Q,
+  loaded: Q | null,
+): void {
+  // @ts-expect-error — the same `Q`, over a generic machine.
+  acceptedTypes(m, q);
+  acceptedTypes<S>(m, q);
+  acceptedTypes<S | null>(m, loaded);
+}
+export function linkedTagged<
+  S extends { _tag: string },
+  M extends Plain<S>,
+  Q extends S,
+>(m: M, s: S, q: Q): void {
+  acceptedTypes(m, s);
+  acceptedTypes(m, q);
+}
+export function docMember<Q extends Doc>(q: Q): void {
+  acceptedTypes(doc, q);
+}
+declare const docMachine: Plain<Doc>;
+linkedMachine(docMachine, state);
+linkedState(docMachine, state);
+
+// ── 11. an inline table may carry other keys, but it must have `update` ─────
+
+acceptedTypes({ update: {}, note: "inline" }, k);
+// @ts-expect-error — `update` is what the answer is read from.
+acceptedTypes({ note: "inline" }, k);
+// @ts-expect-error — a known key keeps its type.
+acceptedTypes({ update: {}, __form: "table" }, k);
