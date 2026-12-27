@@ -15,7 +15,7 @@ import {
   logUpdates,
 } from "../../index";
 import { memoryJournal } from "../../mem";
-import { eventSourcedStore } from "../../persistence/index";
+import { eventSourcedStore, type LogGuard } from "../../persistence/index";
 import { run } from "../../promise";
 import type { Journal } from "../journal";
 import { durableWindow } from "./durable-log/format";
@@ -359,5 +359,168 @@ describe("logSteps: the same steps, read from a window of the journal", () => {
     await expect(collected(logSteps(machine(true), plain))).rejects.toThrow(
       "eventSourcedStore",
     );
+  });
+});
+
+/**
+ * The user's job: keep reading a trace after a release changed what a State may be. The full
+ * fold skips a checkpoint whose State today's schema rejects and replays across it (ADR 0049),
+ * so `logSteps` must give the same steps, and still refuse a log that is damaged.
+ */
+describe("logSteps: a checkpoint whose State the schema no longer accepts", () => {
+  type Counted = { readonly n: number; readonly version: string };
+  const counting = (versionAt: (n: number) => string) =>
+    defineMachine({
+      types: {
+        model: {} as Counted,
+        msg: {} as { readonly _tag: "increment" },
+      },
+      init: (loaded) => [loaded ?? { n: 0, version: "new" }, []],
+      update: {
+        increment: (s) => [{ n: s.n + 1, version: versionAt(s.n + 1) }, []],
+      },
+    });
+  const today = counting(() => "new");
+  const anyVersion = z.object({ n: z.number(), version: z.string() });
+  const newOnly = z.object({ n: z.number(), version: z.literal("new") });
+  const open = (
+    journal: Journal,
+    state: z.ZodType<Counted> = newOnly,
+    guard?: LogGuard,
+  ) =>
+    eventSourcedStore(journal, {
+      state,
+      message: z.object({ _tag: z.literal("increment") }),
+      command: z.never(),
+      snapshotEvery: 100,
+      ...(guard === undefined ? {} : { guard }),
+    });
+  /** 400 steps, whose checkpoint at step 200 holds the version only the older release wrote. */
+  const older = async () => {
+    const journal = memoryJournal();
+    const rt = await run(
+      counting((n) => (n === 200 ? "old" : "new")),
+      { store: open(journal, anyVersion) },
+    ).ready;
+    for (let n = 0; n < 400; n++) await rt.dispatch({ _tag: "increment" });
+    await rt.stop();
+    return journal;
+  };
+  /** Frame 401 is the commit of step 200, which carries the checkpoint. */
+  const damaged = (
+    inner: Journal,
+    damage: (frame: Record<string, unknown>) => unknown,
+  ): Journal => ({
+    ...inner,
+    read: async (...args) => {
+      const result = await inner.read(...args);
+      return result._tag !== "read"
+        ? result
+        : {
+            ...result,
+            entries: result.entries.map(({ seq, record }) => ({
+              seq,
+              record:
+                seq === 401
+                  ? JSON.stringify(damage(JSON.parse(record)))
+                  : record,
+            })),
+          };
+    },
+  });
+  const bare = (
+    steps: readonly { readonly messageBytes: number; readonly bytes: number }[],
+  ) => steps.map(({ messageBytes: _message, bytes: _bytes, ...step }) => step);
+  const ranges = [
+    { fromSeq: 190, toSeq: 210 },
+    { fromSeq: 205, toSeq: 225 },
+    { fromSeq: 200, toSeq: 200 },
+    { fromSeq: 201, toSeq: 201 },
+    { fromSeq: 301, toSeq: 321 },
+    { fromSeq: 1, toSeq: 400 },
+  ];
+
+  it.each(
+    ranges,
+  )("gives $fromSeq to $toSeq as the full fold does", async (range) => {
+    const { journal, seen } = metered(await older());
+    const store = open(journal);
+    const whole = await store.readLog();
+    expect(logUpdates(today, whole).map(({ state }) => state)).toEqual(
+      Array.from({ length: 400 }, (_, i) => ({ n: i + 1, version: "new" })),
+    );
+    seen.reads = 0;
+    seen.entries = 0;
+    const steps = await collected(logSteps(today, store, range));
+    expect(steps).toHaveLength(range.toSeq - range.fromSeq + 1);
+    expect(bare(steps)).toEqual(logUpdates(today, whole, range));
+    // Never more than a page of four frames at once, wherever the read had to start.
+    expect(seen.entries).toBeLessThanOrEqual(4 * seen.reads);
+    // From step 100's checkpoint at the earliest, never from the birth.
+    if (range.fromSeq === 205) expect(seen.entries).toBeLessThan(270);
+  });
+
+  it("starts at the birth when no checkpoint can be used", async () => {
+    const noCheckpoint = newOnly.refine(({ n }) => n === 0);
+    const store = open(await older(), noCheckpoint);
+    const range = { fromSeq: 205, toSeq: 225 };
+    expect(bare(await collected(logSteps(today, store, range)))).toEqual(
+      logUpdates(today, await store.readLog(), range),
+    );
+  });
+
+  it.each([
+    [
+      "checkpoint metadata",
+      (f: object) => ({ ...f, snapshot: { protocol: 9 } }),
+    ],
+    ["record", (f: object) => ({ ...f, record: { _tag: "applied" } })],
+    ["position", (f: object) => ({ ...f, seq: 7 })],
+  ])("still refuses a damaged %s, as the full read does", async (_name, damage) => {
+    const store = open(damaged(await older(), damage));
+    await expect(store.readLog()).rejects.toThrow();
+    for (const range of ranges.slice(0, 2))
+      await expect(collected(logSteps(today, store, range))).rejects.toThrow(
+        "frame 401",
+      );
+  });
+
+  it("reports a journal that cannot be read there, and does not start earlier instead", async () => {
+    const inner = await older();
+    const store = open({
+      ...inner,
+      read: async (stream, after, limit) =>
+        after === 400
+          ? {
+              _tag: "journal_io",
+              operation: "read",
+              message: "the disk is away",
+              uncertain: false,
+            }
+          : inner.read(stream, after, limit),
+    });
+    await expect(
+      collected(logSteps(today, store, { fromSeq: 205, toSeq: 225 })),
+    ).rejects.toThrow("the disk is away");
+  });
+
+  it("asks the guard for every step on both sides of it", async () => {
+    const { journal, seen } = metered(await older());
+    const lost = new Error("lease refused");
+    let held = true;
+    const store = open(journal, newOnly, (operation) => {
+      if (!held) throw lost;
+      return operation();
+    });
+    for (let last = 197; last <= 206; last++) {
+      const steps = logSteps(today, store, { fromSeq: 197, toSeq: 210 });
+      for (let seq = 197; seq <= last; seq++)
+        expect((await steps.next()).value?.seq).toBe(seq);
+      held = false;
+      seen.reads = 0;
+      await expect(steps.next()).rejects.toBe(lost);
+      expect(seen.reads).toBe(0);
+      held = true;
+    }
   });
 });

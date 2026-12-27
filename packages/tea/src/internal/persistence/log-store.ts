@@ -74,9 +74,12 @@ type Recovery = "anchored" | "full";
 /**
  * A host's own function around each operation of an `eventSourcedStore`: check a lease, open
  * a transaction, retry. It is called once per operation, whether the store answers from memory
- * (`Cmd.answers(ctx).kept`), reads the journal (`logState`, `readLog`), writes, or repeats a
- * save the log already keeps. Call `operation` and return its result.
+ * (`Cmd.answers(ctx).kept`), reads the journal (`logState`, `logOwed`, `logStepCount`,
+ * `logBirth`, `readLog`), writes, or repeats a save the log already keeps. Call `operation` and
+ * return its result.
  *
+ * - `logSteps` is many operations: one finds its start, one reads each page, and one that reads
+ *   nothing comes before each step already in memory. None is held while a step is in use.
  * - What it throws reaches the caller as thrown, or as the `cause` of the engine's error. A
  *   throw before `operation` is called does no storage work.
  * - `operation` may be called again after it fails, to retry a write whose reply was lost.

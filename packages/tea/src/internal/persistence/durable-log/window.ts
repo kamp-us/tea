@@ -6,6 +6,7 @@ import type {
 } from "../../../runtime-types";
 import type { Journal, JournalRead } from "../../journal";
 import {
+  type CheckpointMetadata,
   checkpointState,
   decodeAnchor,
   decodeFrame,
@@ -26,12 +27,12 @@ export type WindowRow<S, M, C> = {
   readonly bytes: number;
   /** UTF-8 bytes of the message frame this row admits or settles; 0 for any other row. */
   readonly messageBytes: number;
-  /** The State a checkpoint on this frame holds, decoded. */
+  /** The State a checkpoint on this frame holds, decoded; `null` when the schema rejects it. */
   readonly checkpoint: { readonly through: number; readonly state: S } | null;
 };
 
 /**
- * Rows from the newest checkpoint that starts at or before a step, in journal order.
+ * Rows from the newest usable checkpoint that starts at or before a step, in journal order.
  * `applied` steps came before the first row; `pending` messages were admitted before it
  * and are settled by it or by a row after it.
  */
@@ -56,7 +57,7 @@ function appliedBefore(anchor: unknown): number | undefined {
 
 /** What a store reads of its journal without reading the log. */
 export type LogWindow<S, M, C> = {
-  /** Rows from the newest checkpoint that begins at or before a step; `null` for an empty log. */
+  /** Rows from the newest usable checkpoint at or before a step; `null` for an empty log. */
   readonly steps: (fromStep: number) => Promise<StepWindow<S, M, C> | null>;
   /** The log's first frame, read alone; `null` when the log has no birth. */
   readonly birth: () => Promise<{
@@ -104,17 +105,33 @@ export function logWindowOf<S, M, C>(
     if (record !== undefined) links.set(seq, link);
     return link;
   };
+  /** As the full fold has it, a State the schema rejects is no State point (ADR 0049). */
+  const statePoint = (snapshot: CheckpointMetadata | null) => {
+    if (snapshot === null) return null;
+    const held = checkpointState(snapshot.rawState, options.state);
+    return held._tag === "decoded"
+      ? { through: snapshot.through, state: held.state }
+      : null;
+  };
+  /** Whether a fold can start at this frame. Damage is refused by the rows, which cross it. */
+  const startsFold = (record: string): boolean => {
+    const frame = decodeFrame(record, options);
+    return (
+      frame._tag === "ok" &&
+      frame.value.snapshot._tag === "ok" &&
+      statePoint(frame.value.snapshot.value) !== null
+    );
+  };
   const checkpointBefore = async (head: number, fromStep: number) => {
     let at = (await linkAt(head)).pointer;
     while (at !== undefined) {
       const { applied } = await linkAt(at);
       if (applied !== undefined && applied < fromStep) {
         const record = await frameAt(at);
-        const anchor = decodeAnchor(
-          record === undefined ? undefined : frameAnchor(record),
-          options,
-        );
-        if (anchor._tag === "ok") return { seq: at, anchor: anchor.value };
+        if (record !== undefined && startsFold(record)) {
+          const anchor = decodeAnchor(frameAnchor(record), options);
+          if (anchor._tag === "ok") return { seq: at, anchor: anchor.value };
+        }
       }
       const earlier: number | undefined =
         at > 1 ? (await linkAt(at - 1)).pointer : undefined;
@@ -144,25 +161,17 @@ export function logWindowOf<S, M, C>(
         messageBytes = admitted.get(record.sourceId) ?? 0;
         admitted.delete(record.sourceId);
       }
-      const snapshot =
-        frame.value.snapshot._tag === "ok" ? frame.value.snapshot.value : null;
-      const held =
-        snapshot === null
-          ? null
-          : checkpointState(snapshot.rawState, options.state);
-      if (held !== null && held._tag !== "decoded")
+      const snapshot = frame.value.snapshot;
+      if (snapshot._tag !== "ok")
         throw new Error(
-          `The log's checkpoint at frame ${entry.seq} cannot be read`,
+          `The log's checkpoint at frame ${entry.seq} cannot be read: ${refusalMessage(snapshot)}`,
         );
       yield {
         seq: entry.seq,
         record,
         bytes,
         messageBytes,
-        checkpoint:
-          snapshot === null || held === null || held._tag !== "decoded"
-            ? null
-            : { through: snapshot.through, state: held.state },
+        checkpoint: statePoint(snapshot.value),
       };
     }
   }

@@ -379,9 +379,12 @@ the run asked for then, not what `update` would ask for now).
 
 `readLog()` holds the whole log, so it does not suit a log that has grown past what the
 process can hold. `logSteps(machine, store, { fromSeq, toSeq })` gives the same rows one at a
-time from the store's journal. It starts at the newest checkpoint at or before `fromSeq`,
-reads a few frames at a time and stops after `toSeq`, so it holds the State it is folding and
-a page of frames whatever the log's length. Each row also carries `messageBytes` and `bytes`,
+time from the store's journal. It starts at the newest checkpoint at or before `fromSeq` whose
+State your schema accepts, else at the birth, and stops after `toSeq`. Over a journal with
+`ranged: true`, as tea's own are, it holds the State it is folding, a page of four frames and
+the messages admitted and not yet applied. Any other journal answers each page with the whole
+rest of the log. The store also keeps two numbers for each frame it read to find a checkpoint,
+for as long as you keep the store. Each row also carries `messageBytes` and `bytes`,
 the UTF-8 bytes the journal holds for the step's message and for the step (its message and the
 commit that applied it). `logStepCount(store)` says how many steps the log has applied, from
 the newest checkpoint on, and `logBirth(store)` gives the State the log was born with, the
@@ -440,7 +443,7 @@ Use the [executable handler recipe](https://github.com/kamp-us/tea/blob/main/pac
 4. In the call that receives the worker's reply, use that Cmd's `ok(cmd, value, at)`
    or `err(cmd, declaredError, at)` builder. Dispatch the built Msg with
    `{ answerTo: id }`. Do not combine `answerTo` with a caller `id`.
-5. Await dispatch and `stop()`, read the surviving ledger, and close the journal.
+5. Await dispatch and `stop()`, read `logOwed(store)` again, and close the journal.
    The answer's admission also confirms the delivery in one write. A wake after
    admission replays an unfinished answer and never re-hands that Cmd.
 

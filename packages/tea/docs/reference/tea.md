@@ -132,7 +132,7 @@ import { … } from "@kampus/tea";
 | [`logState`](#logState) | Function | stable | The State a stored run stands for now, read in one call without waking it. |
 | [`LogStep`](#LogStep) | Type | stable | An atomic birth or source transition request. |
 | [`logStepCount`](#logStepCount) | Function | experimental | How many steps the store's log has applied, read from its newest checkpoint on. |
-| [`logSteps`](#logSteps) | Function | experimental | The steps `logUpdates` would give from `fromSeq` to `toSeq`, one at a time, read from the store's journal without reading the log. |
+| [`logSteps`](#logSteps) | Function | experimental | The steps `logUpdates` would give from `fromSeq` to `toSeq`, one at a time, read from the store's journal a page at a time. |
 | [`logUpdates`](#logUpdates) | Function | stable | Every applied message in commit order, with the State after it and the Cmds that step started. |
 | [`Machine`](#Machine) | Type | stable | A machine as plain data: `init`, `update`, and optionally `subs`, `cmds` and `identity`. |
 | [`MachineShape`](#MachineShape) | Type | stable | What `describeMachine` returns: the Msg types a machine handles and, for a transitions machine, its states and the Msg types each one accepts. |

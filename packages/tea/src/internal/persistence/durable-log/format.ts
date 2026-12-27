@@ -351,10 +351,14 @@ export type StoredLogUpdate<S, M, C> = {
 
 /**
  * The steps `logUpdates` would give from `fromSeq` to `toSeq`, one at a time, read from the
- * store's journal without reading the log. It starts at the newest checkpoint that begins at or
- * before `fromSeq`, reads a few frames at a time and stops after `toSeq`, so a read holds the
- * State it is folding and a page of frames, whatever the log's length. A store that is not
+ * store's journal a page at a time. It starts at the newest checkpoint at or before `fromSeq`
+ * whose State the schema accepts, else at the birth, and stops after `toSeq`. A store that is not
  * `eventSourcedStore` refuses.
+ *
+ * Over a journal with `ranged: true` a read holds the State it is folding, a page of four frames
+ * and the messages admitted and not yet applied. Any other journal answers each page with the
+ * whole rest of the log. For its lifetime the store keeps two numbers for each frame it read to
+ * find a checkpoint, so that later reads need not look again.
  *
  * A guarded store asks its guard before every step it gives, one already in memory included,
  * and holds nothing between steps: other operations of the store run while a step is in use.
