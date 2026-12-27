@@ -2,7 +2,7 @@
 "@kampus/tea": minor
 ---
 
-**Breaking (runtime):** `defineMachine` returns a new object when `update` is a transitions table. It used to return the object you passed in. That object is no longer changed at all, so keep using what `defineMachine` returns: `defineMachine(spec) === spec` is now false, and a field you assign on `spec` afterwards does not reach the machine. The machine has the same prototype and the same properties, declared the same way, and only its `init` is wrapped. It is not frozen, even if `spec` is. Defining a machine again still returns that machine, and a flat `Reducer` machine is still the object you passed in.
+**Breaking (runtime):** `defineMachine` returns a new object when `update` is a transitions table. It used to return the object you passed in. That object is no longer changed at all, so keep using what `defineMachine` returns: `defineMachine(spec) === spec` is now false, and a field you assign on `spec` afterwards does not reach the machine. The machine has the same prototype and the same properties, declared the same way, and only its `init` is wrapped. It is not frozen, even if `spec` is. `init` and every getter still run on `spec`, so they can read its private fields. Any other method of a class runs on the machine: call one that reads a `#private` field on `spec`. Defining a machine again still returns that machine, and a flat `Reducer` machine is still the object you passed in.
 
 **Breaking:** beside a table typed on its own as `Transitions<State, Msg, Cmds>`, a machine's type now says what its definition uses. Its Cmds are the ones the table names, and with no `subs` it has no Sub. Running one takes no `subscribe`, and a mistyped Cmd in `init` is refused. Three calls that compiled before need a change:
 

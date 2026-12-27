@@ -342,7 +342,56 @@ describe("an init that returns the State alone", () => {
     expect(spec.reads).toBe(0);
     void m.identity;
     void m.identity;
-    expect(Reflect.get(m, "reads")).toBe(2);
+    expect(spec.reads).toBe(2);
+  });
+
+  it("reads a definition's private fields through its getters", async () => {
+    class Spec {
+      readonly #start: readonly [Doc, readonly never[]] = [
+        { _tag: "viewing", text: "" },
+        [],
+      ];
+      readonly #update = free;
+      readonly #subs = [{ _tag: "tick", deps: () => ({ ms: 1 }) }] as const;
+      get update() {
+        return this.#update;
+      }
+      get subs() {
+        return this.#subs;
+      }
+      readonly init = () => this.#start;
+    }
+    const spec = new Spec();
+    const m = defineMachine(spec);
+    expect(m.update).toBe(free);
+    expect(m.subs).toBe(spec.subs);
+    expect(m.init(null, {})).toBe(spec.init());
+    expect(Object.keys(m)).toEqual(Object.keys(spec));
+    expect(replay(m, { ctx: {}, msgs: [removed] }).state).toEqual({
+      _tag: "closed",
+    });
+    const stopped = vi.fn();
+    const running = await run(m, { subscribe: { tick: () => stopped } }).ready;
+    await running.dispatch(removed);
+    expect(running.getState()).toEqual({ _tag: "closed" });
+    await running.stop();
+    expect(stopped).toHaveBeenCalledTimes(1);
+  });
+
+  it("defines a copy spread from a machine as a definition of its own", () => {
+    const pair: readonly [Doc, readonly never[]] = [{ _tag: "closed" }, []];
+    const first = defineMachine({ init: () => pair, update: free });
+    for (const freeze of [false, true]) {
+      const copy = { ...first, update: free };
+      if (freeze) Object.freeze(copy);
+      const second = defineMachine(copy);
+      expect(second).not.toBe(copy);
+      expect(Object.getOwnPropertyNames(copy)).toEqual(["init", "update"]);
+      // The pair comes back untouched, through the one wrapper it already had.
+      expect(second.init).toBe(first.init);
+      expect(second.init(null, {})).toBe(pair);
+      expect(defineMachine(second as never)).toBe(second);
+    }
   });
 
   it("calls init on whatever object it is called on", () => {

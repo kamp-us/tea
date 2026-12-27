@@ -46,3 +46,14 @@ Effect users declare each model and message shape once and keep the existing eng
   explicitly. The core `Machine` type, `defineMachine`, engines, single
   constructor signature and inference rules stay unchanged. Work on
   `schemaMigrate` remains in [issue 872](https://github.com/kamp-us/tea/issues/872).
+- **`Machine.make` returns the machine `defineMachine` built (2026-12-27).**
+  Core `defineMachine` now returns a new object when `update` is a transitions
+  table, and leaves the definition it was given unchanged. "Core `defineMachine`
+  stays unchanged" above described this decision's own effect on core, not a
+  promise that it returns its argument. The maker therefore uses the returned
+  machine and sets `model` and `msg` on it, each still the reference supplied
+  (#897). A phased machine carries its update form, and defining it again returns
+  the same machine, as a flat one always has. The single signature, its inference
+  rules, the required command list and the absence of automatic decoding stay as
+  decided. `init` still returns `[model, commands]` here: a State returned alone
+  belongs to core's separately typed table.
