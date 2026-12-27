@@ -799,12 +799,19 @@ function defineMachine<
     readonly types: MachineTypes<S, M, C, U, Ctx>;
   },
 ): Machine<S, M, C, U, Ctx>
-function defineMachine<S, M extends { _tag: string }, C extends Cmd, Ctx>(
-  m: [S] extends [{ _tag: string }] ? Omit<NoInfer<Machine<S, M, C, Sub, Ctx>>, "init" | "update"> & {
+function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  U extends Sub,
+  Ctx,
+  _Sixth,
+>(
+  m: [S] extends [{ _tag: string }] ? Omit<Machine<NoInfer<S>, NoInfer<M>, NoInfer<C>, U, Ctx>, "init" | "update"> & {
     init: (loaded: NoInfer<S> | null, ctx: Ctx) => NoInfer<readonly [S, readonly C[]]>;
     update: Transitions<S, M, C>;
   } & { readonly types?: undefined } : never,
-): Machine<S, M, C, Sub, Ctx>
+): Machine<S, M, C, U, Ctx>
 function defineMachine<
   S,
   M extends { _tag: string },
@@ -859,10 +866,10 @@ function defineMachine<
   TM extends { _tag: string },
   TC extends Cmd,
 >(
-  m: [TS] extends [{ _tag: string }] ? Omit<NoInfer<Machine<TS, TM, TC, Sub, Ctx>>, "init" | "update"> & {
+  m: [TS] extends [{ _tag: string }] ? Omit<Machine<NoInfer<TS>, NoInfer<TM>, NoInfer<TC>, U, Ctx>, "init" | "update"> & {
     init: (loaded: NoInfer<TS> | null, ctx: Ctx) => NoInfer<readonly [TS, readonly TC[]]>;
     update: Transitions<S, M, C>;
-  } & { readonly types?: unknown } : Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
+  } & { readonly types?: undefined } : Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
 ): Machine<S, M, C, U, Ctx>
 ```
 

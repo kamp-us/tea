@@ -1530,7 +1530,7 @@ export type MachineTypes<
 //    it tries the FIRST overload and no type argument is known, and reuses it
 //    for every later overload. With nothing to say otherwise,
 //    `{ _tag: "viewing" }` is fixed there as `{ _tag: string }`. So the first
-//    overload also offers `TableContext`, which nothing can satisfy: it is read
+//    overload also offers `TableContext`, which no value can satisfy: it is read
 //    only as the contextual type of an `init` written beside a typed table, and
 //    keeps that `init`'s literals. Every other machine must keep its widening:
 //    a flat `init: () => [{ n: 0 }, []]` means `{ n: number }`.
@@ -1539,8 +1539,9 @@ export type MachineTypes<
 // 3. A failed call takes its completions from the FIRST overload, so that one
 //    stays the `types` + `cmds` form.
 //
-// The two signatures added for this take four and eight type arguments, so a
-// call that spells out `defineMachine<S, M, C, U, Ctx>` never considers them.
+// The two signatures added for this take six and eight type arguments. The
+// others take three to five, so a call that spells its arguments out never
+// considers either.
 
 /**
  * A contextual type that keeps every literal it meets, whatever its value: any
@@ -1557,13 +1558,17 @@ type KeepLiterals =
 // narrows that union as it reads the call: an `update` that names a table whose
 // cells return `SyncReturn` (the `then` below) picks the first member here; any
 // other call writes no `__form`, which drops both. The second member only makes
-// `update` a property TypeScript discriminates on. No call satisfies either:
-// `__form` is stamped by `defineMachine` and never written by hand.
+// `update` a property TypeScript discriminates on.
+//
+// Neither member is a machine, so neither may accept a call. A literal
+// discriminator does not see to that: a caller can write `__form: false`. The
+// required `cmds: never` does: no value has that type, and `any` is refused too.
 type TableContext<S> = [S] extends [{ _tag: string }]
   ? never
   :
       | {
           readonly __form: true;
+          readonly cmds: never;
           init: (
             loaded: unknown,
             ctx: unknown,
@@ -1576,16 +1581,21 @@ type TableContext<S> = [S] extends [{ _tag: string }]
             };
           };
         }
-      | { readonly __form: false; update: null };
+      | { readonly __form: false; readonly cmds: never; update: null };
 
-// A machine whose `S`, `M` and `C` come from `update` alone. `Ctx` still comes
-// from an annotated `ctx` parameter on `init`.
+// A machine whose `S`, `M` and `C` come from `update` alone. `U` and `Ctx` are
+// inferred as they are for every other form: from `subs`, from a spread machine,
+// from an annotated `ctx` parameter, or from the type the call is assigned to.
 type TableMachine<
   S extends { _tag: string },
   M extends { _tag: string },
   C extends Cmd,
+  U extends Sub,
   Ctx,
-> = Omit<NoInfer<Machine<S, M, C, Sub, Ctx>>, "init" | "update"> & {
+> = Omit<
+  Machine<NoInfer<S>, NoInfer<M>, NoInfer<C>, U, Ctx>,
+  "init" | "update"
+> & {
   init: (
     loaded: NoInfer<S> | null,
     ctx: Ctx,
@@ -1631,14 +1641,17 @@ export function defineMachine<
   S,
   M extends { _tag: string },
   C extends Cmd,
+  U extends Sub,
   Ctx,
+  // Nothing infers this one. It makes six; see the count above.
+  _Sixth,
 >(
   // Conditional as a whole, so that an `init` with a parameter is read once `S`
   // is known.
   m: [S] extends [{ _tag: string }]
-    ? TableMachine<S, M, C, Ctx> & { readonly types?: never }
+    ? TableMachine<S, M, C, U, Ctx> & { readonly types?: never }
     : never,
-): Machine<S, M, C, Sub, Ctx>;
+): Machine<S, M, C, U, Ctx>;
 
 // `cmds`-form overloads — the machine names its typed Cmd constructors
 // (`Cmd.define`) and the effect half of its shape is DERIVED (ADR 0014): `C` is
@@ -1707,7 +1720,8 @@ export function defineMachine<
     update: Reducer<S, M, C>;
   },
 ): Machine<S, M, C, U, Ctx>;
-// Error-reporting overload — it accepts nothing the ones above refused. For a
+// Error-reporting overload — it accepts nothing the ones above refused, which is
+// why it refuses `types` beside a typed table: the `types` forms check that. For a
 // typed table (`TS` inferred from it) it repeats the table form, so a wrong
 // `init` is reported at the wrong value; for anything else it repeats the
 // reducer form above. The table has type parameters of its own because `S`, `M`
@@ -1723,7 +1737,7 @@ export function defineMachine<
   TC extends Cmd,
 >(
   m: [TS] extends [{ _tag: string }]
-    ? TableMachine<TS, TM, TC, Ctx> & { readonly types?: unknown }
+    ? TableMachine<TS, TM, TC, U, Ctx> & { readonly types?: never }
     : Omit<Machine<S, M, C, U, Ctx>, "update"> & {
         update: Reducer<S, M, C>;
       },

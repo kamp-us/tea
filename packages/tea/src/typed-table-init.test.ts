@@ -202,6 +202,77 @@ describe("the forms that never needed the table", () => {
       Machine<Doc, DocMsg, Load, never, NoCtx>
     >();
   });
+
+  // `Sub` and `Ctx` do not come from the table. They are inferred from wherever
+  // the call names them, exactly as before the table form existed.
+  type Tick = Sub<"tick", { readonly ms: number }>;
+  type Db = { readonly db: string };
+  type Ticking = Machine<Doc, DocMsg, Load, Tick, Db>;
+  const init = (loaded: Doc | null): readonly [Doc, readonly Load[]] => [
+    loaded ?? { _tag: "closed" },
+    [],
+  ];
+  const initDb = (
+    loaded: Doc | null,
+    _ctx: Db,
+  ): readonly [Doc, readonly Load[]] => init(loaded);
+  const subs: NonNullable<Ticking["subs"]> = [
+    { _tag: "tick", deps: () => ({ ms: 1 }) },
+  ];
+  const ticking: Ticking = defineMachine({
+    init: initDb,
+    update: loading,
+    subs,
+  });
+
+  it("still takes its Sub from the type it is assigned to", () => {
+    const none: Machine<Doc, DocMsg, Load, never, unknown> = defineMachine({
+      init,
+      update: loading,
+    });
+    const tick: Machine<Doc, DocMsg, Load, Tick, unknown> = defineMachine({
+      init,
+      update: loading,
+    });
+    const plain: Machine<Doc, DocMsg, Load, never, unknown> = defineMachine({
+      init: () => [{ _tag: "closed" }, []],
+      update: loading,
+    });
+    for (const m of [none, tick, plain, ticking])
+      expect(m.update).toBe(loading);
+  });
+
+  it("still takes its Sub and Ctx from a spread machine", () => {
+    expectTypeOf(
+      defineMachine({ ...ticking, update: loading }),
+    ).toEqualTypeOf<Ticking>();
+    const none = defineMachine<Doc, DocMsg, Load, never, unknown>({
+      init,
+      update: loading,
+    });
+    expectTypeOf(defineMachine({ ...none, update: loading })).toEqualTypeOf<
+      Machine<Doc, DocMsg, Load, never, unknown>
+    >();
+    // A new plain `init` keeps the spread machine's Sub.
+    expectTypeOf(
+      defineMachine({
+        ...ticking,
+        init: () => [{ _tag: "closed" }, []],
+        update: loading,
+      }),
+    ).toEqualTypeOf<Machine<Doc, DocMsg, Load, Tick, unknown>>();
+  });
+
+  it("still reads four type arguments as State, Msg, Cmd and Sub", () => {
+    const four = defineMachine<Doc, DocMsg, Load, Tick>({
+      types: { model: {} as Doc, msg: {} as DocMsg },
+      init,
+      update: loading,
+    });
+    expectTypeOf(four).toEqualTypeOf<
+      Machine<Doc, DocMsg, Load, Tick, unknown>
+    >();
+  });
 });
 
 // ── what the compiler says ──────────────────────────────────────────────────
@@ -290,6 +361,53 @@ describe("a wrong init is refused at the wrong value", () => {
       [],
     );
   });
+});
+
+// The first overload's parameter has two members that exist only to give `init`
+// a context. They are types of no machine, so no call may be accepted as one,
+// however its discriminators are spelled.
+describe("the context members are not machines", () => {
+  const NULL_TABLE = "__form: false, update: null";
+  const ROWS = "__form: true, init: () => [0, []], update: {}";
+  it.each([
+    ["the null member", NULL_TABLE],
+    ["the null member, given an init", `${NULL_TABLE}, init: () => [0, []]`],
+    ["the null member, given any", `${NULL_TABLE}, cmds: any, types: any`],
+    ["the literal member", ROWS],
+    ["the literal member, given a list", `${ROWS}, cmds: []`],
+    ["the literal member, given undefined", `${ROWS}, cmds: undefined`],
+    ["the literal member, given any", `${ROWS}, cmds: any, types: any`],
+  ])("refuses %s", (_name, fields) => {
+    const found = refusals(
+      `declare const any: any;\nexport const m = defineMachine({ ${fields} });\nvoid any;`,
+    );
+    expect(found[0]?.says).toMatch(/is not assignable to type/);
+  });
+});
+
+it("refuses four type arguments without `types`, as it always has", () => {
+  const found = refusals(
+    `export const m = defineMachine<Doc, DocMsg, Load, never>({ init: () => [{ _tag: "closed" }, []], update });`,
+  );
+  expect(found[0]?.says).toMatch(/Property 'types' is missing/);
+});
+
+// The last overload exists to place an error, so it may not accept what the
+// `types` forms refused.
+it.each([
+  ["a value that is no `types`", "5"],
+  ["a wrong State", "{ model: 1, msg: any }"],
+  ["a wrong Msg", "{ model: any, msg: 1 }"],
+  ["a wrong Cmd", "{ model: any, msg: any, cmd: 5 }"],
+  [
+    "no Cmd, though the table emits one",
+    "{ model: any as Doc, msg: any as DocMsg }",
+  ],
+])("refuses `types` that hold %s, beside a typed table", (_name, types) => {
+  const found = refusals(
+    `declare const any: any;\nexport const m = defineMachine({ types: ${types}, init: () => [{ _tag: "closed" }, []], update });`,
+  );
+  expect(found[0]?.at).toMatch(/^types/);
 });
 
 describe("in an editor", () => {
