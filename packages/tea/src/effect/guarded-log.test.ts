@@ -152,6 +152,13 @@ const engines: Record<"promise" | "effect", Boot> = {
 };
 
 class LeaseLost extends Error {}
+/** What a journal answers when a write fails, `uncertain` when it may have landed. */
+const writeLost = (uncertain: boolean) => ({
+  _tag: "journal_io" as const,
+  operation: "append" as const,
+  message: "the disk is full",
+  uncertain,
+});
 /** A host rule: refuse once `owner` is not `me`, and refuse being entered twice at once. */
 function lease(me = "A") {
   const at = { owner: me, entered: 0, inside: false };
@@ -1262,30 +1269,49 @@ describe.each(
   const ask = (n: number, count = 1): In => ({ _tag: "ask", n, jobs: count });
   const cancel: In = { _tag: "cancel" };
 
-  const story = () => {
+  /**
+   * `custom` is a store without a guard or a view, as a host writes one: the engine reads the
+   * whole log to learn what is owed, and the read that fails is the journal's.
+   */
+  const story = (custom = false) => {
     const journal = memoryJournal({ fenced: true });
     const ran: (readonly [number, string | null])[] = [];
     // Refuse a read once: how many jobs have run by then, and how many reads to let by first.
     const refuse: { ran: number; skip: number }[] = [];
     let appends = 0;
     let committed = false;
+    const refusesNow = () => {
+      const next = refuse[0];
+      if (!committed || next?.ran !== ran.length) return false;
+      if (next.skip-- > 0) return false;
+      refuse.shift();
+      return true;
+    };
+    // Fail the next append that carries this kind of record: written with its reply lost, or not.
+    const lose: { kind: "applied" | "message"; uncertain: boolean }[] = [];
     const watched: FencedJournal = {
       ...journal,
-      appendFenced: (stream, records, expected) => {
+      read: async (...args) => {
+        if (custom && refusesNow()) throw new LeaseLost("nobody");
+        return journal.read(...args);
+      },
+      appendFenced: async (stream, records, expected) => {
         appends += 1;
         committed ||= records[0].includes('"_tag":"applied"');
+        const lost = lose[0];
+        if (lost && records[0].includes(`"_tag":"${lost.kind}"`)) {
+          lose.shift();
+          if (lost.uncertain)
+            await journal.appendFenced(stream, records, expected);
+          return writeLost(lost.uncertain);
+        }
         return journal.appendFenced(stream, records, expected);
       },
     };
     const guard: LogGuard = async (operation) => {
       const before = appends;
       const result = await operation();
-      const next = refuse[0];
-      if (committed && appends === before && next?.ran === ran.length) {
-        if (next.skip-- > 0) return result;
-        refuse.shift();
-        throw new LeaseLost("nobody");
-      }
+      if (appends === before && refusesNow()) throw new LeaseLost("nobody");
       return result;
     };
     const options = {
@@ -1295,17 +1321,41 @@ describe.each(
       snapshotEvery: every,
       fenced: true as const,
     };
+    /** What job 11 waits for before it answers, if anything. */
+    let held: Promise<void> | undefined;
+    const hold = (until: Promise<void>) => {
+      held = until;
+    };
+    /** The jobs whose cell saves an answer of its own, which fails. */
+    const saves = new Set<number>();
     const start = async () => {
-      const store = eventSourcedStore(watched, { ...options, guard });
-      const cell = (cmd: Job) => {
+      const store = custom
+        ? (withoutView(eventSourcedStore(watched, options)) as LoggedStore<
+            Held,
+            In | Settled<typeof job>,
+            Job
+          >)
+        : eventSourcedStore(watched, { ...options, guard });
+      const cell = async (cmd: Job, save: () => Promise<void>) => {
         ran.push([cmd.n, cmd.text]);
+        // A cell that carries on when a message append fails under its own save.
+        if (saves.has(cmd.n)) {
+          lose.push({ kind: "message", uncertain: false });
+          await save().catch(() => {});
+        }
+        if (cmd.n === 11) await held;
         return cmd.n;
       };
+      const part: In = { _tag: "edit", text: "saved" };
       if (engine === "promise") {
         const live = await runPromise(jobs, {
           store,
           onError: () => {},
-          interpret: { job: async (cmd, { ok }) => ok(cell(cmd)) },
+          disposeTimeoutMs: 20,
+          interpret: {
+            job: async (cmd, { ok }, dispatch) =>
+              ok(await cell(cmd, async () => dispatch?.(part, 1))),
+          },
         }).ready;
         return {
           dispatch: (msg: In, id: string) => live.dispatch(msg, { id }),
@@ -1318,7 +1368,16 @@ describe.each(
         runEffect(jobs, {
           store,
           onError: () => {},
-          interpret: { job: (cmd: Job) => Effect.sync(() => cell(cmd)) },
+          disposeTimeoutMs: 20,
+          interpret: {
+            job: (cmd: Job, ctx: unknown) =>
+              Effect.promise(() =>
+                cell(cmd, async () => {
+                  const answers = Cmd.answers<In>(ctx);
+                  if (answers) await Effect.runPromise(answers.save(part, 1));
+                }),
+              ),
+          },
         }).pipe(Scope.provide(scope)),
       );
       const live = await Effect.runPromise(booting.ready);
@@ -1338,7 +1397,7 @@ describe.each(
         .map(({ effect }) => effect.n);
     const refused = async (promise: Promise<unknown>) =>
       expect(rootCause(await failure(promise))).toBeInstanceOf(LeaseLost);
-    return { ran, refuse, start, owing, refused };
+    return { ran, refuse, lose, saves, hold, start, owing, refused };
   };
 
   for (const cancelled of [false, true])
@@ -1400,5 +1459,104 @@ describe.each(
     expect(ran.slice(1)).toEqual([[30, form === "whole" ? "ask 3" : "edited"]]);
     expect(await owing()).toEqual([]);
     await live.stop();
+  });
+
+  describe.each([
+    { store: "a guarded store", custom: false },
+    { store: "a custom store with no view", custom: true },
+  ])("a repeat queued before a write fails, on $store", ({ custom }) => {
+    const edit: In = { _tag: "edit", text: "edited" };
+    const lost = [
+      { reply: "never landed", uncertain: false },
+      { reply: "landed and its reply was lost", uncertain: true },
+    ];
+    for (const { reply, uncertain } of lost)
+      for (const cancelled of [true, false])
+        it(`fails with that write's error when the ${cancelled ? "cancel" : "edit"} ${reply}, and the next wake settles the work`, async () => {
+          const { ran, refuse, lose, start, owing, refused } = story(custom);
+          let live = await start();
+          refuse.push({ ran: 0, skip: 0 });
+          await refused(live.dispatch(ask(1), "one"));
+          lose.push({ kind: "applied", uncertain });
+          const ends = await Promise.allSettled([
+            live.dispatch(cancelled ? cancel : edit, "two"),
+            live.dispatch(ask(1), "one"),
+          ]);
+          for (const end of ends)
+            expect(end.status === "rejected" && rootCause(end.reason)).toEqual(
+              writeLost(uncertain),
+            );
+          expect([ran, await owing(), lose]).toEqual([[], [10], []]);
+
+          await live.stop().catch(() => {});
+          live = await start();
+          await live.idle();
+          expect(ran).toHaveLength(cancelled ? 0 : 1);
+          expect(await owing()).toEqual([]);
+          // At a checkpoint every step, "one" has left the log's repeat window by now.
+          if (every > 1) await live.dispatch(ask(1), "one");
+          expect(ran).toHaveLength(cancelled ? 0 : 1);
+          await live.stop();
+        });
+
+    for (const cancelled of [true, false])
+      it(`${cancelled ? "confirms cancelled" : "runs active"} work when nothing fails`, async () => {
+        const { ran, refuse, start, owing, refused } = story(custom);
+        const live = await start();
+        refuse.push({ ran: 0, skip: 0 });
+        await refused(live.dispatch(ask(1), "one"));
+        await Promise.all([
+          live.dispatch(cancelled ? cancel : edit, "two"),
+          live.dispatch(ask(1), "one"),
+          live.dispatch(ask(1), "one"),
+        ]);
+        expect(ran).toHaveLength(cancelled ? 0 : 1);
+        expect(await owing()).toEqual([]);
+        await live.stop();
+      });
+
+    it("fails when a write is lost partway through, before a job it still had to start", async () => {
+      const { ran, refuse, lose, saves, start, owing, refused } = story(custom);
+      let live = await start();
+      refuse.push({ ran: 0, skip: 0 });
+      await refused(live.dispatch(ask(1, 3), "one"));
+      saves.add(11);
+      const repeat = await failure(live.dispatch(ask(1, 3), "one"));
+      expect(rootCause(repeat)).toEqual(writeLost(false));
+      expect([ran.map(([n]) => n), lose]).toEqual([[10, 11], []]);
+      await live.stop().catch(() => {});
+      saves.clear();
+      live = await start();
+      await live.idle();
+      expect(ran.map(([n]) => n).filter((n) => n === 12)).toEqual([12]);
+      expect(await owing()).toEqual([]);
+      await live.stop();
+    });
+
+    for (const failed of [false, true])
+      it(`cut short by stop(), ${failed ? "fails with the write that failed before" : "ends as before when no write failed"}`, async () => {
+        const { ran, refuse, saves, hold, start, owing, refused } =
+          story(custom);
+        const live = await start();
+        refuse.push({ ran: 0, skip: 0 });
+        await refused(live.dispatch(ask(1, 3), "one"));
+        if (failed) saves.add(11);
+        let release = () => {};
+        hold(
+          new Promise((resolve) => {
+            release = resolve;
+          }),
+        );
+        const repeat = failure(live.dispatch(ask(1, 3), "one"));
+        await vi.waitFor(() => expect(ran).toHaveLength(2));
+        await live.stop().catch(() => {});
+        release();
+        expect(rootCause(await repeat)).toEqual(
+          failed ? writeLost(false) : undefined,
+        );
+        // Effect interrupts the stuck cell and drains the rest; Promise gives up on the step.
+        expect(ran).toHaveLength(!failed && engine === "effect" ? 3 : 2);
+        expect(await owing()).toContain(failed ? 12 : 11);
+      });
   });
 });

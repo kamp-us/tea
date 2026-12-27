@@ -101,8 +101,10 @@ the Cmd stays owed. The dispatch fails with your error, and later inputs go on. 
 the same `id` again once you hold the lease, and the engine runs what never started, and
 only that. It offers that work as a wake would: a Cmd whose def has a `loggedCmd` is
 restored from the State the run holds by then, and one that State no longer asks for is
-confirmed and never run. An input sent without an `id` cannot be repeated, so its Cmd waits for the next
-time the run is opened. A repeat never runs a cell that has already started, even one that
+confirmed and never run. If a write has failed by the time the repeat's turn comes, or fails
+while it still has a Cmd to start, the repeat rejects with that write's error and the rest
+stays owed for the next time the run is opened. An input sent without an `id` cannot be
+repeated, so its Cmd waits for that too. A repeat never runs a cell that has already started, even one that
 failed.
 
 `load()` and `save()` always refuse on a log store, so they are not guarded.
@@ -167,3 +169,17 @@ either wrapper.
 
 A store you write yourself has no view and always takes the slow path; it is correct, and
 costs a full read each time.
+
+Such a store must answer a repeated `appendMessage` with the position the log holds the
+message at. When it answers `appended: false`, the engine reads nothing: a message whose
+[`entry.seq`](../reference/tea.md#LogAppend) is after the last one this run consumed is still
+to be applied, and any other is a settled repeat.
+
+| The repeated message | `entry.seq` |
+| --- | --- |
+| still pending, as after an append that landed and lost its reply | the exact position of its first admission |
+| applied, and still kept by the store | the exact position of its first admission |
+| settled, and dropped from the store | `0` |
+
+`0` for a pending message, or the position of anything else, makes the engine skip a message
+it has not applied, or apply one twice.

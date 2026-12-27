@@ -1188,15 +1188,15 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     return gate !== "abandoned" && !storeClosed && !session?.poisoned();
   }
 
+  /** Hand each Cmd out in turn; `false` when the run stopped or lost its writes before the last. */
   async function runDeliveries(
     work: readonly HandedWork<C>[],
     recoveredState?: S,
     sourceId?: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     for (const [at, { owed, effect, asked }] of work.entries()) {
       const { id } = owed;
-      if (gate === "abandoned" || session?.poisoned() || storeClosed) return;
-      if (!session) return;
+      if (!session || !canCompleteDelivery()) return false;
       let owes: boolean;
       try {
         owes = await session.owes(id);
@@ -1209,7 +1209,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         throw error;
       }
       if (!owes) continue;
-      if (!canCompleteDelivery()) return;
+      if (!canCompleteDelivery()) return false;
       if (effect === null) {
         if (!asked) {
           // The step that issued this Cmd made the State it was restored from, so a State
@@ -1278,7 +1278,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       if (recoveredState !== undefined) {
         for (const ext of extensions)
           ext.recoveredDelivery?.(effect, recoveredState);
-        if (!canCompleteDelivery()) return;
+        if (!canCompleteDelivery()) return false;
       }
       invocation = own;
       try {
@@ -1307,6 +1307,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         detachInFlight(completion);
       }
     }
+    return true;
   }
 
   // The logged twin of `commit`'s tail. A run `stop()` gave up on (ADR 0025) starts no Sub
@@ -1425,7 +1426,11 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     );
     unstarted.delete(sourceId);
     // Not a recovery: observers heard of these Cmds when their step committed.
-    await runDeliveries(handed, undefined, sourceId);
+    const finished = await runDeliveries(handed, undefined, sourceId);
+    // A write that failed since the repeat was sent ends this activation. What is left stays
+    // owed for the next wake, so the repeat fails as that write did.
+    const lost = session?.poisoned();
+    if (!finished && lost) throw lost;
   }
 
   function admitLogged(
