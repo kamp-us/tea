@@ -17,7 +17,7 @@
 //
 // `effect` is the third (#321): `.`, `./promise` and `./testing` must import
 // without it.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -212,6 +212,96 @@ writeFileSync(
   ].join("\n"),
 );
 run("node", [otelProbe], project);
+
+// ── 5. The live-search example, as an installer has it. ───────────────────────
+// `docs/how-to/ignore-a-late-answer.md` shows two example files. They compile and
+// run here on the packed types and code, and a reply with no `field` or no
+// `attempt`, or a waiting row with no `failed`, is refused by name.
+const searchProject = join(work, "live-search-consumer");
+mkdirSync(searchProject);
+writeFileSync(
+  join(searchProject, "package.json"),
+  `${JSON.stringify({ name: "tea-live-search-consumer", private: true, type: "module" }, null, 2)}\n`,
+);
+run(
+  "npm",
+  [
+    "install",
+    "--no-audit",
+    "--no-fund",
+    join(work, tarball),
+    "zod@^4",
+    "typescript@~5.7",
+    "@types/node@^22",
+  ],
+  searchProject,
+);
+// Node runs the files as they are, so a relative import needs its extension.
+for (const name of ["live-search.ts", "live-search-walk.ts"]) {
+  writeFileSync(
+    join(searchProject, name),
+    readFileSync(join(pkgDir, "examples", name), "utf8").replace(
+      'from "./live-search"',
+      'from "./live-search.ts"',
+    ),
+  );
+}
+writeFileSync(
+  join(searchProject, "main.ts"),
+  `import assert from "node:assert/strict";
+import { failedLatest, foundLatest, searchOnce, stillWaiting } from "./live-search-walk.ts";
+
+assert.equal(failedLatest.text._tag, "found");
+assert.equal(failedLatest.attempt._tag, "failed");
+assert.equal(foundLatest.text._tag, "failed");
+assert.equal(foundLatest.attempt._tag, "found");
+assert.deepEqual(stillWaiting, { tag: "waiting", reads: 1 });
+for (const { title, author } of await searchOnce(async (query) => [query])) {
+  assert.deepEqual(title, { _tag: "found", query: "tea", attempt: 1, results: ["tea"] });
+  assert.equal(author._tag, "idle");
+}
+`,
+);
+writeFileSync(
+  join(searchProject, "wrong.ts"),
+  `import { type Reply, type WaitingRow, waitingRow } from "./live-search.ts";
+
+export const noField: Reply = { _tag: "found", ask: { query: "tea", attempt: 1 }, results: [] };
+export const noAttempt: Reply = { _tag: "found", ask: { field: "title", query: "tea" }, results: [] };
+export const noFailed: WaitingRow = { found: waitingRow.found };
+`,
+);
+const tsc = (file) =>
+  spawnSync(
+    process.execPath,
+    [
+      "node_modules/typescript/bin/tsc",
+      "--noEmit",
+      "--strict",
+      "--target",
+      "ES2022",
+      "--module",
+      "NodeNext",
+      "--allowImportingTsExtensions",
+      "--skipLibCheck",
+      file,
+    ],
+    { cwd: searchProject, encoding: "utf8" },
+  );
+const right = tsc("main.ts");
+if (right.status !== 0)
+  fail(`the live-search example does not compile:\n${right.stdout}`);
+run("node", ["--experimental-strip-types", "main.ts"], searchProject);
+const wrong = tsc("wrong.ts").stdout.match(/^wrong\.ts.*$/gm) ?? [];
+const missing = wrong.map((line) => line.match(/'(\w+)' is missing/)?.[1]);
+if (missing.join() !== "field,attempt,failed") {
+  fail(
+    `expected wrong.ts to miss field, attempt and failed; tsc said:\n${wrong.join("\n") || "(nothing)"}`,
+  );
+}
+console.log(
+  "verify-optional-peer-install: the live-search example compiles and runs from the tarball, and tsc names a missing field, attempt or failed cell",
+);
 
 console.log(
   "verify-optional-peer-install: @kampus/tea/node and /agent import with no `ws` or `@opentelemetry/api` installed; ., /promise, and /testing with no `effect`; /otel imports once `@opentelemetry/api` is",
