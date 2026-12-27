@@ -4,7 +4,14 @@
 // calls it last, with the clean consumer it has already installed tea into.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -30,6 +37,9 @@ const TSC = [
 const PAGE_CHECKS = {
   "docs/how-to/turn-a-lifecycle-into-a-machine.md": `
 check.deepEqual(decided._tag === "Err" && decided.error.acceptedTypes, []);`,
+  // Its commands run in processes of their own, in verifyRestart below.
+  "docs/how-to/restart-a-node-run.md": `
+check.equal(existsSync(dir), false, "the program acted with no command");`,
   "docs/how-to/ignore-a-late-answer.md": `
 check.deepEqual([broken, fixed, manual].map((s) => s.results[0]), ["result 1", "result 3", "result 3"]);
 check.equal(matchesIdentity(definedSearch.identity, latestState, oldReply), false);
@@ -66,6 +76,91 @@ check.deepEqual(again.getState(), { _tag: "downloading", received: 1, total: 3 }
 await again.dispatch({ _tag: "chunk", size: 2 });
 check.deepEqual(again.getState(), { _tag: "done", total: 3 });
 await again.stop();`;
+
+/** Follow restart-a-node-run.md: its own commands, on its own program (shape only, ADR 0007). */
+function verifyRestart(project, page, { exec, tsc, write, env }) {
+  const program = pageProgram(page, 3);
+  write("restart.ts", program);
+  const lines = [...page.matchAll(/^```sh\n([\s\S]*?)^```/gm)].flatMap(
+    (block) => block[1].trimEnd().split("\n"),
+  );
+  const command = (pattern) => {
+    const line = lines.find((text) => pattern.test(text));
+    assert.ok(line, `the guide has no command matching ${pattern}`);
+    return line;
+  };
+  command(/RUN_DIR=.*mktemp -d/);
+  const runDir = mkdtempSync(join(project, "restart-"));
+  const sh = (line) =>
+    spawnSync("sh", ["-c", line], {
+      cwd: project,
+      encoding: "utf8",
+      env: { ...env, RUN_DIR: runDir },
+    });
+  const tally = (name) => {
+    const file = join(runDir, name);
+    return readFileSync(file, "utf8").trimEnd().split("\n");
+  };
+  const counts = () =>
+    ["handler-calls", "listener-starts", "receiver-writes"].map(
+      (name) => tally(name).length,
+    );
+  const journal = () =>
+    readdirSync(join(runDir, "journal")).map((name) =>
+      readFileSync(join(runDir, "journal", name), "utf8"),
+    );
+  const started = sh(command(/restart\.ts start$/));
+  assert.notEqual(started.status, 0, "the first process did not die");
+  const before = counts();
+  const logged = journal();
+  const looked = sh(command(/restart\.ts inspect$/));
+  assert.equal(looked.status, 0, looked.stderr);
+  assert.deepEqual(journal(), logged, "inspecting changed the journal");
+  assert.deepEqual(counts(), before, "inspecting started something");
+  const woken = sh(command(/restart\.ts wake$/));
+  assert.equal(woken.status, 0, woken.stderr);
+  const [handlers, listeners] = counts();
+  assert.ok(handlers > before[0] && listeners > before[1], "the wake was idle");
+  const writes = tally("receiver-writes");
+  assert.deepEqual([...new Set(writes)], writes, "a request was written twice");
+  assert.equal(sh(command(/^rm .*RUN_DIR/)).status, 0);
+  assert.equal(existsSync(runDir), false, "the guide leaves its run behind");
+
+  // The mistake the guide shows, and an editor's view of the import.
+  const [, removed, added] = page.match(/^```diff\n-(.+)\n\+(.+)\n```/m);
+  assert.ok(program.includes(`\n${removed}\n    interpret`));
+  write(
+    "restart-mistake.ts",
+    program.replace(`\n${removed}\n    interpret`, `\n${added}\n    interpret`),
+  );
+  const refused = tsc("restart-mistake.ts");
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stdout, /TS2322: Type 'Journal' is not assignable/);
+  // The guide's own compiler options check every declaration, and `./node`'s name
+  // `ws`, so its install line has to bring the types.
+  assert.match(page, /^npm install --save-dev .*@types\/ws/m);
+  const options = page.match(/```json\n([\s\S]*?)```/)[1];
+  const config = JSON.parse(options);
+  write(
+    "tsconfig.json",
+    JSON.stringify({ ...config, include: ["restart.ts"] }),
+  );
+  const strict = exec("node_modules/typescript/bin/tsc");
+  rmSync(join(project, "tsconfig.json"));
+  assert.equal(strict.status, 0, strict.stdout);
+  assertExperimental(project, "restart.ts", program, "fileJournal");
+}
+
+/** Hover and completion both offer `name` and say it is experimental. */
+function assertExperimental(project, file, text, name) {
+  const editor = editorView(project, file, text, name);
+  assert.ok(editor.completions.includes(name), `no ${name} completion`);
+  for (const [where, tags] of Object.entries(editor.tags))
+    assert.ok(
+      tags.includes("experimental"),
+      `${where} hides the tier of ${name}: ${tags}`,
+    );
+}
 
 const slug = (heading) =>
   heading
@@ -201,25 +296,25 @@ export function verifyDiscovery(project) {
   const refused = tsc("mistake.ts");
   assert.notEqual(refused.status, 0);
   assert.match(refused.stdout, /Property 'fenced' is missing in type/);
-  const editor = editorView(project, "run-rowStore.ts", rowStore);
-  assert.ok(editor.completions.includes("rowStore"), "no rowStore completion");
-  for (const [where, tags] of Object.entries(editor.tags))
-    assert.ok(
-      tags.includes("experimental"),
-      `${where} hides the tier: ${tags}`,
-    );
+  assertExperimental(project, "run-rowStore.ts", rowStore, "rowStore");
+  verifyRestart(project, read("docs/how-to/restart-a-node-run.md"), {
+    exec,
+    tsc,
+    write,
+    env,
+  });
 
   console.log(
-    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file, rowStore reads experimental in the editor`,
+    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file and from its log, rowStore and fileJournal read experimental in the editor`,
   );
 }
 
-/** What TypeScript's language service offers for `rowStore`: completion, its details, hover. */
-function editorView(project, file, text) {
+/** What TypeScript's language service offers for `name`: completion, its details, hover. */
+function editorView(project, file, text, name) {
   const ts = createRequire(pathToFileURL(join(project, "x.js")))("typescript");
   const path = join(project, file);
   // The import's own braces, with the name not yet typed.
-  const edited = text.replace("type RowPort, rowStore }", "type RowPort,  }");
+  const edited = text.replace(`${name} }`, " }");
   let current = text;
   const service = ts.createLanguageService({
     getScriptFileNames: () => [path],
@@ -245,17 +340,14 @@ function editorView(project, file, text) {
     getDirectories: ts.sys.getDirectories,
   });
   const names = (info) => (info?.tags ?? []).map((tag) => tag.name);
-  const hover = service.getQuickInfoAtPosition(
-    path,
-    text.indexOf("rowStore }"),
-  );
+  const hover = service.getQuickInfoAtPosition(path, text.indexOf(`${name} }`));
   current = edited;
-  const at = edited.indexOf("type RowPort, ") + "type RowPort, ".length;
+  const at = text.indexOf(`${name} }`);
   const completions = service.getCompletionsAtPosition(path, at, {});
   const details = service.getCompletionEntryDetails(
     path,
     at,
-    "rowStore",
+    name,
     {},
     undefined,
     {},

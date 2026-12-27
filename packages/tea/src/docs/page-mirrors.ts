@@ -496,6 +496,16 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
     only: true,
   },
   {
+    page: "docs/how-to/restart-a-node-run.md",
+    shows: regions(
+      "examples/restart-a-node-run.ts",
+      "machine",
+      "receivers",
+      "commands",
+    ),
+    only: true,
+  },
+  {
     page: "docs/how-to/run-on-the-effect-engine.md",
     shows: [
       { file: "examples/profile-lookup-effect-main.ts" },
