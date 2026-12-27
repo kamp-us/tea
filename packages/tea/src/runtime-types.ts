@@ -1602,7 +1602,10 @@ type Start<S, C> =
 // misspelled optional one say, becomes `never`, and the error lands on it.
 // TypeScript makes no such check on a value it infers a type from. With no such
 // property this is `unknown`, which leaves every other error as it was.
-type NoExtra<I, S> = I extends readonly [infer State, unknown]
+//
+// `[I]` keeps the branches of a conditional `init` together: apart, the `unknown`
+// of a branch with nothing extra would hide what the other one has.
+type NoExtra<I, S> = [I] extends [readonly [infer State, unknown]]
   ? [ExtraKeys<State, S>] extends [never]
     ? unknown
     : readonly [{ readonly [K in ExtraKeys<State, S>]: never }, unknown]
@@ -1610,8 +1613,17 @@ type NoExtra<I, S> = I extends readonly [infer State, unknown]
     ? unknown
     : { readonly [K in ExtraKeys<I, S>]: never };
 type ExtraKeys<I, S> = I extends { readonly _tag: infer Tag }
-  ? Exclude<keyof I, KeysOf<S, Tag>>
+  ? Exclude<keyof I, KeysOf<S, Tag> | FilledIn<I>>
   : never;
+// TypeScript gives the branches of `loaded ? a : b` the same properties, adding
+// `text?: undefined` to the one without `text`. Nobody wrote those.
+type FilledIn<I> = {
+  [K in keyof I]-?: Record<never, never> extends Pick<I, K>
+    ? [I[K]] extends [undefined]
+      ? K
+      : never
+    : never;
+}[keyof I];
 type KeysOf<S, Tag> = S extends { readonly _tag: infer T }
   ? Tag extends T
     ? keyof S

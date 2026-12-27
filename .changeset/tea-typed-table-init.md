@@ -2,7 +2,7 @@
 "@kampus/tea": minor
 ---
 
-**Breaking (runtime):** `defineMachine` returns a new object when `update` is a transitions table. It used to return the object you passed in. That object is no longer changed at all, so keep using what `defineMachine` returns: `defineMachine(spec) === spec` is now false, and a field you assign on `spec` afterwards does not reach the machine. The machine has the same prototype and the same properties, declared the same way, and only its `init` is wrapped. It is not frozen, even if `spec` is. `init` and every getter still run on `spec`, so they can read its private fields. Any other method of a class runs on the machine: call one that reads a `#private` field on `spec`. Defining a machine again still returns that machine, and a flat `Reducer` machine is still the object you passed in.
+**Breaking (runtime):** `defineMachine` returns a new object when `update` is a transitions table. It used to return the object you passed in. That object is no longer changed at all, so keep using what `defineMachine` returns: `defineMachine(spec) === spec` is now false, and a field you assign on `spec` afterwards does not reach the machine. The machine has the same prototype and the same properties, declared the same way, and only its `init` is wrapped. It is not frozen, even if `spec` is. A getter still runs on `spec`, so it can read a `#private` field. A method cannot rely on that: one that reads a private field, `init` included, may throw when it is called on the machine or by an engine. Engines already called `init` that way. Defining a machine again still returns that machine, and a flat `Reducer` machine is still the object you passed in.
 
 **Breaking:** beside a table typed on its own as `Transitions<State, Msg, Cmds>`, a machine's type now says what its definition uses. Its Cmds are the ones the table names, and with no `subs` it has no Sub. Running one takes no `subscribe`, and a mistyped Cmd in `init` is refused. Three calls that compiled before need a change:
 
@@ -19,6 +19,8 @@
    const update: Transitions<State, Msg, never> = { … }; // before
    const update: Transitions<State, Msg, Load> = { … }; // after
    ```
+
+   `never` and `Cmd<never>` both say "no Cmd", but the table and an annotated `init` now have to say it the same way. A `Transitions<State, Msg, never>` beside an `init` that returns `readonly Cmd<never>[]` is refused: write `readonly never[]`, or leave both annotations out.
 
 3. Declare the wide type of a variable, an array or a copy that starts with a machine that has no Subs and later holds one that has.
 
