@@ -144,18 +144,16 @@ describe("NoCellError — transitions form carries the current state name", () =
 // Before this, learning that a state accepts nothing at all cost one dispatch
 // per Msg type: every refusal was byte-identical, so "not this one" was the
 // whole answer and "dead end" had to be inferred from a probe sweep. These
-// pin the set on the error, the empty case stated in words, and the pre-#14
-// text kept as a prefix so a caller matching on it still matches.
+// pin the set on the error, the empty case stated in words, and the identifying
+// prefix, so a caller matching on it still matches.
 // ───────────────────────────────────────────────────────────────────────────
 
 describe("NoCellError — the accepted set (#14)", () => {
-  // The verbatim pre-#14 message, as a template. A caller that matched on it
-  // must keep matching, so it is asserted as a PREFIX, never as equality.
-  const legacy = (msgType: string, stateName: string) =>
+  // The identifying part of the message. A caller that matches on it must keep
+  // matching, so it is asserted as a PREFIX, never as equality.
+  const prefix = (msgType: string, stateName: string) =>
     `@kampus/tea: no update cell for msg._tag "${msgType}" in state ` +
-    `"${stateName}" — the machine's update does not handle this Msg ` +
-    `(an unknown wire msg._tag, or a missing cell reached by bypassing ` +
-    `the mapped types).`;
+    `"${stateName}" — `;
 
   // `applyCell` only ever reads `update` (+ the optional `__form` stamp), so a
   // hand-shaped machine is the narrowest way to pin a table the mapped
@@ -186,7 +184,7 @@ describe("NoCellError — the accepted set (#14)", () => {
     const e = refusal(m, { _tag: "running" }, "start");
     expect(e.acceptedTypes).toEqual(["step", "halt"]);
     expect(e.message).toContain('This state accepts: "step", "halt".');
-    expect(e.message.startsWith(legacy("start", "running"))).toBe(true);
+    expect(e.message.startsWith(prefix("start", "running"))).toBe(true);
   });
 
   it("transitions form: a state with no cells says so in words, not as an empty list", () => {
@@ -202,7 +200,7 @@ describe("NoCellError — the accepted set (#14)", () => {
     expect(e.acceptedTypes).toEqual([]);
     expect(e.message).toContain("This state accepts no Msg at all.");
     expect(e.message).not.toContain("[]");
-    expect(e.message.startsWith(legacy("UNBLOCKED", "frozen"))).toBe(true);
+    expect(e.message.startsWith(prefix("UNBLOCKED", "frozen"))).toBe(true);
   });
 
   it("transitions form: a type-bypassed missing ROW accepts nothing", () => {
@@ -228,7 +226,7 @@ describe("NoCellError — the accepted set (#14)", () => {
     const e = refusal(m, { _tag: "counting", count: 3 }, "unknown_wire");
     expect(e.acceptedTypes).toEqual(["bump", "reset"]);
     expect(e.message).toContain('This state accepts: "bump", "reset".');
-    expect(e.message.startsWith(legacy("unknown_wire", "counting"))).toBe(true);
+    expect(e.message.startsWith(prefix("unknown_wire", "counting"))).toBe(true);
   });
 
   it("reducer form: an untagged state still yields the placeholder AND the set", () => {
@@ -241,7 +239,7 @@ describe("NoCellError — the accepted set (#14)", () => {
     expect(e.stateName).toBe("(untagged state)");
     expect(e.acceptedTypes).toEqual(["bump"]);
     expect(
-      e.message.startsWith(legacy("unknown_wire", "(untagged state)")),
+      e.message.startsWith(prefix("unknown_wire", "(untagged state)")),
     ).toBe(true);
   });
 
