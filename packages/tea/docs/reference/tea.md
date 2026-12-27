@@ -237,9 +237,9 @@ function absurd(x: never): never
 ### `acceptedTypes`
 
 ```ts
-function acceptedTypes<S>(
-  machine: { __form?: UpdateForm; update: object },
-  state: S,
+function acceptedTypes<S, T extends InspectedTable = TableFor<S>>(
+  machine: T,
+  state: { readonly _tag: string } | NotPhaseName<S, T> | null | undefined,
 ): readonly string[]
 ```
 
