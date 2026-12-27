@@ -18,7 +18,7 @@ discoverable here with a one-line gloss from their source barrel.
 | [`./node`](./node.md) | stable | Node host adapter for `@kampus/tea`. |
 | [`./otel`](./otel.md) | experimental | an agent run as OpenTelemetry spans. |
 | [`./persistence`](./persistence.md) | battery | the durability batteries: record a run to a trace, replay that trace back, checkpoint a long-running machine to a host store between evictions, and keep a machine's State in a store this subpath ships: `eventSourcedStore`, a durable log over a journal, and `rowStore`, one SQL row fenced by its revision. |
-| [`./promise`](./promise.md) | stable | the Promise engine: `run` boots a machine and drives its serial dispatch loop on Promises, `driveToDone` runs one to its terminal state, and `tell` puts a Msg on a run's line without waiting for it. |
+| [`./promise`](./promise.md) | stable | the Promise engine: `run` boots a machine and drives its serial dispatch loop on Promises, and `driveToDone` runs one to its terminal state. |
 | [`./react`](./react.md) | stable | React host adapter for `@kampus/tea`. |
 | [`./resilience`](./resilience.md) | battery | `deadline`: absolute wall-clock deadlines kept in State, and `nextTimer`, which arms the soonest of a list through the engine's built-in `timer` Sub. |
 | [`./retry-backoff`](./retry-backoff.md) | battery | exponential backoff with jitter + cap, and the retry-attempt state every fallible `interpret` handler folds over. |

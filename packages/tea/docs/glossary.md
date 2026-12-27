@@ -52,7 +52,8 @@ A machine a host runs under a parent machine, in a scope of its own inside the
 parent's scope. tea has no supervisor, so the host keeps the table of live
 children. Three helpers from `@kampus/tea/effect` run the steps that race:
 `spawn` starts a child, `stop` stops one, and `tell` puts a Msg on another
-run's line without waiting for it, on both engines.
+run's line without waiting for it. On the Promise engine that last one is the
+booted run's own `send`.
 Reference: [`spawn`](./reference/effect.md#spawn),
 [`stop`](./reference/effect.md#stop) and
 [`tell`](./reference/effect.md#tell). How:
@@ -214,7 +215,8 @@ handle that is still booting. Each engine exports its own. `run` from
 gives a `Run`; `run` from `@kampus/tea/effect` returns an Effect that yields an
 `EffectBootingRun`, an `EffectBootingRuntime` whose `ready` gives an `EffectRun`.
 On both, the handle has `dispatch` and `stop`, and its `ready` gives the
-runtime. `tell` takes the runtime, not this handle.
+runtime. A Msg sent without waiting goes to the runtime, not to this handle:
+`send` on the Promise engine's, `tell` on the Effect engine.
 Reference: [`run` on the Promise engine](./reference/promise.md#run),
 [`run` on the Effect engine](./reference/effect.md#run),
 [`BootingRun`](./reference/promise.md#BootingRun) and
@@ -227,7 +229,7 @@ The booted handle for one running machine. `run` does not return it: you get
 it from `ready` on the handle `run` returns, once `init` has run. It keeps that
 handle's `dispatch` and `stop` and adds `getState`, plus `idle` and `done` to
 wait for the machine to go idle or finish. On the Promise engine `ready` is a
-Promise of a `Run`, a `Runtime` that `tell` takes; on the Effect engine it is an
+Promise of a `Run`, a `Runtime` with `send`; on the Effect engine it is an
 Effect of an `EffectRun`, an `EffectRuntime` that `tell` takes.
 Reference: [`Run`](./reference/promise.md#Run),
 [`Runtime`](./reference/tea.md#Runtime),

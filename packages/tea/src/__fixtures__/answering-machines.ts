@@ -1,9 +1,9 @@
 /**
- * The machines `tell`'s tests run on both engines (#639). The first pair is the
- * ring that used to stop: a child reports each round to its parent from a Cmd
- * handler, the parent answers from its own, and the answer starts the child's
- * next round. Built from the neutral core only; the handlers that `tell` live in
- * each engine's suite.
+ * The machines the tests of the Promise engine's `send` and the Effect engine's
+ * `tell` run (#639). The first pair is the ring that used to stop: a child
+ * reports each round to its parent from a Cmd handler, the parent answers from
+ * its own, and the answer starts the child's next round. Built from the neutral
+ * core only; the handlers live in each engine's suite.
  */
 
 import { defineMachine, type Transitions } from "../index";
