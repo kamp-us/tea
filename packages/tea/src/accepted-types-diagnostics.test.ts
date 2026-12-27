@@ -51,36 +51,28 @@ describe(
       expect(acceptedTypes(untyped, "closed")).toEqual([]);
     });
 
-    it(
-      "puts the compile error on the phase name and names acceptsOf",
-      {
-        timeout: 120_000,
-      },
-      () => {
-        const call = 'acceptedTypes(doc, "closed")';
-        const text = `import { acceptedTypes, type Cmd, type Machine, type Sub } from "@kampus/tea";
+    it("puts the compile error on the phase name and names acceptsOf", () => {
+      const call = 'acceptedTypes(doc, "closed")';
+      const text = `import { acceptedTypes, type Cmd, type Machine, type Sub } from "@kampus/tea";
 type Doc = { readonly _tag: "open" } | { readonly _tag: "closed" };
 type Msg = { readonly _tag: "idle" } | { readonly _tag: "reopen" };
 declare const doc: Machine<Doc, Msg, Cmd<never>, Sub<never>, unknown>;
 export const answer = ${call};
 `;
-        const dir = join(cacheDir("tea-accepted-types-diagnostics"), "doc");
-        const program = inMemoryProgram(
-          dir,
-          new Map([[join(dir, "a.ts"), text]]),
-        );
-        const diagnostics = ts.getPreEmitDiagnostics(program);
+      const dir = join(cacheDir("tea-accepted-types-diagnostics"), "doc");
+      const program = inMemoryProgram(
+        dir,
+        new Map([[join(dir, "a.ts"), text]]),
+      );
+      const diagnostics = ts.getPreEmitDiagnostics(program);
 
-        expect(diagnostics).toHaveLength(1);
-        const [refusal] = diagnostics as [ts.Diagnostic];
-        const start = refusal.start ?? 0;
-        expect(text.slice(start, start + (refusal.length ?? 0))).toBe(
-          '"closed"',
-        );
-        expect(
-          ts.flattenDiagnosticMessageText(refusal.messageText, "\n"),
-        ).toContain("To ask by phase name, call acceptsOf(machine, stateType)");
-      },
-    );
+      expect(diagnostics).toHaveLength(1);
+      const [refusal] = diagnostics as [ts.Diagnostic];
+      const start = refusal.start ?? 0;
+      expect(text.slice(start, start + (refusal.length ?? 0))).toBe('"closed"');
+      expect(
+        ts.flattenDiagnosticMessageText(refusal.messageText, "\n"),
+      ).toContain("To ask by phase name, call acceptsOf(machine, stateType)");
+    });
   },
 );
