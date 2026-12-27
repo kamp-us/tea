@@ -136,14 +136,17 @@ refusal.
 
 - `{ done: "collect" | "tick" }` requires both cells.
 - `Record<"done" | "failed", "collect">` requires `collect` in each of those states.
-- A union of policies requires every cell that any member names.
-- An empty policy, or a message filter that comes out as `never`, requires nothing.
+- A union of promises requires every cell that any member names.
+- An empty promise, or a message filter that comes out as `never`, requires nothing.
 
-A state or message that does not exist is a compile error. The check covers only
-whether the cell is there. It does not check what the cell does, and it adds
-nothing at runtime: the machine still refuses a missing cell with `NoCellError`.
-The promise lives on the table you check with it, so `defineMachine` neither asks
-for it nor keeps it.
+A state or message that does not exist is a compile error. Your State tags must be
+literals, as in any discriminated union: if `State["_tag"]` is plain `string`,
+there is no `done` row for the promise to check.
+
+The check covers only whether the cell is there. It does not check what the cell
+does, and it adds nothing at runtime: the machine still refuses a missing cell
+with `NoCellError`. The promise lives on the table you check with it, so
+`defineMachine` neither asks for it nor keeps it.
 
 ## Getting the old floor back, per machine
 

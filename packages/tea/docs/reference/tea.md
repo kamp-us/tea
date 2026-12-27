@@ -3129,8 +3129,8 @@ type Transitions<
   S extends { _tag: string },
   M extends { _tag: string },
   C extends Cmd,
-  R extends { [P in keyof R]-?: P extends S["_tag"] ? M["_tag"] : never } = Record<never, never>,
-> = { [P in S["_tag"]]: Flatten<Partial<ExhaustiveTransitions<S, M, C>[P]> & Pick<ExhaustiveTransitions<S, M, C>[P], Extract<M["_tag"], RequiredAt<R, P>>>> }
+  Promised extends PromisedCells<S["_tag"], M["_tag"], Promised> & { [P in S["_tag"]]?: [InvalidPromise<S["_tag"], M["_tag"], Promised>] extends [never] ? M["_tag"] : never } = Record<never, never>,
+> = { [P in S["_tag"]]: [KeyOfEach<Promised>] extends [never] ? Partial<ExhaustiveTransitions<S, M, C>[P]> : Flatten<Partial<ExhaustiveTransitions<S, M, C>[P]> & { [K in M["_tag"] & PromisedAt<Promised, P>]-?: ExhaustiveTransitions<S, M, C>[P][K] }> }
 ```
 
 <a id="Transport"></a>

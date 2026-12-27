@@ -1504,7 +1504,7 @@ export type Reducer<S, M extends { _tag: string }, C extends Cmd> = {
 //
 // Authors who want the old floor back take it per machine with
 // `ExhaustiveTransitions<S, M, C>` below; it is opt-in, never the default. The
-// fourth argument, `R`, is the step between: it requires the cells it names.
+// fourth argument, `Promised`, is the step between: it requires the cells it names.
 //
 // Strengthens invariant 2 (table form has no fall-through default — an absent
 // cell refuses, it does not fall through), invariant 6 (runtime walks the table
@@ -1516,7 +1516,7 @@ export type Reducer<S, M extends { _tag: string }, C extends Cmd> = {
  * does not accept that message — the runtime refuses it with `NoCellError`
  * naming `acceptedTypes`. `ExhaustiveTransitions` requires every cell instead.
  *
- * `R` names the cells that must exist, message tags by state tag:
+ * `Promised` names the cells that must exist, message tags by state tag:
  * `Transitions<State, Msg, Cmds, { done: "collect" }>` does not compile until
  * `done` handles `collect`. Every other cell stays optional. A union of tags
  * requires each one, and `Record<"done" | "failed", "collect">` covers a group
@@ -1526,24 +1526,51 @@ export type Transitions<
   S extends { _tag: string },
   M extends { _tag: string },
   C extends Cmd,
-  R extends {
-    [P in keyof R]-?: P extends S["_tag"] ? M["_tag"] : never;
+  Promised extends PromisedCells<S["_tag"], M["_tag"], Promised> & {
+    [P in S["_tag"]]?: [
+      InvalidPromise<S["_tag"], M["_tag"], Promised>,
+    ] extends [never]
+      ? M["_tag"]
+      : never;
   } = Record<never, never>,
 > = {
-  [P in S["_tag"]]: Flatten<
-    Partial<ExhaustiveTransitions<S, M, C>[P]> &
-      Pick<
-        ExhaustiveTransitions<S, M, C>[P],
-        Extract<M["_tag"], RequiredAt<R, P>>
-      >
-  >;
+  // With nothing promised the row is a plain `Partial`, which a table generic
+  // in its State or Msg needs. `-?` below looks redundant and is not: it stops
+  // TypeScript from comparing two tables by `Promised` alone, where
+  // `{} | { done: "collect" }` counts as equal to `{}`.
+  [P in S["_tag"]]: [KeyOfEach<Promised>] extends [never]
+    ? Partial<ExhaustiveTransitions<S, M, C>[P]>
+    : Flatten<
+        Partial<ExhaustiveTransitions<S, M, C>[P]> & {
+          [K in M["_tag"] & PromisedAt<Promised, P>]-?: ExhaustiveTransitions<
+            S,
+            M,
+            C
+          >[P][K];
+        }
+      >;
 };
 
-// Distributes over `R`, so a union of policies keeps every member's cells.
-// Read `R[P]` rather than `R extends Record<P, infer K>`: under the `infer`
-// form TypeScript measures `R` as contravariant, and a table that requires
-// nothing becomes assignable to one that requires a cell.
-type RequiredAt<R, P> = R extends unknown
+// What one promise may say: a message tag at each state tag it names.
+type PromisedCells<Phase, Tag, R> = object & {
+  [P in keyof R]-?: P extends Phase ? Tag : never;
+};
+
+// The members of a union of promises that name a wrong state or message. Each
+// is checked alone: against the whole union, `{ done: "collect"; dnoe: "tick" }`
+// is assignable to a valid `{ done: "collect" }` beside it.
+type InvalidPromise<Phase, Tag, R> =
+  R extends PromisedCells<Phase, Tag, R>
+    ? keyof R extends Phase
+      ? never
+      : R
+    : R;
+
+// Both distribute, so a union of promises keeps every member's cells. Read
+// `R[P]` rather than `R extends Record<P, infer K>`: under the `infer` form a
+// table that promises nothing is assignable to one that promises a cell.
+type KeyOfEach<R> = R extends unknown ? keyof R : never;
+type PromisedAt<R, P> = R extends unknown
   ? P extends keyof R
     ? R[P]
     : never
@@ -1556,8 +1583,8 @@ type Flatten<T> = { [K in keyof T]: T[K] };
 //
 // The same table with every cell REQUIRED — what `Transitions` was before
 // optional cells landed (#203). It is one definition, not a second copy:
-// `Transitions` is this type with each row made `Partial` except the cells `R`
-// names, so the cell signature can never drift between the two.
+// `Transitions` is this type with each row made `Partial` except the cells
+// `Promised` names, so the cell signature can never drift between the two.
 //
 // Reach for it when a machine genuinely wants the compiler to force a decision
 // per (state, message) pair — a protocol where every pair is meaningful, or a
