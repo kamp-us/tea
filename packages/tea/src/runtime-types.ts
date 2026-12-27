@@ -1432,10 +1432,11 @@ export interface Runtime<
   done(): Promise<S>;
 }
 
-// === defineMachine: identity-typed pass-through ===
+// === defineMachine: the one constructor of a machine ===
 //
 // Overloads enforce exactly one `update` shape per call so consumers see a
-// concrete type, not the internal union. Runtime is identity — `run` branches on
+// concrete type, not the internal union. Use what it returns: a flat machine is
+// the object passed in, a transitions machine is a new one. `run` branches on
 // the structural shape of `update` (Reducer = record of functions; Transitions =
 // record of records) when dispatching, so overload resolution picks the right
 // branch by value shape. Strengthens invariant 2 (record forms have no
