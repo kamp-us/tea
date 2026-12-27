@@ -8,6 +8,8 @@
   // not from outside — the failure a consumer meets first and we meet last.
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    // An example a reader runs with Node names its sibling as `./x.ts`.
+    "allowImportingTsExtensions": true,
     "noEmit": true,
     "lib": ["ES2022", "DOM", "DOM.Iterable"]
   },

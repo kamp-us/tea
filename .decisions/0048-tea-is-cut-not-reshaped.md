@@ -1,7 +1,7 @@
 ---
 id: 0048
 title: "tea is cut, not reshaped: published patterns are deleted and no codemod moves consumers"
-status: accepted
+status: amended-in-part by [0053](0053-a-ready-run-has-send.md)
 date: 2026-12-06
 tags: [tea, exports, api]
 ---

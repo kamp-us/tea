@@ -47,6 +47,19 @@ describe("hand-authored docs — subpath specifier gate", () => {
     expect(unknownSpecifiersIn("docs/how-to/y.md", page, subpaths)).toEqual([]);
   });
 
+  it("reads a path under node_modules as a file, and still fires on an import beside it", () => {
+    const page = [
+      "cp node_modules/@kampus/tea/examples/order.ts .",
+      'import { order } from "@kampus/tea/examples/order.ts";',
+    ].join("\n");
+
+    expect(
+      unknownSpecifiersIn("docs/how-to/z.md", page, new Set(["."])),
+    ).toEqual([
+      { file: "docs/how-to/z.md", line: 2, subpath: "./examples/order.ts" },
+    ]);
+  });
+
   it("reads a non-empty corpus that excludes the generated quadrant", async () => {
     const pages = await handAuthoredPages();
 

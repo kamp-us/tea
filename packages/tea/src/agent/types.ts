@@ -435,8 +435,17 @@ export interface AgentState<R> {
   readonly instructions: string | null;
   /**
    * The user's request this run answers, durable beside `instructions` and
-   * read by `brainCall` the same way. `null` when the config named none. Set
-   * at `init` and at every `start`.
+   * read by `brainCall` the same way. `null` when the config named none.
+   *
+   * The birth sets it, and the first `start` keeps it: a run replayed from a log
+   * answers the request in its birth, whatever the host that wakes it names. A
+   * State saved with no log, whose run has not begun, takes the waking host's
+   * request instead. A later `start`, one for another run or one after a cancel
+   * from before any start, sets it to what the config names then.
+   *
+   * A Model saved before 0.41 with no run has none, and its first `start` sets it
+   * as a later one does, unless another message, as `agent_boot`, comes first:
+   * that sets it to `null`.
    */
   readonly input: string | null;
 }
