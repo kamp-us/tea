@@ -4,7 +4,7 @@
 // calls it last, with the clean consumer it has already installed tea into.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -176,6 +176,7 @@ export function verifyDiscovery(project) {
     if (printed === undefined) assert.ok(ran.stdout.includes(CHECKED), name);
     else assert.equal(ran.stdout, printed, `${name} printed something else`);
   }
+  rmSync(env.DOWNLOAD_FILE, { force: true });
   const killed = runTs("restart-1.ts");
   assert.equal(killed.signal, "SIGKILL", killed.stderr);
   const restarted = runTs("restart-2.ts");
