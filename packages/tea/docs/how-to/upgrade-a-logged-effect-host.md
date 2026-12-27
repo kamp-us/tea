@@ -103,7 +103,7 @@ const modelOf = (store: LoggedStore<Model, Msg, RunProgram>, wanted: Request) =>
     const model = yield* Effect.promise(() =>
       logState(host, store).catch((cause) => {
         throw new Error(
-          `refused: the log does not prove what it ran. Reconcile "${wanted.runId}" with the receiver's records before you open it`,
+          `refused: the log does not prove what it asked, or under which keys. Reconcile "${wanted.runId}" with the receiver's records before you open it`,
           { cause },
         );
       }),
@@ -117,8 +117,10 @@ const modelOf = (store: LoggedStore<Model, Msg, RunProgram>, wanted: Request) =>
   });
 ```
 
-`wanted` is the run's id, the program's name and its input, each input as its
-schema reads it. Then the handler:
+`wanted` is the run's id, the program's name, its input as its schema reads it,
+and `keys`, the form of the keys this host sends. A log written under another
+form is refused: the receiver would take each new key for new work. Then the
+handler:
 
 ```ts
 /** The host's one handler: run `program`, saving each answer as it comes. */
@@ -159,18 +161,19 @@ export const programCell =
               return yield* refuse(
                 `part ${part} was ${saved.tool} ${JSON.stringify(saved.input)}, not ${tool} ${JSON.stringify(input)}`,
               );
-            return saved.exit._tag === "ok"
-              ? contract.ok.parse(saved.exit.value)
-              : yield* Effect.fail(contract.err.parse(saved.exit.error));
+            return yield* replyOf(tool, saved.exit);
           }
           const act = outside[tool](
             contract.input.parse(input),
-            `${request.runId}/${cmd.run}/${part}`,
+            `${request.runId}/${cmd.run}/${part}`, // `keys` names this form
           );
           const save = (exit: Exit) =>
             answers.save({ _tag: "answered", part, tool, input, exit }, part);
+          // Parsed before the save, both ways: a reply its schema rejects would
+          // leave a log no one can read.
           return yield* act.pipe(
             Effect.map((value) => contract.ok.parse(value)),
+            Effect.mapError((error) => contract.err.parse(error)),
             Effect.tap((value) => save({ _tag: "ok", value })),
             Effect.tapError((error) => save({ _tag: "err", error })),
           );
@@ -181,8 +184,10 @@ export const programCell =
         .steps(program.input.parse(request.input), call)
         .pipe(
           Effect.match({
-            onSuccess: (value) => finished({ _tag: "ok", value }),
-            onFailure: (error) => finished({ _tag: "err", error }),
+            onSuccess: (value) =>
+              finished({ _tag: "ok", value: program.ok.parse(value) }),
+            onFailure: (error) =>
+              finished({ _tag: "err", error: program.err.parse(error) }),
           }),
         );
       if (parts < model.answers.length)
@@ -206,10 +211,20 @@ After the program ends, it refuses one that asked for fewer parts than the log
 holds. Without that check, a program changed to skip its calls would finish and
 use up the work still owed.
 
+A reply is parsed before it is saved, a failure like a success, and so is the
+program's own end. A service that fails with a tag its schema does not declare
+is a defect. Nothing is saved, so the log stays readable, and the next attempt
+asks again under the same key.
+
 A refusal is a defect, so the delivery is not confirmed and stays owed. Deploy
-the program that wrote the log and the next open finishes it. Opening may first
-apply an answer that was logged and not yet applied. That adds a record, and
-changes none.
+the program that wrote the log and the next open finishes it. When it refuses
+tells you what it wrote:
+
+- **Before `run`**, from the check above: nothing. The log's bytes are the same.
+- **From the handler**, after `run` opened the log: tea may first have applied a
+  start or an answer that was logged and not yet applied, with a checkpoint if
+  one was due. That adds records and changes none. The open counts as the new
+  host's first write.
 
 A saved answer that does match, success or failure, comes back as the program's
 own typed value. The program calls its operations one after the other, because
@@ -223,7 +238,7 @@ their order gives each its part. It never sees `ctx`, a delivery id or a key.
 | A delivery not yet confirmed is handed out again when the log opens | tea |
 | Part 1 of one delivery is never part 1 of another | tea |
 | Saving a part that `kept` still finds writes nothing | tea |
-| The request, each part's tool and input, the run number, the schemas | your host. tea stores them as part of your Msg and reads none of them |
+| The request and its key form, each part's tool and input, the run number, the schemas | your host. tea stores them as part of your Msg and reads none of them |
 | An outside action happens once | the receiver, with your key |
 
 The last row is the gap no log can close. If the process dies after `charge`
@@ -233,42 +248,208 @@ again. The example sends the same key, `runId/run/part`, on every attempt. Its
 repeats the reply for the same question and refuses the key for any other. A
 service that keeps no such record acts twice.
 
-## 5. Open the 0.40.1 log
+## 5. Hand over a 0.40.1 log
 
-tea reads a log written by `@demlik/tea` 0.40.1 as it is, with nothing to
-convert. Whether your host may carry on with it depends on what your old Msgs
-recorded:
+tea can read a log that `@demlik/tea` 0.40.1 wrote. That does not make it safe
+to carry on with. Say the old host sent a charge and stopped before it saved the
+answer. The log is the same whether the charge arrived or not. If the old host
+sent it under another key, or under none, your new key is new work to the
+receiver, and it charges a second time. Only the receiver's own records can tell.
 
-- **They hold the request, and each answer's tool and input.** The log opens and
-  carries on from where it stopped.
-- **They do not.** The log cannot prove which questions it answered, and the
-  example refuses it with `the log does not prove what it ran`. Nothing acts and
-  nothing is written. Do not fill the gap from today's program, and do not start
-  the work again under a new run id: that sends new keys, and the receiver acts
-  again. Look up each key in the receiver's own records. If they show what was
-  asked, supply it in the store's schemas, as in
-  [Read a logged run whose shape changed](./migrate-a-saved-state.md#5-read-a-logged-run-whose-shape-changed).
-  If they do not, settle that run by hand.
+So the example refuses every log that does not say how its keys were formed, and
+a 0.40.1 log does not. Before `run`, with nothing written, it says
+`the log does not prove what it asked, or under which keys`. Do not add the
+missing field to get past it.
 
 For each run:
 
-1. Stop the 0.40.1 host and make sure it cannot start again. A plain journal has
-   one writer.
-2. Copy the journal, and keep the copy.
-3. Check the log with `logState`, which writes nothing.
-4. Open it with the new host. This is the point of no return.
+1. **Stop the old host**, and make sure it cannot start again. A plain journal
+   has one writer, and tea does not keep a second one out. Wait until nothing it
+   sent can still arrive.
+2. **Copy the journal**, and keep the copy.
+3. **Ask the receiver** what it did for this run: the operation, its input and
+   its outcome. Look under the keys the old host sent. If it sent none, look by
+   what else ties an action to this run, such as the order number. Take every
+   action that may be this run's.
+4. **Hand it over** with the records you found, using the function below. This is
+   the point of no return.
+
+Save it as `hand-over.mts` beside `saved-answers.mts`, and run it from a script
+of your own, once per log. Do not put it in the host:
+
+```ts
+import { isDeepStrictEqual } from "node:util";
+import { eventSourcedStore } from "@kampus/tea/persistence";
+import { Effect, Exit as End } from "effect";
+import { z } from "zod";
+import {
+  type Call,
+  canonical,
+  contracts,
+  type Exit,
+  type HostOptions,
+  type Outside,
+  openLog,
+  type Program,
+  type Request,
+  refuse,
+  replyOf,
+  schemas,
+  type Tool,
+} from "./saved-answers.mts";
+
+/** One action, as the receiver's own records tell it. */
+export interface Recorded {
+  readonly tool: Tool;
+  readonly input: unknown;
+  readonly exit: Exit;
+}
+
+/** What the receiver says about one run. Never fill it from today's program. */
+export interface Evidence {
+  /** Every action that may be this run's, whatever key it came under, or none. */
+  readonly records: readonly Recorded[];
+  /** The old host is stopped, nothing it sent is on its way, no record is left out. */
+  readonly complete: true;
+}
+
+type Fields = Record<string, unknown>;
+
+/** Finish one 0.40.1 run on what the receiver already did for it. */
+export const handOver = <In, Out, Err>(
+  program: Program<In, Out, Err>,
+  input: In,
+  evidence: Evidence,
+  { runId, journal, outside, ...snapshot }: HostOptions,
+) =>
+  Effect.gen(function* () {
+    const request: Request = {
+      runId,
+      program: program.name,
+      input: canonical(program.input, input),
+      // Not the host's own form, so the host goes on refusing this log.
+      keys: "handed over",
+    };
+
+    // 1. Run the program on the records alone. It stops at the first call they
+    // do not answer with exactly one record.
+    const left = evidence.records.map(({ tool, input, exit }) => ({
+      tool,
+      input,
+      exit,
+    }));
+    const used: Recorded[] = [];
+    const replay: Call = (tool, raw) =>
+      Effect.suspend(() => {
+        const asked = canonical(contracts[tool].input, raw);
+        const fits = left.filter(
+          (r) => r.tool === tool && isDeepStrictEqual(r.input, asked),
+        );
+        const [record] = fits;
+        if (record === undefined || fits.length > 1) return Effect.interrupt;
+        left.splice(left.indexOf(record), 1);
+        used.push(record);
+        return replyOf(tool, record.exit);
+      });
+    const replayed = yield* Effect.exit(
+      program.steps(program.input.parse(input), replay),
+    );
+    if (End.hasDies(replayed)) return yield* replayed;
+    if (left.length > 0)
+      return yield* refuse(
+        `these records are not one for each call of "${program.name}": ${JSON.stringify(left)}`,
+      );
+
+    // 2. Read the old shape, and hold it against those records. A field the log
+    // has is kept as it is; a field it lacks comes from the evidence.
+    const answered = (a: Fields) => ({
+      input: used[Number(a.part) - 1]?.input ?? null,
+      ...a,
+    });
+    const asked = (held: unknown) => ({
+      ...request,
+      ...(held as Partial<Request>),
+      keys: request.keys,
+    });
+    const store = eventSourcedStore(journal, {
+      ...schemas,
+      ...snapshot,
+      state: z.preprocess((raw) => {
+        const s = raw as Fields & { answers?: Fields[] };
+        if (s._tag === "idle") return s;
+        const answers = s.answers?.map(answered);
+        return { ...s, request: asked(s.request), answers };
+      }, schemas.state),
+      message: z.preprocess((raw) => {
+        const m = raw as Fields;
+        if (m._tag === "answered") return answered(m);
+        // This writer kept the program and input beside `_tag`.
+        return m._tag === "start"
+          ? { ...m, request: asked(m.request ?? m) }
+          : m;
+      }, schemas.message),
+    });
+    const log = yield* Effect.promise(() => store.readLog());
+    const msgs = log.records.flatMap(({ record }) =>
+      record._tag === "message" ? [record.msg] : [],
+    );
+    const starts = msgs.filter((m) => m._tag === "start");
+    if (starts.length !== 1 || !isDeepStrictEqual(starts[0]?.request, request))
+      return yield* refuse(`the log does not hold one start of "${runId}"`);
+    const saved = msgs.filter((m) => m._tag === "answered");
+    for (const [i, { _tag, part, ...answer }] of saved.entries())
+      if (part !== i + 1 || !isDeepStrictEqual(answer, used[i]))
+        return yield* refuse(
+          `the log and the receiver differ on part ${part}: ${JSON.stringify(answer)}, ${JSON.stringify(used[i])}`,
+        );
+
+    // 3. Nothing is written until here. A call with a record gets that reply and
+    // is not sent. The rest go out under the new keys.
+    const known = new Map(used.map((r, i) => [`${runId}/1/${i + 1}`, r]));
+    const send =
+      <T extends Tool>(tool: T) =>
+      (input: Parameters<Outside[T]>[0], key: string) => {
+        const record = known.get(key);
+        return record ? replyOf(tool, record.exit) : outside[tool](input, key);
+      };
+    const { result } = yield* openLog(program, request, store, {
+      reserve: send("reserve"),
+      charge: send("charge"),
+    });
+    return yield* result;
+  }).pipe(Effect.scoped);
+```
+
+It checks before it writes, and stops when anything is left to guess:
+
+- **A record no call asks for**, or two that fit one call.
+- **An answer on the log the receiver does not confirm**, or a different outcome.
+- **A log for another request**, or with more than one start.
+
+Then stop too. Keep the log and the copy as they are, and settle that run by hand
+with whoever runs the receiver. Do not start it again under a new run id: that
+sends new keys. `complete: true` is your word, and code cannot check it. If you
+cannot give it, stop.
+
+If it passes, each call with a record gets the recorded outcome and is not sent.
+A later call goes out under your new key. The log stays marked, so the host goes
+on refusing it. Keep the result `handOver` returns, and archive the log. If it
+stops half way, ask the receiver again and run it with the new records.
+
+The two schemas in it read the shapes of this example's old hosts. Fit them to
+what your own Msgs and State held.
 
 **Until step 4 you can go back** by restoring the copy and starting the old host.
 
 **After step 4 you cannot.** Once the new host may have written a record or
 reached a service, the copy is out of date: an old host started from it would ask
-for work that is already done. The newer log is no help to it either, since
-0.40.1 refuses one this version has written to, with
-`Durable log payload rejected by schema`. If something goes wrong then:
+for work that is already done. Do not count on 0.40.1 to refuse the newer log.
+It did refuse this example's logs once this version had finished them, with
+`Durable log payload rejected by schema`. No other log was tried. If something
+goes wrong:
 
 1. Keep the old host stopped, and stop the new one.
 2. Keep both the copy and the current log. Delete and overwrite neither.
-3. Compare the current log with the receiver's records, key by key. An action
-   with a record and no saved answer was done, and its save was lost.
-4. Fix the new host and open the current log with it. The same keys get the
-   recorded replies.
+3. Compare the current log with the receiver's records, action by action. An
+   action with a record and no saved answer was done, and its save was lost.
+4. Fix the new code and go on from the current log, never from the copy.

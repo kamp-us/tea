@@ -25,9 +25,9 @@ interface Tools {
     readonly err: { _tag: "declined" };
   };
 }
-type Tool = keyof Tools;
+export type Tool = keyof Tools;
 
-const contracts: {
+export const contracts: {
   readonly [T in Tool]: {
     readonly [K in keyof Tools[T]]: z.ZodType<Tools[T][K]>;
   };
@@ -44,7 +44,7 @@ const contracts: {
   },
 };
 
-type Call = <T extends Tool>(
+export type Call = <T extends Tool>(
   tool: T,
   input: Tools[T]["input"],
 ) => Effect.Effect<Tools[T]["ok"], Tools[T]["err"]>;
@@ -100,7 +100,7 @@ const exit = z.discriminatedUnion("_tag", [
   z.object({ _tag: z.literal("ok"), value: z.unknown() }),
   z.object({ _tag: z.literal("err"), error: z.unknown() }),
 ]);
-type Exit = z.infer<typeof exit>;
+export type Exit = z.infer<typeof exit>;
 // What was asked, kept beside each answer. tea stores it and never reads it.
 const answer = z.object({
   part: z.int().positive(),
@@ -113,8 +113,11 @@ const request = z.object({
   runId: z.string(),
   program: z.string(),
   input: z.json(),
+  // The form of every key sent for this log. Another form is another key, and
+  // the receiver acts on it again.
+  keys: z.string(),
 });
-type Request = z.infer<typeof request>;
+export type Request = z.infer<typeof request>;
 // Which run of that request it is: 1, 2, … The host counts them in its Model.
 const runNumber = z.int().positive();
 
@@ -183,14 +186,24 @@ export interface HostOptions {
   readonly journal: Journal;
   readonly outside: Outside;
   readonly snapshotEvery?: number;
+  readonly snapshotEveryBytes?: number;
 }
 
-const refuse = (why: string) => Effect.die(new Error(`refused: ${why}`));
+export const refuse = (why: string) => Effect.die(new Error(`refused: ${why}`));
 
 /** `input` as its schema reads it, in the JSON form the log keeps. */
-function canonical(schema: z.ZodType, input: unknown) {
+export function canonical(schema: z.ZodType, input: unknown) {
   return z.json().parse(schema.parse(input));
 }
+
+/** A recorded reply as the tool's own typed success or failure. */
+export const replyOf = <T extends Tool>(tool: T, exit: Exit) =>
+  Effect.suspend(
+    (): Effect.Effect<Tools[T]["ok"], Tools[T]["err"]> =>
+      exit._tag === "ok"
+        ? Effect.succeed(contracts[tool].ok.parse(exit.value))
+        : Effect.fail(contracts[tool].err.parse(exit.error)),
+  );
 
 // #region identity
 /** The Model on the log, once it is shown to belong to `wanted`. Writes nothing. */
@@ -199,7 +212,7 @@ const modelOf = (store: LoggedStore<Model, Msg, RunProgram>, wanted: Request) =>
     const model = yield* Effect.promise(() =>
       logState(host, store).catch((cause) => {
         throw new Error(
-          `refused: the log does not prove what it ran. Reconcile "${wanted.runId}" with the receiver's records before you open it`,
+          `refused: the log does not prove what it asked, or under which keys. Reconcile "${wanted.runId}" with the receiver's records before you open it`,
           { cause },
         );
       }),
@@ -252,18 +265,19 @@ export const programCell =
               return yield* refuse(
                 `part ${part} was ${saved.tool} ${JSON.stringify(saved.input)}, not ${tool} ${JSON.stringify(input)}`,
               );
-            return saved.exit._tag === "ok"
-              ? contract.ok.parse(saved.exit.value)
-              : yield* Effect.fail(contract.err.parse(saved.exit.error));
+            return yield* replyOf(tool, saved.exit);
           }
           const act = outside[tool](
             contract.input.parse(input),
-            `${request.runId}/${cmd.run}/${part}`,
+            `${request.runId}/${cmd.run}/${part}`, // `keys` names this form
           );
           const save = (exit: Exit) =>
             answers.save({ _tag: "answered", part, tool, input, exit }, part);
+          // Parsed before the save, both ways: a reply its schema rejects would
+          // leave a log no one can read.
           return yield* act.pipe(
             Effect.map((value) => contract.ok.parse(value)),
+            Effect.mapError((error) => contract.err.parse(error)),
             Effect.tap((value) => save({ _tag: "ok", value })),
             Effect.tapError((error) => save({ _tag: "err", error })),
           );
@@ -274,8 +288,10 @@ export const programCell =
         .steps(program.input.parse(request.input), call)
         .pipe(
           Effect.match({
-            onSuccess: (value) => finished({ _tag: "ok", value }),
-            onFailure: (error) => finished({ _tag: "err", error }),
+            onSuccess: (value) =>
+              finished({ _tag: "ok", value: program.ok.parse(value) }),
+            onFailure: (error) =>
+              finished({ _tag: "err", error: program.err.parse(error) }),
           }),
         );
       if (parts < model.answers.length)
@@ -286,20 +302,14 @@ export const programCell =
     });
 // #endregion cell
 
-/** Open the log for one request, and carry on with a delivery it still owes. */
-export const openHost = <In, Out, Err>(
+/** Open a log for `request`, and carry on with a delivery it still owes. */
+export const openLog = <In, Out, Err>(
   program: Program<In, Out, Err>,
-  input: In,
-  { runId, journal, outside, snapshotEvery }: HostOptions,
+  request: Request,
+  store: LoggedStore<Model, Msg, RunProgram>,
+  outside: Outside,
 ) =>
   Effect.gen(function* () {
-    const request: Request = {
-      runId,
-      program: program.name,
-      input: canonical(program.input, input),
-    };
-    // Leave the type inferred: annotated as `Store<Model>` it is no log.
-    const store = eventSourcedStore(journal, { ...schemas, snapshotEvery });
     // Before `run`, which carries on with owed work as soon as it opens.
     yield* modelOf(store, request);
     const handle = yield* run(host, {
@@ -310,7 +320,18 @@ export const openHost = <In, Out, Err>(
       },
     });
     const live = yield* handle.ready;
-    return { live, start: live.dispatch({ _tag: "start", request }) };
+    const start = live.dispatch({ _tag: "start", request });
+    /** The program's typed end, once the log holds it. */
+    const result = Effect.gen(function* () {
+      yield* live.idle();
+      const model = live.getState();
+      if (model._tag !== "done")
+        return yield* refuse("the program did not end");
+      return model.exit._tag === "ok"
+        ? program.ok.parse(model.exit.value)
+        : yield* Effect.fail(program.err.parse(model.exit.error));
+    });
+    return { live, start, result };
   });
 
 /**
@@ -320,17 +341,25 @@ export const openHost = <In, Out, Err>(
 export const runProgram = <In, Out, Err>(
   program: Program<In, Out, Err>,
   input: In,
-  options: HostOptions,
+  { runId, journal, outside, ...snapshot }: HostOptions,
 ) =>
   Effect.gen(function* () {
-    const { live, start } = yield* openHost(program, input, options);
+    const request: Request = {
+      runId,
+      program: program.name,
+      input: canonical(program.input, input),
+      keys: "runId/run/part",
+    };
+    // Leave the type inferred: annotated as `Store<Model>` it is no log.
+    const store = eventSourcedStore(journal, { ...schemas, ...snapshot });
+    const { live, start, result } = yield* openLog(
+      program,
+      request,
+      store,
+      outside,
+    );
     if (live.getState()._tag === "idle") yield* start;
-    yield* live.idle();
-    const model = live.getState();
-    if (model._tag !== "done") return yield* refuse("the program did not end");
-    return model.exit._tag === "ok"
-      ? program.ok.parse(model.exit.value)
-      : yield* Effect.fail(program.err.parse(model.exit.error));
+    return yield* result;
   }).pipe(Effect.scoped);
 
 /**
