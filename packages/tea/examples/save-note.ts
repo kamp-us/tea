@@ -1,4 +1,4 @@
-import { Cmd, defineMachine } from "@kampus/tea";
+import { Cmd, defineMachine, type OnError } from "@kampus/tea";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { run } from "@kampus/tea/promise";
 import { z } from "zod";
@@ -114,13 +114,19 @@ export const notebookStore = (journal: Journal, snapshotEvery = 100) =>
     snapshotEvery,
   });
 
-/** `saveOnce` answers a repeated `requestId` with the note it already made. */
+/**
+ * `saveOnce` answers a repeated `requestId` with the note it already made.
+ * If it throws, `onError` hears of it and the save stays owed for the next wake.
+ */
 export const openNotebook = (
   journal: Journal,
   saveOnce: (requestId: string, text: string) => Promise<number>,
+  onError: OnError = (error, { phase }) =>
+    console.error(`notebook, ${phase}:`, error),
 ) =>
   run(notebook, {
     store: notebookStore(journal),
+    onError,
     interpret: {
       save: async (cmd, { ok }) =>
         ok({ note: await saveOnce(cmd.requestId, cmd.text) }),

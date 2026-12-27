@@ -563,7 +563,10 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
   });
 });
 
-describe.each(engines)("$engine, an answer without a note", ({ open }) => {
+describe.each(cases)("$engine, an answer without a note, waking from $log", ({
+  open,
+  snapshotEvery,
+}) => {
   it.each([
     {
       reply: "unreadable, after the write",
@@ -586,10 +589,13 @@ describe.each(engines)("$engine, an answer without a note", ({ open }) => {
     const { journal: live, batches } = recordingJournal();
     const remote = receiver();
     let liveCalls = 0;
-    const first = await open(notebookStore(live), async (cmd) => {
-      liveCalls += 1;
-      return answer(remote, cmd.requestId);
-    });
+    const first = await open(
+      notebookStore(live, snapshotEvery),
+      async (cmd) => {
+        liveCalls += 1;
+        return answer(remote, cmd.requestId);
+      },
+    );
     await first.request("milk-1", "milk");
     await vi.waitFor(async () =>
       expect(await readLog(live)).toMatchObject({
@@ -601,12 +607,16 @@ describe.each(engines)("$engine, an answer without a note", ({ open }) => {
     expect(first.getState()).toEqual({ requests });
     await first.stop();
 
-    const woken = await wake(
-      open,
-      await cutWhere(batches, (log) => log.confirmed.length === 0),
-      remote,
-      100,
+    const journal = await cutWhere(
+      batches,
+      (log) => log.pending.length === 0 && log.confirmed.length === 0,
     );
+    // Where the wake finds the failed answer: in the checkpoint, or by replaying the tail.
+    expect(await checkpointed(journal)).toEqual(
+      snapshotEvery === 1 ? { requests } : undefined,
+    );
+    expect((await readLog(journal)).surviving).toEqual([[1, "milk-1"]]);
+    const woken = await wake(open, journal, remote, snapshotEvery);
     expect(woken.live.getState()).toEqual({ requests });
     await woken.live.request("milk-1", "milk");
     expect(woken.live.getState()).toEqual({ requests });
@@ -631,7 +641,7 @@ describe.each(engines)("$engine, an answer without a note", ({ open }) => {
     const calls: unknown[] = [];
     const errors: unknown[] = [];
     const first = await open(
-      notebookStore(journal),
+      notebookStore(journal, snapshotEvery),
       async (cmd, id) => {
         calls.push([id, cmd.requestId]);
         remote.save(cmd.requestId);
@@ -654,7 +664,7 @@ describe.each(engines)("$engine, an answer without a note", ({ open }) => {
     });
     expect([...remote.notes]).toEqual([["milk-1", 7]]);
 
-    const woken = await wake(open, journal, remote, 100);
+    const woken = await wake(open, journal, remote, snapshotEvery);
     expect(await woken.settle()).toEqual({
       calls: [[1, "milk-1"]],
       notes: [["milk-1", 7]],
@@ -718,4 +728,51 @@ it.each([
   await last.stop();
   expect(Object.entries(last.getState().requests)).toEqual(stored);
   expect(saveOnce.mock.calls).toEqual(calls);
+});
+
+it("examples/save-note.ts reports each throw after the write, then recovers on a reopen", async () => {
+  const journal = memoryJournal();
+  const remote = receiver();
+  let readable = false;
+  const saveOnce = vi.fn(async (requestId: string, _text: string) => {
+    const note = remote.save(requestId);
+    if (!readable) throw new Error("the reply could not be parsed");
+    return note;
+  });
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  const onError = vi.fn();
+  const failure = new Error("the reply could not be parsed");
+
+  // With no callback the page's own sink logs it.
+  const first = await openNotebook(journal, saveOnce);
+  await first.dispatch(requested("milk-1", "milk"));
+  await first.stop();
+  expect(logged.mock.calls).toEqual([["notebook, interpret:", failure]]);
+
+  // The wake fails the same way, and the host's callback hears it.
+  const second = await openNotebook(journal, saveOnce, onError);
+  await second.stop();
+  expect(onError.mock.calls).toEqual([
+    [failure, expect.objectContaining({ phase: "interpret" })],
+  ]);
+  expect(second.getState().requests).toEqual({ "request:milk-1": saving() });
+  expect((await readLog(journal)).surviving).toEqual([[1, "milk-1"]]);
+
+  readable = true;
+  const third = await openNotebook(journal, saveOnce, onError);
+  await vi.waitFor(async () =>
+    expect(await readLog(journal)).toEqual({
+      admitted: [["milk-1", 7]],
+      applied: [["milk-1", 7]],
+      pending: [],
+      confirmed: [1],
+      surviving: [],
+    }),
+  );
+  await third.stop();
+  expect(third.getState().requests).toEqual({ "request:milk-1": saved(7) });
+  expect([...remote.notes]).toEqual([["milk-1", 7]]);
+  expect(saveOnce.mock.calls).toEqual(Array(3).fill(["milk-1", "milk"]));
+  expect(logged).toHaveBeenCalledTimes(1);
+  expect(onError).toHaveBeenCalledTimes(1);
 });

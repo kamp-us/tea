@@ -452,7 +452,7 @@ this request was answered.
 This notebook saves a note through a remote service. The block is a file of its own:
 
 ```ts
-import { Cmd, defineMachine } from "@kampus/tea";
+import { Cmd, defineMachine, type OnError } from "@kampus/tea";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { run } from "@kampus/tea/promise";
 import { z } from "zod";
@@ -568,13 +568,19 @@ export const notebookStore = (journal: Journal, snapshotEvery = 100) =>
     snapshotEvery,
   });
 
-/** `saveOnce` answers a repeated `requestId` with the note it already made. */
+/**
+ * `saveOnce` answers a repeated `requestId` with the note it already made.
+ * If it throws, `onError` hears of it and the save stays owed for the next wake.
+ */
 export const openNotebook = (
   journal: Journal,
   saveOnce: (requestId: string, text: string) => Promise<number>,
+  onError: OnError = (error, { phase }) =>
+    console.error(`notebook, ${phase}:`, error),
 ) =>
   run(notebook, {
     store: notebookStore(journal),
+    onError,
     interpret: {
       save: async (cmd, { ok }) =>
         ok({ note: await saveOnce(cmd.requestId, cmd.text) }),
@@ -633,6 +639,10 @@ fails, and how the handler ends decides what the wake does:
 | returns `ok(value)`, and `value` fails the `ok` schema | `needs_reconciling`, from `malformed_result` | retired, not called again |
 | throws, for example while parsing the reply | `saving`: the error goes to `onError`, there is no answer, and the delivery stays owed | called again with the same delivery id and `requestId` |
 | returns `err({ _tag: "rejected" })` | `rejected` | retired, not called again |
+
+`openNotebook` logs a throw with `console.error`; pass your own `onError` as its third argument
+to report it elsewhere. Watch that callback, because `dispatch` still resolves. Do not leave
+`onError` out of your own `run`: the default rethrows the error and can end the process.
 
 Return `rejected` only when the receiver definitely refused the write. After a throw, the
 repeat is safe only because the receiver answers the same `requestId` with the note it already
