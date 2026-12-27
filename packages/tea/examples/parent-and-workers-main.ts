@@ -29,7 +29,7 @@ export const program = Effect.gen(function* () {
   yield* Deferred.await(heardA);
   const state = parentRun.getState();
 
-  // Stops worker "b", then the parent, which stops before it hears of "b".
+  // Stops worker "b", then the parent, which may stop before it hears of "b".
   yield* Scope.close(parentScope, Exit.void);
   return state;
 });
