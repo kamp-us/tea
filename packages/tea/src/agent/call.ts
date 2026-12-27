@@ -191,6 +191,8 @@ function runCmdDef<P extends string, R>(
     ok: unchecked<R>(),
     err: ["port_rejected", "deadline_exceeded"],
     settledCmd: (cmd) => withoutPayload(cmd),
+    // `brainRunFrom` narrows `restore`: a Cmd logged whole is handed out as written only
+    // while the State waits on its call, and one with no id refuses the wake.
     loggedCmd: {
       keep: (cmd) => (requestOf === undefined ? cmd : withoutPayload(cmd)),
       restore: (kept, state) => {
@@ -269,13 +271,16 @@ export function brainRunFrom(source: {
   );
 }
 
+// The State `logUpdates` computes is not evidence here: this version skips a logged answer that has
+// no id, so a run that had read two documents can show none. The Cmd holds its prompt whole.
 const UNIDENTIFIED_CALL =
   'is a model call ("resilient_run") logged without a call id, by an earlier version of tea, ' +
   "so whether the run still waits on it cannot be known. This wake did not send it, and it is " +
-  "still owed. To reconcile it: keep this log; read the call with " +
-  "`logLedger(await store.readLog()).surviving()` and the run with `logUpdates`; check with " +
-  "the model provider whether the call was answered; then carry the work on in a new run with " +
-  "its own log";
+  "still owed. To reconcile it: keep this log unchanged; read the call, and the prompt it was " +
+  "logged with, from `logLedger(await store.readLog()).surviving()`; check your own records and " +
+  "the model provider's for whether it was answered; only then carry the work on, in a new run " +
+  "with its own log. Do not send it again on this error alone, and do not go by the State " +
+  "`logUpdates` shows: it can leave out answers that were logged without an id";
 
 /**
  * Read a settled failure as the typed {@link LlmErr}: the call's key and purpose

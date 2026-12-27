@@ -258,7 +258,7 @@ export async function expectWakeRefused(
   // Which delivery, why, and what to do.
   expect(reason).toContain(`owed delivery ${log.id} `);
   expect(reason).toContain("without a call id");
-  expect(reason).toContain("To reconcile it: keep this log");
+  expect(reason).toContain("To reconcile it: keep this log unchanged");
   expect(reason).toContain("logLedger(await store.readLog()).surviving()");
   expect(handed).toEqual([]);
   expect(errors).toEqual([]);
@@ -266,6 +266,16 @@ export async function expectWakeRefused(
 
   const after = await copy.store().readLog();
   expect(logLedger(after).surviving()).toEqual(owed);
+  // The owed Cmd holds the prompt whole, so it is what a reader reconciles from. The State a
+  // trace shows can be short of it: an answer logged with no id is skipped.
+  expect(owed[0]?.effect).toMatchObject({
+    input: {
+      payload: {
+        conversation: { turnCount: log.lostIn === "first-call" ? 0 : 2 },
+      },
+    },
+  });
+  expect(reason).toContain("do not go by the State `logUpdates` shows");
   const updates = logUpdates(wiredFor().machine as never, after as never);
   expect(updates.at(-1)?.cmds).toEqual([owed[0]?.effect]);
 }

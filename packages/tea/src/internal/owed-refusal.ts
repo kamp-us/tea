@@ -17,7 +17,7 @@ import type { AnyCmdDef } from "../pure/core";
 type OwedRefusal = (owed: unknown) => string | null;
 
 // `Symbol.for`, never `Symbol`: two copies of this module must read the same key.
-const owedRefusal = Symbol.for("@kampus/tea/owedRefusal");
+const owedRefusal = Symbol.for("~kampus/tea/owedRefusal");
 
 /** Give `def` its refusal, and return it. */
 export function refusingOwed<D extends AnyCmdDef>(
