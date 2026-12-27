@@ -124,7 +124,7 @@
     "api:ratchet": "node scripts/api-ratchet.mjs",
     "docs:reference:check": "pnpm run docs:reference:strays && pnpm run docs:reference && git diff --exit-code -- docs/reference",
     "docs:agents": "TEA_DOCS_WRITE=1 vitest run src/docs/agents/generate-agents.test.ts",
-    "docs:agents:check": "pnpm run docs:agents && git diff --exit-code -- AGENTS.md",
+    "docs:agents:check": "pnpm run docs:agents && git diff --exit-code -- AGENTS.md docs/README.md",
     "prepublishOnly": "NODE_OPTIONS=--max-old-space-size=8192 tsup && node scripts/verify-exports.mjs",
     "verify:exports": "node scripts/verify-exports.mjs",
     "verify-optional-peer-install": "node scripts/verify-optional-peer-install.mjs"

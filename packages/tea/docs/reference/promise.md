@@ -229,6 +229,10 @@ function recover<
 ): ((cmd: C, ctx: Ctx, dispatch?: D) => Promise<NoInfer<A>>) & RecoveryDeclared<never>
 ```
 
+Recommended for:
+
+- [A run on a log store is refused because an operation does not say what a restart may do](../README.md#recovery)
+
 <a id="RecoveryAnswer"></a>
 
 ### `RecoveryAnswer`

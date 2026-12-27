@@ -55,6 +55,10 @@ guides use are each defined in the [glossary](../glossary.md).
 - [Import once with a saved answer](./import-once-with-a-saved-answer.md) — on
   the Effect engine, save an import's result as answer part 1, so a wake that
   lost the log's acknowledgement does not import again.
+- [Restart a Node run without repeating a write](./restart-a-node-run.md) — kill
+  a process part way, read its `fileJournal` log from a new one without acting,
+  then wake it: ask the receiver about each unanswered write by its key, and send
+  nothing again that cannot be looked up.
 - [Reopen an investigation with retained history](./reopen-a-retained-case.md) —
   run a file-journal case, recover settled evidence after completion, and attach
   a client to complete committed views.

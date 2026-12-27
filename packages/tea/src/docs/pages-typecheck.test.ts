@@ -104,6 +104,7 @@ const PAGES: readonly Page[] = [
     // `typecheck:consumers` compiles against the built package.
     skip: ["## 9. Retire a save the log already answers"],
   },
+  { path: "docs/how-to/restart-a-node-run.md" },
   {
     path: "docs/how-to/run-many-machines.md",
     files: [
