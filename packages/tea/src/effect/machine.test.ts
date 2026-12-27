@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect";
 import { describe, expect, it } from "vitest";
-import { replay } from "../index";
+import { applyCell, defineMachine, replay } from "../index";
 import { memoryStore } from "../mem";
 import {
   CounterModel,
@@ -99,6 +99,86 @@ describe("Machine.make", () => {
     for (let attempt = 0; attempt < 3; attempt++) {
       expect(await scenario.execute()).toEqual(scenario.expected);
     }
+  });
+
+  describe("returns the machine defineMachine built", () => {
+    const Review = Schema.Union([
+      Schema.Struct({ _tag: Schema.Literal("draft"), text: Schema.String }),
+      Schema.Struct({ _tag: Schema.Literal("sent"), text: Schema.String }),
+    ]);
+    const ReviewMsg = Schema.Union([
+      Schema.Struct({ _tag: Schema.Literal("edit"), text: Schema.String }),
+      Schema.Struct({ _tag: Schema.Literal("send") }),
+    ]);
+    const start: readonly [typeof Review.Type, readonly never[]] = [
+      { _tag: "draft", text: "" },
+      [],
+    ];
+    const spec = {
+      init: () => start,
+      update: {
+        draft: {
+          edit: (
+            state: Extract<typeof Review.Type, { _tag: "draft" }>,
+            msg: Extract<typeof ReviewMsg.Type, { _tag: "edit" }>,
+          ) => [{ ...state, text: msg.text }, []] as const,
+          send: (state: Extract<typeof Review.Type, { _tag: "draft" }>) =>
+            [{ _tag: "sent", text: state.text }, []] as const,
+        },
+        sent: {},
+      },
+    };
+    const phased = Machine.make({
+      model: Review,
+      msg: ReviewMsg,
+      cmds: [],
+      ...spec,
+    });
+
+    it.each([
+      ["phased", phased, Review, ReviewMsg, "transitions"],
+      ["flat", counter, CounterModel, CounterMsg, "reducer"],
+    ] as const)("%s: tagged, with both schemas, and defined once", (_name, machine, model, msg, form) => {
+      expect(machine.__form).toBe(form);
+      expect(Object.keys(machine)).not.toContain("__form");
+      expect(machine.model).toBe(model);
+      expect(machine.msg).toBe(msg);
+      // Defining it again gives the same machine, so `init` is wrapped once.
+      const { init } = machine;
+      expect(defineMachine(machine as never)).toBe(machine);
+      expect(machine.init).toBe(init);
+    });
+
+    it("makes a machine per call and leaves the parts it was given alone", () => {
+      const { init, update } = spec;
+      const other = Machine.make({
+        model: Review,
+        msg: ReviewMsg,
+        cmds: [],
+        ...spec,
+      });
+      expect(other).not.toBe(phased);
+      expect(other.update).toBe(update);
+      expect(spec.init).toBe(init);
+      expect(Object.getOwnPropertyNames(spec)).toEqual(["init", "update"]);
+      expect(phased.init(null, {})).toBe(start);
+    });
+
+    it("runs a phased machine, and still refuses a cell it lacks", async () => {
+      const sent = await Effect.runPromise(
+        Effect.gen(function* () {
+          const handle = yield* run(phased, {});
+          const runtime = yield* handle.ready;
+          yield* runtime.dispatch({ _tag: "edit", text: "hello" });
+          yield* runtime.dispatch({ _tag: "send" });
+          return runtime.getState();
+        }).pipe(Effect.scoped),
+      );
+      expect(sent).toEqual({ _tag: "sent", text: "hello" });
+      expect(() => applyCell(phased, sent, { _tag: "send" })).toThrow(
+        /no update cell/,
+      );
+    });
   });
 
   it("runs a schema-declared ticket desk repeatedly with three commands", async () => {
