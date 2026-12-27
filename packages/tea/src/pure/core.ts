@@ -1190,12 +1190,10 @@ function stateNameOf(state: unknown): string {
 // so a caller can `.includes` the result without a null check.
 //
 // A phase NAME is not a state value: a string has no `_tag`, so it reads no row
-// and the answer would be `[]` whatever that phase handles. `NotPhaseName` refuses
-// one at compile time when the machine's own State says every state is tagged.
-// It refuses nothing else. A partial `{ _tag }`, a nullish state, a State that
-// is itself a string and a bare `{ update }` record all pass as before. A flat
-// reducer over a tagged State is refused a string too: `Machine` does not record
-// the update form in its type, and a string is not one of its states either.
+// and the answer would be `[]` whatever that phase handles. `StateArg` refuses an
+// argument inferred as a string when the machine's own State says every state is
+// tagged. A flat reducer over a tagged State is refused one too: `Machine` does
+// not record the update form in its type.
 
 /** What an inspection reads of a machine. */
 type InspectedTable = { update: object; __form?: UpdateForm };
@@ -1207,37 +1205,39 @@ type DeclaredState<T> = T extends {
   ? State
   : unknown;
 
-// `S` as given, unless it may be a string where the machine's State is tagged.
-// The refusal is written inline, with no alias, because its key IS the
-// diagnostic: a named type would print as its name.
+// `S` as the caller gave it, or the refusal. Three things hold it together:
 //
-// The two leading branches, and the `{ _tag }`, `null` and `undefined` beside
-// this type in the signature, are for GENERIC callers, whose conditional
-// TypeScript cannot resolve yet: an `unknown`, a value of the machine's own
-// `S`, or a `T extends { _tag: string }` still passes.
-type NotPhaseName<S, T> = [unknown] extends [S]
+//   - It is the WHOLE parameter type. Beside other union members, TypeScript
+//     infers `S` from one member of a union argument and refuses the rest.
+//   - `Init` is `unknown` for a table with no `init`, even where the table is a
+//     caller's own type parameter, so a generic inspection helper resolves here.
+//   - Where a caller's `S` cannot be resolved, TypeScript asks for a value that
+//     fits every branch, so the refusal admits what is certainly not a name.
+//
+// The machine parameter reads the table twice: as `T`, which keeps the State of
+// each member of a union of machines, and for `Init`. The `InspectedTable`
+// beside `Init` accepts any `init` at all, so reading it refuses no machine.
+//
+// A written type argument is believed: `acceptedTypes<string>(machine, name)`
+// infers no `Init`, so nothing is checked beyond `S`.
+//
+// The refusal has no alias, because its key IS the diagnostic: a named type
+// would print as its name.
+type StateArg<S, T, Init> = [unknown] extends [Init]
   ? S
-  : [S] extends [DeclaredState<T>]
+  : [Extract<S, string>] extends [never]
     ? S
-    : [DeclaredState<T>] extends [{ readonly _tag: string }]
-      ? [Extract<S, string>] extends [never]
-        ? S
-        : {
-            readonly "acceptedTypes takes a State value. To ask by phase name, call acceptsOf(machine, stateType)": never;
-          }
-      : S;
-
-// `acceptedTypes<string>(machine, name)` infers no `T`, so its default carries
-// the same refusal: a bare table, a machine whose own State takes an `S`, or a
-// flat table is let through, and a typed phased machine is none of them.
-type TableFor<S> = [Extract<S, string>] extends [never]
-  ? InspectedTable
-  : InspectedTable &
-      (
-        | { init?: undefined }
-        | { init: (loaded: S, ctx: never) => unknown }
-        | { update: Readonly<Record<string, (...args: never) => unknown>> }
-      );
+    : [S] extends [DeclaredState<T> | null | undefined]
+      ? S
+      : [DeclaredState<T>] extends [{ readonly _tag: string }]
+        ?
+            | { readonly _tag: string }
+            | null
+            | undefined
+            | {
+                readonly "acceptedTypes takes a State value. To ask by phase name, call acceptsOf(machine, stateType)": never;
+              }
+        : S;
 
 /**
  * The Msg types this machine would accept in this state — the same set a
@@ -1248,13 +1248,18 @@ type TableFor<S> = [Extract<S, string>] extends [never]
  * at all, or no state value at all.
  *
  * It takes the State value, or as little of it as `{ _tag: "closed" }`. When
- * you hold only the phase name, call `acceptsOf(machine, "closed")`; a typed
- * machine with a tagged State refuses a string here. For every Msg type the
- * machine handles across all of its phases, call `msgKeysOf(machine)`.
+ * you hold only the phase name, call `acceptsOf(machine, "closed")`; passing the
+ * name here is a compile error for a typed machine with a tagged State. For
+ * every Msg type the machine handles across all of its phases, call
+ * `msgKeysOf(machine)`.
  */
-export function acceptedTypes<S, T extends InspectedTable = TableFor<S>>(
-  machine: T,
-  state: { readonly _tag: string } | null | undefined | NotPhaseName<S, T>,
+export function acceptedTypes<
+  S,
+  T extends InspectedTable = InspectedTable,
+  Init = unknown,
+>(
+  machine: T & (InspectedTable | { init?: Init }),
+  state: StateArg<S, T, Init>,
 ): readonly string[] {
   if (state === undefined || state === null) return [];
   return cellKeysOf(cellsFor(machine, state).cells);

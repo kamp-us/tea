@@ -65,13 +65,7 @@ acceptedTypes(doc, text);
 acceptedTypes(doc, branded);
 // @ts-expect-error — nor a value that may be a name.
 acceptedTypes(doc, stateOrName);
-// @ts-expect-error — writing the type argument does not open it.
-acceptedTypes<string>(doc, "closed");
-// @ts-expect-error — nor writing the literal.
-acceptedTypes<"closed">(doc, "closed");
-// @ts-expect-error — nor a union that holds one.
-acceptedTypes<Doc | "closed">(doc, "closed");
-// @ts-expect-error — nor widening the State to every tag.
+// @ts-expect-error — nor where the type argument is the State itself.
 acceptedTypes<Doc>(doc, "closed");
 
 // ── 2. the corrected calls ──────────────────────────────────────────────────
@@ -96,6 +90,11 @@ acceptedTypes<Doc>(doc, state);
 acceptedTypes<{ _tag: "closed" }>(doc, { _tag: "closed" });
 acceptedTypes<Doc | null>(doc, maybeState ?? null);
 acceptedTypes<unknown>(doc, state);
+
+// An explicit argument type is the caller's own claim, and it is believed.
+acceptedTypes<string>(doc, "closed");
+// biome-ignore lint/complexity/noBannedTypes: `{}` is the case under test.
+acceptedTypes<{}>(doc, "closed");
 
 // ── 4. a State that is a string, or may be one, takes a string ──────────────
 
@@ -185,7 +184,10 @@ export function anyMachine<T extends { update: object }, S>(
 ): void {
   acceptedTypes(machine, unknownState);
   acceptedTypes(machine, { _tag: "closed" });
-  acceptedTypes({ update: machine.update }, s);
+  acceptedTypes(machine, s);
+  acceptedTypes(machine, text);
+  acceptedTypes(machine, k);
+  acceptedTypes<S>(machine, s);
 }
 export function onDoc<S extends { _tag: string }>(s: S): void {
   acceptedTypes(doc, s);
@@ -195,3 +197,72 @@ export function onDocUnconstrained<S>(s: S): void {
   acceptedTypes(doc, s);
   acceptedTypes(doc, s as unknown);
 }
+
+// ── 8. a union argument is inferred whole, not one member at a time ─────────
+
+type K =
+  | { readonly kind: "a"; readonly n: number }
+  | { readonly kind: "b"; readonly s: string };
+type Id =
+  | (string & { readonly __brand: "user" })
+  | (string & { readonly __brand: "team" });
+declare const k: K;
+declare const maybeK: K | null | undefined;
+declare const scalar: string | number;
+declare const id: Id;
+declare const flatK: Plain<K>;
+declare const flatScalar: Plain<string | number>;
+declare const flatId: Plain<Id>;
+
+acceptedTypes(flatK, k);
+acceptedTypes(flatK, maybeK);
+acceptedTypes<K>(flatK, k);
+acceptedTypes(flatScalar, scalar);
+acceptedTypes(flatScalar, "closed");
+acceptedTypes(flatId, id);
+acceptedTypes(bare, k);
+acceptedTypes(bare, maybeK);
+acceptedTypes(bare, scalar);
+acceptedTypes(bare, id);
+acceptedTypes(bare, stateOrName);
+acceptedTypes(doc, k);
+// @ts-expect-error — a union that may be a string is no tagged State.
+acceptedTypes(doc, scalar);
+// @ts-expect-error — nor is a union of branded names.
+acceptedTypes(doc, id);
+
+// ── 9. generic callers over a bare table, a flat State and a known machine ──
+
+export function bareTable<S>(s: S): void {
+  acceptedTypes(bare, s);
+  acceptedTypes({ update: {} }, s);
+}
+export function stampedTable<
+  T extends { update: object; __form?: "reducer" | "transitions" },
+  S,
+>(machine: T, s: S): readonly string[] {
+  return acceptedTypes(machine, s);
+}
+export function flatState<S>(s: S): void {
+  acceptedTypes(flatK, s);
+  acceptedTypes(words, s);
+}
+export function flatName<S extends string>(machine: Plain<S>, s: S): void {
+  acceptedTypes(machine, s);
+  acceptedTypes(words, s);
+}
+export function docLike<T extends Plain<Doc>>(machine: T): void {
+  acceptedTypes(machine, state);
+  acceptedTypes(machine, { _tag: "closed" });
+  // @ts-expect-error — `T` is known to be a machine with a tagged State.
+  acceptedTypes(machine, "closed");
+}
+export function unrelated<S>(machine: Plain<S>, s: Doc | null): void {
+  acceptedTypes(machine, s);
+  // @ts-expect-error — `S` may be tagged, and a string is not known to be one.
+  acceptedTypes(machine, text);
+}
+const stringQuery: (machine: { update: object }, state: string) => unknown =
+  acceptedTypes;
+void stringQuery;
+stampedTable(doc, state);

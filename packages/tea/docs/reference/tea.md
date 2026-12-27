@@ -237,9 +237,13 @@ function absurd(x: never): never
 ### `acceptedTypes`
 
 ```ts
-function acceptedTypes<S, T extends InspectedTable = TableFor<S>>(
-  machine: T,
-  state: { readonly _tag: string } | NotPhaseName<S, T> | null | undefined,
+function acceptedTypes<
+  S,
+  T extends InspectedTable = InspectedTable,
+  Init = unknown,
+>(
+  machine: T & (InspectedTable | { init?: Init }),
+  state: StateArg<S, T, Init>,
 ): readonly string[]
 ```
 
