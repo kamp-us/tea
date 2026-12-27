@@ -75,4 +75,27 @@ describe("docs/explanation/export-tiers.md agrees with MAINTAINING.md", async ()
     expect(named(maintaining)).toContain("LogGuard");
     expect(named(page)).toEqual(named(maintaining));
   });
+
+  it("names the root's experimental log reads, which its reference page stamps the same", async () => {
+    const named = (text: string) =>
+      [
+        ...(text
+          .split("\n\n")
+          .find((paragraph) => paragraph.startsWith("`logOwed`"))
+          ?.matchAll(/`(log\w+|Stored\w+)`/g) ?? []),
+      ]
+        .map((mention) => mention[1])
+        .sort();
+    const stamps = [
+      ...(await read("docs/reference/tea.md")).matchAll(
+        /^\| \[`(log\w+|Stored\w+)`\]\([^)]+\) \| \w+ \| experimental \|/gm,
+      ),
+    ]
+      .map((row) => row[1])
+      .sort();
+
+    expect(stamps).toContain("logOwed");
+    expect(named(maintaining)).toEqual(stamps);
+    expect(named(page)).toEqual(stamps);
+  });
 });

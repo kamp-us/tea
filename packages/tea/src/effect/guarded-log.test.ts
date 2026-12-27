@@ -12,8 +12,12 @@ import {
   type DispatchOptions,
   defineMachine,
   type LoggedStore,
+  logBirth,
   logLedger,
+  logOwed,
   logState,
+  logStepCount,
+  logSteps,
   type Owed,
   owed,
   type Settled,
@@ -236,6 +240,9 @@ describe("one store operation runs its guard once", () => {
   const operations: Record<string, (store: Store) => Promise<unknown>> = {
     readLog: (store) => store.readLog(),
     logState: (store) => logState(machine, store),
+    logOwed: (store) => logOwed(store),
+    logStepCount: (store) => logStepCount(store),
+    logBirth: (store) => logBirth(store),
     "a new message": (store) => store.appendMessage(message("new", 2)),
     "a kept message": (store) => store.appendMessage(message("kept", 1)),
     "a commit": (store) =>
@@ -292,6 +299,150 @@ describe("one store operation runs its guard once", () => {
     await Promise.all(started);
     expect(at.entered).toBe(started.length);
     expect(at.inside).toBe(false);
+  });
+});
+
+describe("logSteps asks the guard for every step it gives", () => {
+  /** A log of `count` applied steps, and a guarded store over it that has written nothing. */
+  const history = async (count = 400) => {
+    const inner = memoryJournal({ fenced: true });
+    const writer = await engines.promise(open(inner, undefined, 10), async () =>
+      owed(),
+    );
+    for (let n = 1; n <= count; n++) await writer.dispatch(step(n));
+    await writer.stop();
+    const { journal, calls } = counted(inner);
+    const { at, guard } = lease();
+    return { inner, calls, at, store: open(journal, guard, 10) };
+  };
+  const refused = async (reading: Promise<unknown>) => {
+    const error = await failure(reading);
+    expect(error).toBeInstanceOf(LeaseLost);
+    expect((error as Error).message).toBe("B");
+  };
+
+  it("is refused before any journal call, and again once an earlier read has cached the way there", async () => {
+    const { store, calls, at } = await history();
+    const read = () => logSteps(machine, store, { fromSeq: 205, toSeq: 207 });
+    at.owner = "B";
+    await refused(read().next());
+    expect(calls.n).toBe(0);
+    at.owner = "A";
+    const seen: number[] = [];
+    for await (const { seq } of read()) seen.push(seq);
+    expect(seen).toEqual([205, 206, 207]);
+    const cold = calls.n;
+    calls.n = 0;
+    for await (const _ of read());
+    expect(calls.n).toBeLessThan(cold);
+    calls.n = 0;
+    at.owner = "B";
+    await refused(read().next());
+    expect(calls.n).toBe(0);
+  });
+
+  it("refuses the next step wherever the lease moved, the steps already in memory included", async () => {
+    const { store, calls, at } = await history();
+    const reads: number[] = [];
+    const steps = logSteps(machine, store, { fromSeq: 205, toSeq: 212 });
+    for (let seq = 205; seq <= 212; seq++) {
+      calls.n = 0;
+      expect((await steps.next()).value?.seq).toBe(seq);
+      if (seq > 205) reads.push(calls.n);
+    }
+    // A step is a message and its commit, so a page of four frames gives two.
+    expect(reads.filter((n) => n === 0).length).toBeGreaterThan(0);
+    expect(reads.filter((n) => n === 1).length).toBeGreaterThan(0);
+    expect(Math.max(...reads)).toBe(1);
+
+    for (let last = 205; last < 212; last++) {
+      const read = logSteps(machine, store, { fromSeq: 205, toSeq: 212 });
+      for (let seq = 205; seq <= last; seq++)
+        expect((await read.next()).value?.seq).toBe(seq);
+      calls.n = 0;
+      at.owner = "B";
+      await refused(read.next());
+      expect(calls.n).toBe(0);
+      at.owner = "A";
+      // A generator that threw is over; a new one reads on under the lease.
+      expect(await read.next()).toEqual({ value: undefined, done: true });
+    }
+  });
+
+  it("does not say the log ended to a host that lost the lease after its last step", async () => {
+    const { store, at } = await history(20);
+    const read = logSteps(machine, store, { fromSeq: 20 });
+    expect((await read.next()).value?.seq).toBe(20);
+    at.owner = "B";
+    await refused(read.next());
+  });
+
+  it("holds nothing while a step is in use: other operations finish, an early exit ends it, and a new read works", async () => {
+    const { store, at } = await history();
+    const steps = logSteps(machine, store, { fromSeq: 205, toSeq: 207 });
+    expect((await steps.next()).value?.seq).toBe(205);
+    expect(at.inside).toBe(false);
+    // Each would wait forever on a slot the suspended read held.
+    expect(await logStepCount(store)).toBe(400);
+    expect((await store.appendMessage(message("beside", 1))).appended).toBe(
+      true,
+    );
+    const other = logSteps(machine, store, { fromSeq: 300, toSeq: 300 });
+    expect((await other.next()).value?.seq).toBe(300);
+    expect((await steps.next()).value?.seq).toBe(206);
+    at.entered = 0;
+    expect((await steps.return(undefined)).done).toBe(true);
+    expect((await steps.next()).done).toBe(true);
+    expect(at.entered).toBe(0);
+    for await (const { seq } of logSteps(machine, store, { fromSeq: 399 })) {
+      expect(seq).toBe(399);
+      break;
+    }
+    expect(await logState(machine, store)).toHaveLength(400);
+  });
+
+  it("asks the guard for each step, apart from what it reads of the journal", async () => {
+    const { store, calls, at } = await history();
+    for await (const _ of logSteps(machine, store, { toSeq: 40 }));
+    // One read of the head, then a page of four frames for every two steps.
+    expect(calls.n).toBeLessThanOrEqual(1 + 21);
+    // The start and each page are asked for once, and each step that came from memory.
+    expect(at.entered).toBeGreaterThanOrEqual(40);
+    expect(at.entered).toBeLessThanOrEqual(calls.n + 40);
+  });
+
+  it("a refusal after the read keeps its steps, and a retried read gives each step once", async () => {
+    const { inner } = await history(20);
+    let owner = "A";
+    const after = open(inner, async (operation) => {
+      const result = await operation();
+      if (owner !== "A") throw new LeaseLost(owner);
+      return result;
+    });
+    owner = "B";
+    await refused(logSteps(machine, after).next());
+
+    let fail = true;
+    const { journal } = counted(inner);
+    const flaky: FencedJournal = {
+      ...journal,
+      read: async (...args) => {
+        fail = !fail;
+        if (fail) throw new Error("the disk is away");
+        return journal.read(...args);
+      },
+    };
+    const retrying = open(flaky, async (operation) => {
+      for (let left = 5; ; left--)
+        try {
+          return await operation();
+        } catch (error) {
+          if (left === 0) throw error;
+        }
+    });
+    const seen: number[] = [];
+    for await (const { seq } of logSteps(machine, retrying)) seen.push(seq);
+    expect(seen).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
   });
 });
 
