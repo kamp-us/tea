@@ -830,7 +830,17 @@ export interface LogRead<S, M, C> {
 /** The canonical admission and whether it was newly appended. */
 export interface LogAppend<M> {
   readonly version: number;
+  /**
+   * `false` when the log already had this message, so nothing was written. The engine then
+   * tells from `entry.seq` alone whether it still has to apply the message.
+   */
   readonly appended: boolean;
+  /**
+   * The admission as the log holds it. For a message the log keeps, pending or applied,
+   * `seq` is the exact position of its first admission, the one `readLog()` gives it. It is
+   * `0` only for a repeat whose message is settled and dropped from the store, never for a
+   * pending one: the engine takes `0` as settled, and this run would not apply the message.
+   */
   readonly entry: PersistedLogRecord<LogMessage<M>>;
 }
 /** An atomic birth or source transition request. */

@@ -41,6 +41,7 @@ const examples = [
   "examples/journal-store.ts",
   "examples/row-store.ts",
   "examples/live-search-walk.ts",
+  "examples/guarded-log-effect.ts",
 ];
 execFileSync(
   "pnpm",

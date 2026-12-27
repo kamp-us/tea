@@ -58,7 +58,7 @@ own — the table is per subpath, and a per-export list here would drift the mom
 split. So a new agent-layer export is `experimental`, on `./agent`'s promise,
 and graduates with the rest of the layer rather than separately.
 
-`eventSourcedStore`, `rowStore`, `RowPort` and `RowStoreOptions`, and the journal contract types
+`eventSourcedStore`, `LogGuard`, `rowStore`, `RowPort` and `RowStoreOptions`, and the journal contract types
 on `./persistence`, `memoryJournal` on `./mem`, and `journalConformance`, `JournalKitFixture`,
 `JournalKitFactory`, `KitResult`, `KitCase` and `KitOptions` on `./testing/pbt`
 carry `@experimental` independently of the containing

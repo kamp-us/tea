@@ -50,6 +50,9 @@ guides use are each defined in the [glossary](../glossary.md).
 - [Reopen an investigation with retained history](./reopen-a-retained-case.md) —
   run a file-journal case, recover settled evidence after completion, and attach
   a client to complete committed views.
+- [Guard every operation of a logged store](./guard-a-logged-store.md) — pass
+  `eventSourcedStore` a `guard` that checks your lease around each read, write and
+  repeated save, and keep the in-memory view a wrapper loses.
 - [Deploy an agent to a Durable Object](./deploy-an-agent-to-a-durable-object.md) —
   run a `defineAgent` [agent](../glossary.md#agent) inside a Cloudflare Durable Object with `doStore`
   as its `Store`, so an eviction mid-run resumes on the next request instead of

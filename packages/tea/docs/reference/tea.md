@@ -1793,7 +1793,17 @@ interface ListenerTarget<Args extends readonly unknown[], S extends Sub, Ctx> {
 
 ```ts
 interface LogAppend<M> {
+  /**
+   * `false` when the log already had this message, so nothing was written. The engine then
+   * tells from `entry.seq` alone whether it still has to apply the message.
+   */
   readonly appended: boolean;
+  /**
+   * The admission as the log holds it. For a message the log keeps, pending or applied,
+   * `seq` is the exact position of its first admission, the one `readLog()` gives it. It is
+   * `0` only for a repeat whose message is settled and dropped from the store, never for a
+   * pending one: the engine takes `0` as settled, and this run would not apply the message.
+   */
   readonly entry: PersistedLogRecord<LogMessage<M>>;
   readonly version: number;
 }
@@ -1860,9 +1870,10 @@ interface LoggedCmd<C> {
   readonly keep: (cmd: C) => C;
   /**
    * The Cmd to run, from the one the log kept and the State the run holds when
-   * it hands the Cmd out: right after the step that issued it, or on a wake.
-   * Returns `null` when that State no longer asks for the Cmd, and a wake then
-   * confirms the delivery without running it. That holds for a Cmd that was
+   * it hands the Cmd out: right after the step that issued it, on a wake, or on a
+   * repeat of an input whose Cmd a refused read kept from starting.
+   * Returns `null` when that State no longer asks for the Cmd, and a wake or such a
+   * repeat then confirms the delivery without running it. That holds for a Cmd that was
    * written whole too: it comes back as it is only while the State asks for it,
    * where the def can tell.
    */

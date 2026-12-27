@@ -302,7 +302,8 @@ A `Cmd.define`d def says what the log leaves out with `loggedCmd: { keep, restor
 `keep(cmd)` is the Cmd the log writes, and `restore(kept, state)` is the Cmd the handler
 runs, built from the State the run holds when it hands the Cmd out, right after the step and
 on a wake. `restore` answers `null` when the State no longer asks for the Cmd, and a wake
-then confirms the delivery without running it; right after the step that issued the Cmd a
+then confirms the delivery without running it, as does
+[a repeat that offers a Cmd that never started](./guard-a-logged-store.md#what-the-guard-covers); right after the step that issued the Cmd a
 `null` means `restore` is not the inverse of `keep`, and the run reports a failed delivery
 (the dispatch rejects, the delivery stays owed) instead of dropping the work. In development
 each step checks that `restore(keep(cmd), State)` is `cmd` and refuses it before it is

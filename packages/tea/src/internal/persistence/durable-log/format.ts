@@ -42,6 +42,8 @@ export type Recovery<S, M, C> =
       readonly replay: readonly ReplayMessage<M>[];
       readonly pending: readonly LogMessage<M>[];
       readonly owed: readonly OwedEffect<C>[];
+      /** The log's last position. */
+      readonly version: number;
       /** How many steps the whole log has applied. */
       readonly applied: number;
     };
@@ -56,11 +58,16 @@ export type DurableView<S, M, C> = {
   /** The message the log keeps under this input id, inside the repeat window. */
   admitted(inputId: string): Promise<LogMessage<M> | null>;
   /**
-   * Whether the message under this input id is on the log and not yet applied or
-   * receipted. An `appendMessage` answering `appended: false` says only that the
-   * log already holds the id; this tells a won retry (still pending) from a repeat.
+   * Run the store's guard over nothing. Only a guarded store has it: the engine calls it
+   * for a repeated admission it can answer from memory, which otherwise makes no store call.
    */
-  pending(inputId: string): Promise<boolean>;
+  check?(): Promise<void>;
+  /**
+   * Whether appending this message would write nothing, because the log already keeps it.
+   * Only a guarded store has it. It answers from memory, without the guard, so it says how a
+   * failed append is to be read and never answers a caller.
+   */
+  keeps?(message: LogMessage<M>): boolean;
 };
 
 /** Internal capability of a store that keeps a projection. */
@@ -91,7 +98,12 @@ export function durableViewOf<S, M, C>(
           pending: p.pending.map(({ record }) => record),
           owed: p.owed,
         });
-        return { birth: true, ...held, applied: p.applied };
+        return {
+          birth: true,
+          ...held,
+          version: p.version,
+          applied: p.applied,
+        };
       }),
     owes: (id) =>
       read(({ projection }) =>
@@ -105,10 +117,6 @@ export function durableViewOf<S, M, C>(
       ),
     admitted: (inputId) =>
       read(({ admitted }) => structuredClone(admitted(inputId))),
-    pending: (inputId) =>
-      read(({ projection }) =>
-        projection.pending.some(({ record }) => record.id === inputId),
-      ),
   };
 }
 
