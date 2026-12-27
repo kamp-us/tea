@@ -70,15 +70,17 @@ function answerCell(
   from: ReferenceInputs,
   link: (path: string) => string,
 ): string {
-  const home = exampleHome(rule, from.recommendations);
   if (rule.example === undefined) return `[Read](${link(rule.page)}) (partial)`;
+  if (typeof rule.example !== "string")
+    return `[Read and run](${link(rule.page)}) (steps 1–${rule.example.steps})`;
+  const home = exampleHome(rule, from.recommendations);
   return home === undefined || home === rule.page
     ? `[Read and run](${link(rule.page)})`
     : `[Read](${link(rule.page)}), [run](${link(home)})`;
 }
 
 const LEGEND = [
-  "**run** marks a complete program: copy it whole. On a how-to page, join its `ts` blocks in order.",
+  "**run** marks a complete program: copy it whole. Where steps are named, join the `ts` blocks of those steps in order.",
   "**(partial)** marks fragments, steps or a declaration, where you supply the rest.",
 ].join(" ");
 
@@ -377,6 +379,27 @@ describe("coding agent guide", { timeout: 60_000 }, () => {
       const readme = renderReadme(docs.get("docs/README.md") ?? "");
       expect(readme).toContain('`import { Cmd } from "@kampus/tea";`');
       expect(readme).toContain("import { type Journal, eventSourcedStore }");
+    });
+
+    it("a page's program is its named steps, and no later fragment", async () => {
+      const { pageProgram } = await import(
+        /* @vite-ignore */ join(ROOT, "scripts/verify-discovery.mjs")
+      );
+      for (const { page, example } of rules as readonly Rule[]) {
+        if (typeof example !== "object") continue;
+        const text = docs.get(page.split("#")[0] ?? "") ?? "";
+        const program = pageProgram(text, example.steps);
+        expect(program, page).toContain('from "@kampus/tea"');
+        const fragment = "```ts\nuser_edited: (s) => [s, []],\n```\n";
+        for (const heading of [`${example.steps + 1}. Next`, "Aside"])
+          expect(
+            pageProgram(`${text}\n## ${heading}\n\n${fragment}`, example.steps),
+          ).toBe(program);
+        // Inside a named step it is part of the program, so the gate sees it.
+        const inside = text.replace(/^(## 1\. .*)$/m, `$1\n\n${fragment}`);
+        expect(pageProgram(inside, example.steps)).toContain("user_edited");
+        expect(() => pageProgram(text, 99)).toThrow(/no step/);
+      }
     });
 
     it.each([

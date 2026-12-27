@@ -542,7 +542,7 @@ export function exampleHome(
   rule: Rule,
   recommendations: readonly Rule[],
 ): string | undefined {
-  if (rule.example === undefined || rule.example === "page") return undefined;
+  if (typeof rule.example !== "string") return undefined;
   const owner = recommendations.find((r) => r.example === rule.example) ?? rule;
   return `docs/reference/${moduleOf(owner.from).file}#${usedSymbols(owner)[0]}`;
 }
@@ -566,7 +566,10 @@ function renderRecommendations(
     const here = `docs/reference/${entry.file}#${symbol}`;
     const printed = new Set(
       found.flatMap((r) =>
-        exampleHome(r, recommendations) === here ? [r.example ?? ""] : [],
+        typeof r.example === "string" &&
+        exampleHome(r, recommendations) === here
+          ? [r.example]
+          : [],
       ),
     );
     for (const file of printed) {
@@ -765,7 +768,7 @@ export interface ReferenceInputs {
 export async function loadReferenceInputs(): Promise<ReferenceInputs> {
   const files = new Set(
     rules.flatMap((r: Rule) =>
-      r.example === undefined || r.example === "page" ? [] : [r.example],
+      typeof r.example === "string" ? [r.example] : [],
     ),
   );
   const [modules, pkg, maintaining, examples] = await Promise.all([

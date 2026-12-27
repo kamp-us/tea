@@ -32,8 +32,9 @@ const PAGE_CHECKS = {
     "Err []\n",
   ],
   "docs/how-to/ignore-a-late-answer.md": [
-    "console.log(JSON.stringify([broken, fixed, manual].map((s) => s.results[0])));",
-    '["result 1","result 3","result 3"]\n',
+    `console.log(JSON.stringify([broken, fixed, manual].map((s) => s.results[0])));
+console.log([oldReply, newReply].map((m) => matchesIdentity(definedSearch.identity, latestState, m)).join());`,
+    '["result 1","result 3","result 3"]\nfalse,true\n',
   ],
 };
 
@@ -52,6 +53,21 @@ function sectionAt(text, anchor) {
   )
     ? text
     : undefined;
+}
+
+/**
+ * The program a how-to page shows in its numbered sections 1 to `steps`: their
+ * `ts` blocks, in order. A step the page has lost is an error.
+ */
+export function pageProgram(text, steps) {
+  const sections = text.split(/^(?=## )/m);
+  return Array.from({ length: steps }, (_, i) => {
+    const section = sections.find((s) => s.startsWith(`## ${i + 1}. `));
+    assert.ok(section, `the page has no step ${i + 1}`);
+    return [...section.matchAll(/^```ts\n([\s\S]*?)^```/gm)]
+      .map((block) => block[1])
+      .join("\n");
+  }).join("\n");
 }
 
 export function verifyDiscovery(project) {
@@ -81,8 +97,8 @@ export function verifyDiscovery(project) {
   for (const { id, when, tier, answer } of rows) {
     const agentRow = agents.find((line) => line.startsWith(`| ${when} | `));
     assert.ok(agentRow?.includes(` | ${tier} | `), `${id}: the indexes differ`);
-    for (const [, label, target, anchor] of answer.matchAll(
-      /\[([^\]]+)\]\(\.\/([^)#]+)(?:#([^)]+))?\)/g,
+    for (const [, label, target, anchor, steps] of answer.matchAll(
+      /\[([^\]]+)\]\(\.\/([^)#]+)(?:#([^)]+))?\)(?: \(steps 1–(\d+)\))?/g,
     )) {
       const page = `docs/${target}`;
       assert.ok(existsSync(join(installed, page)), `${id}: no ${page}`);
@@ -100,9 +116,8 @@ export function verifyDiscovery(project) {
       } else {
         const [probe, printed] = PAGE_CHECKS[page] ?? [];
         assert.ok(probe, `${id}: ${page} has no check in PAGE_CHECKS`);
-        const code = [...read(page).matchAll(/^```ts\n([\s\S]*?)^```/gm)]
-          .map((block) => block[1])
-          .join("\n");
+        assert.ok(steps, `${id}: ${page} runs, but the index names no steps`);
+        const code = pageProgram(read(page), Number(steps));
         programs.set(target.replace(/\W+/g, "-"), [
           `${code}\n${probe}\n`,
           printed,
@@ -114,6 +129,10 @@ export function verifyDiscovery(project) {
   rows.forEach(({ statement }, i) => {
     write(`import-${i}.ts`, `${statement}\n`);
   });
+  // A deliberate type error belongs in the negative case below, never in a
+  // program a reader copies.
+  for (const [name, [code]] of programs)
+    assert.doesNotMatch(code, /@ts-(expect-error|ignore|nocheck)/, name);
   for (const [name, [code]] of programs) write(`run-${name}.ts`, code);
   const checked = tsc(
     ...rows.map((_, i) => `import-${i}.ts`),

@@ -15,13 +15,13 @@ The words these pages use (Model, Msg, Cmd, Sub, Store and the rest) are each de
 ## Find the import for a task
 
 The tier is the symbol's own, which can differ from its import's: see [what each tier promises](./explanation/export-tiers.md).
-**run** marks a complete program: copy it whole. On a how-to page, join its `ts` blocks in order. **(partial)** marks fragments, steps or a declaration, where you supply the rest.
+**run** marks a complete program: copy it whole. Where steps are named, join the `ts` blocks of those steps in order. **(partial)** marks fragments, steps or a declaration, where you supply the rest.
 
 | Task | Import | Tier | Answer |
 | --- | --- | --- | --- |
-| <a id="lifecycle"></a>Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves | `import { defineMachine, tryApplyCell } from "@kampus/tea";` | stable | [Read and run](./how-to/turn-a-lifecycle-into-a-machine.md) |
-| <a id="late-answers"></a>One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers | `import { defineMachine, type Identity } from "@kampus/tea";` | stable | [Read and run](./how-to/ignore-a-late-answer.md) |
-| <a id="late-answers-by-hand"></a>You step the machine yourself and must ignore late answers to its one current request | `import { applyCell } from "@kampus/tea";` | stable | [Read and run](./how-to/ignore-a-late-answer.md#3-step-the-machine-in-your-own-host) |
+| <a id="lifecycle"></a>Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves | `import { defineMachine, tryApplyCell } from "@kampus/tea";` | stable | [Read and run](./how-to/turn-a-lifecycle-into-a-machine.md) (steps 1–5) |
+| <a id="late-answers"></a>One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers | `import { defineMachine, type Identity } from "@kampus/tea";` | stable | [Read and run](./how-to/ignore-a-late-answer.md) (steps 1–4) |
+| <a id="late-answers-by-hand"></a>You step the machine yourself and must ignore late answers to its one current request | `import { applyCell } from "@kampus/tea";` | stable | [Read and run](./how-to/ignore-a-late-answer.md#3-step-the-machine-in-your-own-host) (steps 1–4) |
 | <a id="journal-store"></a>Save to your own database or ledger that can append atomically and read in order | `import { type Journal, eventSourcedStore } from "@kampus/tea/persistence";` | experimental | [Read](./how-to/make-durable.md) (partial) |
 | <a id="one-sql-row"></a>Save the latest State in one SQL row with compare-and-set | `import { rowStore } from "@kampus/tea/persistence";` | experimental | [Read and run](./reference/persistence.md#rowStore) |
 | <a id="two-writers"></a>Two processes may write the same machine's log | `import { type FencedJournal, eventSourcedStore } from "@kampus/tea/persistence";` | experimental | [Read](./reference/persistence.md#eventSourcedStore) (partial) |

@@ -13,12 +13,15 @@ export interface Rule {
   readonly page: string;
   readonly instead?: string;
   /**
-   * What a reader can run as printed. `"page"`: the page's `ts` blocks, in
-   * order, are one program. A path: that file, printed on the reference entry
-   * of the first rule naming it, ending in the `// Prints:` lines it is held
-   * to. Omitted: both indexes label the page partial.
+   * What a reader can run as printed. `steps`: the `ts` blocks of the page's
+   * numbered sections 1 to `steps`, in order, are one program; a later section
+   * can show fragments. A path: that file, printed on the reference entry of
+   * the first rule naming it, ending in the `// Prints:` lines it is held to.
+   * Omitted: both indexes label the page partial.
    */
-  readonly example?: "page" | `examples/recommended/${string}.ts`;
+  readonly example?:
+    | { readonly steps: number }
+    | `examples/recommended/${string}.ts`;
 }
 
 export const rules: readonly Rule[] = [
@@ -30,7 +33,7 @@ export const rules: readonly Rule[] = [
     page: "docs/how-to/turn-a-lifecycle-into-a-machine.md",
     instead:
       "per-writer guards and states hidden as column combinations; write one transitions table and send every writer through it",
-    example: "page",
+    example: { steps: 5 },
   },
   {
     id: "late-answers",
@@ -40,7 +43,7 @@ export const rules: readonly Rule[] = [
     page: "docs/how-to/ignore-a-late-answer.md",
     instead:
       "a request id kept in State and compared in every update cell; give defineMachine an identity: { ofState, ofMsg }. ofState sees only State, so it names one current request, not one per independent field",
-    example: "page",
+    example: { steps: 4 },
   },
   {
     id: "late-answers-by-hand",
@@ -50,7 +53,7 @@ export const rules: readonly Rule[] = [
     page: "docs/how-to/ignore-a-late-answer.md#3-step-the-machine-in-your-own-host",
     instead:
       "a custom filter in front of applyCell; applyCell drops the Msgs the machine's identity drops",
-    example: "page",
+    example: { steps: 4 },
   },
   {
     id: "journal-store",
