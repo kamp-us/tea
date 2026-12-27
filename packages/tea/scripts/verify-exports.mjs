@@ -36,12 +36,13 @@ if (missing.length > 0) {
 }
 console.log(`verify-exports: all ${targets.length} exports targets exist`);
 
-const ranExamples = [
+// This consumer resolves the published specifiers against dist, with no source aliases.
+const examples = [
   "examples/journal-store.ts",
   "examples/row-store.ts",
+  "examples/live-search-walk.ts",
   "examples/guarded-log-effect.ts",
 ];
-// This consumer resolves the published specifiers against dist, with no source aliases.
 execFileSync(
   "pnpm",
   [
@@ -56,11 +57,12 @@ execFileSync(
     "--moduleResolution",
     "NodeNext",
     "--skipLibCheck",
-    ...ranExamples,
+    "--allowImportingTsExtensions",
+    ...examples,
   ],
   { cwd: pkgDir, stdio: "inherit" },
 );
-for (const example of ranExamples) {
+for (const example of examples) {
   execFileSync(process.execPath, ["--experimental-strip-types", example], {
     cwd: pkgDir,
     stdio: "inherit",
