@@ -26,6 +26,7 @@
   ],
   "files": [
     "dist",
+    "examples/saved-answers-effect.ts",
     "docs",
     "AGENTS.md",
     "CLAUDE.md"

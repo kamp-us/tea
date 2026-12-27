@@ -18,6 +18,10 @@ guides use are each defined in the [glossary](../glossary.md).
   `convertDoLog` in one pass instead of at its first wake, verify, and expect
   the converter to be removed in a later release.
 
+- [Upgrade a logged Effect host](./upgrade-a-logged-effect-host.md) — replace
+  0.40.1's `load()` with `logState`, let a [handler](../glossary.md#handler)
+  skip the outside work it already saved, and open a 0.40.1 log in place.
+
 ## Adopt tea in existing code
 
 - [Turn an existing lifecycle into a machine](./turn-a-lifecycle-into-a-machine.md) —
