@@ -9,9 +9,12 @@ import { z } from "zod";
 import { Cmd, DrainTimeoutNotice, defineMachine, owed } from "../../index";
 import { memoryJournal } from "../../mem";
 import { eventSourcedStore } from "../../persistence";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import { readInstalledState } from "../engine/installed-state";
 import type { Journal } from "../journal";
+
+// `work` sends nothing: it notes that it ran, or stays owed.
+const REPEAT = { _tag: "repeat" } as const;
 
 const work = Cmd.define("work", {
   input: z.object({}),
@@ -87,7 +90,12 @@ function holding(journal: Journal, verb: "read" | "append", n: number) {
 async function born(journal: Journal, outcome: "owed" | "done") {
   const first = await run(machine(), {
     store: eventSourcedStore(journal, options),
-    interpret: { work: async () => (outcome === "owed" ? owed() : undefined) },
+    interpret: {
+      work: recover(
+        async () => (outcome === "owed" ? owed() : undefined),
+        REPEAT,
+      ),
+    },
     onError: () => {},
   }).ready;
   await first.dispatch({ _tag: "ask" });
@@ -107,9 +115,9 @@ describe("a run on a log store that stop() gave up on", () => {
       disposeTimeoutMs: LIMIT_MS,
       onError: (error) => reports.push(error),
       interpret: {
-        work: async () => {
+        work: recover(async () => {
           handled.push("work");
-        },
+        }, REPEAT),
       },
     });
     await until(() => slow.calls.read === 1);
@@ -142,9 +150,9 @@ describe("a run on a log store that stop() gave up on", () => {
       disposeTimeoutMs: LIMIT_MS,
       onError: () => {},
       interpret: {
-        work: async () => {
+        work: recover(async () => {
           handled.push("work");
-        },
+        }, REPEAT),
       },
     }).ready;
     const heard: State[] = [];

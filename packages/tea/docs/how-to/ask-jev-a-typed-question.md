@@ -501,8 +501,10 @@ restart loads batches that were in flight with nothing left to answer them.
 Call `classify.boot(loaded.classify)` from `init` on a loaded State, and the
 batches are asked again up to the current concurrency cap. Excess in-flight
 batches go back to the front of the pending queue in their original order.
-A store with a log (`eventSourcedStore`) re-hands those calls itself and never
-calls `init` on a wake.
+A store with a log (`eventSourcedStore`) recovers those calls itself and never
+calls `init` on a wake. Asking twice only costs a call, so wrap the
+`resilient_run` handler as `recover(handler, { _tag: "repeat" })`
+([why](./make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work)).
 
 A partial window keeps its deadline through a restart. The built-in timer
 from `classify.subEntries` waits only for the remaining time and fires

@@ -7,7 +7,10 @@ import {
 import type { ReceiptDriver } from "../internal/persistence/durable-receipts.fixture";
 import type { WakeDriver } from "../internal/persistence/durable-wake.fixture";
 import type { BoundaryDriver } from "../internal/persistence/log-store.fixture";
-import { run as effectRun } from "./index";
+import { run as effectRun, recover } from "./index";
+
+// `see` only shows the test the Cmd as the store decoded it.
+const REPEAT = { _tag: "repeat" } as const;
 
 async function settle<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
   const exit = await Effect.runPromiseExit(effect);
@@ -21,7 +24,11 @@ const effectDriver: Driver = async (store, upload) => {
       store,
       onError: () => {},
       interpret: {
-        upload: (cmd) => Effect.promise(() => upload(cmd)),
+        upload: recover((cmd) => Effect.promise(() => upload(cmd)), {
+          // The harness's receiver takes the file name together with the upload, once.
+          _tag: "receipt",
+          key: ({ file }) => file,
+        }),
       },
     }).pipe(Scope.provide(scope)),
   );
@@ -46,7 +53,7 @@ const effectWake: WakeDriver = async (machine, store, see) => {
       store,
       onError: () => {},
       supervision: "escalate",
-      interpret: { see: (cmd) => Effect.sync(() => see(cmd)) },
+      interpret: { see: recover((cmd) => Effect.sync(() => see(cmd)), REPEAT) },
     }).pipe(Scope.provide(scope)),
   );
   const live = await settle(booting.ready).catch(async (error) => {
@@ -70,7 +77,7 @@ const effectCodec: CodecDriver = async (program, store, see) => {
     effectRun(program, {
       store,
       onError: () => {},
-      interpret: { see: (cmd) => Effect.sync(() => see(cmd)) },
+      interpret: { see: recover((cmd) => Effect.sync(() => see(cmd)), REPEAT) },
     }).pipe(Scope.provide(scope)),
   );
   const live = await settle(booting.ready).catch(async (error) => {

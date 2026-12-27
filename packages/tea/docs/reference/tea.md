@@ -1060,7 +1060,7 @@ class DriveFailedError<S> extends Error {
 
 ```ts
 class DriveStalledError<S> extends Error {
-  constructor(state: S);
+  constructor(state: S, owed?: Error);
   readonly _tag: "DriveStalledError";
   readonly name: "DriveStalledError";
   readonly state: S;

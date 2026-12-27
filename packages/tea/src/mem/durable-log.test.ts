@@ -25,7 +25,10 @@ import {
   storedLogs,
 } from "../internal/persistence/durable-store.fixture";
 import { wokenState } from "../internal/persistence/state-of.fixture";
-import { run } from "../promise";
+import { recover, run } from "../promise";
+
+// These uploads send nothing: they do nothing, or note the handout the test counts.
+const REPEAT = { _tag: "repeat" } as const;
 
 const input = (id: string) =>
   ({
@@ -210,7 +213,7 @@ test("schema transformations supply canonical admitted messages to the reducer",
   };
   const live = await run(machine(), {
     store: durableStore(disk, transformed),
-    interpret: { upload: async () => {} },
+    interpret: { upload: recover(async () => {}, REPEAT) },
   }).ready;
   await live.dispatch({ _tag: "picked", file: " a.png " });
   expect(live.getState().files).toEqual(["a.png"]);
@@ -222,7 +225,7 @@ test("invalid derived checkpoint State falls back to committed records; malforme
   const store = durableStore(disk, { ...options, snapshotEvery: 1 });
   const live = await run(machine(), {
     store,
-    interpret: { upload: async () => {} },
+    interpret: { upload: recover(async () => {}, REPEAT) },
   }).ready;
   await live.dispatch({ _tag: "picked", file: "one" });
   await live.stop();
@@ -356,10 +359,10 @@ test("valid delivered payload is identical live and after wake for the same deli
         store,
         onError: () => {},
         interpret: {
-          upload: async (cmd, ctx) => {
+          upload: recover(async (cmd, ctx) => {
             handouts.push({ id: deliveryIdOf(ctx), cmd });
             throw interrupted;
-          },
+          }, REPEAT),
         },
       }).ready,
     ).rejects.toBe(interrupted);

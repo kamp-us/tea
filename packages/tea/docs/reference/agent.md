@@ -20,7 +20,7 @@ These are the ones to read first:
 | [`ToolOutcome`](#ToolOutcome) | Read what a settled call hands back, whether it succeeded or failed. |
 | [`DefinedAgentState`](#DefinedAgentState) | Type the Model a defined agent persists — what a `Store` reads and writes. |
 
-## Exports (116)
+## Exports (123)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -65,6 +65,8 @@ These are the ones to read first:
 | [`ContentPart`](#ContentPart) | Type | experimental | One part of a multimodal message. |
 | [`contentParts`](#contentParts) | Function | experimental | A message's content as parts — a string reads as one text part, so an adapter maps one shape whichever it was handed. |
 | [`Conversation`](#Conversation) | Interface | experimental | The conversation — durable inside the agent slice so an eviction mid-loop resumes the exact turn. |
+| [`DeclaredAgentCell`](#DeclaredAgentCell) | Type | experimental | The cells an agent built from `T` with the model policy `Recovery` declares: its tools with a `recovery`, the router's `tool_rejected`, and with a policy both model calls. |
+| [`DeclaredCells`](#DeclaredCells) | Type | experimental | A table's cells named `Names`, each of which says what a restart may do. |
 | [`defineAgent`](#defineAgent) | Function | experimental | Define an agent from a model, the tools it may call and its instructions, and get back `run(input)` — a promise of the finished state — plus `machine(input)` for driving the same run yourself. |
 | [`DefineAgentCompaction`](#DefineAgentCompaction) | Interface | experimental | The lid's compaction budget: one predicate that says when a transcript is too long, and how much of it survives the fold. |
 | [`DefineAgentConfig`](#DefineAgentConfig) | Interface | experimental | What `defineAgent` takes: the model, the tools and the instructions, plus the four optional guards that stop a run — `maxTurns`, `deadlineMs`, `maxElapsedMs` and `stopWhen` — plus `retry`, the brain call's backoff ladder, and `continueWhen`, the caller's rule for refusing an early finish. |
@@ -101,9 +103,12 @@ These are the ones to read first:
 | [`MediaSource`](#MediaSource) | Type | experimental | Inline content, a URL, or a blob the model adapter resolves before sending. |
 | [`MessageContent`](#MessageContent) | Type | experimental | A message's content: a plain string, or a list of parts. |
 | [`MissingAgentDomainError`](#MissingAgentDomainError) | Class | experimental | Thrown when an agent configured with a `domain` meets a Model that is mid-run and has no domain slice — a save from before the domain was configured. |
+| [`ModelRecovery`](#ModelRecovery) | Type | experimental | What a restart may do with a model call whose answer never came back: the turn's own call and the one that writes a compaction summary. |
 | [`Nudge`](#Nudge) | Interface | experimental | Feedback answering the empty model turn at index `turn` in the conversation. |
 | [`omitMedia`](#omitMedia) | Function | experimental | The parts with every image and file replaced by a text placeholder — what a summarizer is handed, since the summary is text and cannot carry the pixels forward. |
 | [`PlainModel`](#PlainModel) | Type | experimental | The model the user supplies: one async function from the messages the model reads to its answer. |
+| [`RecoverableTool`](#RecoverableTool) | Type | experimental | A tool that declared its ToolRecovery. |
+| [`RecoverableToolName`](#RecoverableToolName) | Type | experimental | The names of the tools in `T` that declared a ToolRecovery. |
 | [`renderPrompt`](#renderPrompt) | Function | experimental | The prompt as messages: the head, then each turn with its tool outcomes and caller feedback. |
 | [`ReservedToolName`](#ReservedToolName) | Type | experimental | A tool name `tool()` refuses. |
 | [`ResolvedContentPart`](#ResolvedContentPart) | Type | experimental | Provider-ready content whose sources contain no unresolved blob keys. |
@@ -132,12 +137,14 @@ These are the ones to read first:
 | [`ToolOutcome`](#ToolOutcome) | Type | experimental | One settled tool outcome the consumer routes back into the loop. |
 | [`ToolPartsOf`](#ToolPartsOf) | Type | experimental | How `renderPrompt` reads the parts a settled call shows the model — a `ToolRouter`'s `partsOf`. |
 | [`ToolRecord`](#ToolRecord) | Interface | experimental | A folded tool record kept on the conversation once a tool settles — the call + its outcome, in settle order. |
+| [`ToolRecovery`](#ToolRecovery) | Type | experimental | What a restart may do with a call whose reply never came back, chosen by the tool's author, who knows its receiver. |
 | [`ToolRejectedCmd`](#ToolRejectedCmd) | Type | experimental | The Cmd `tool_rejected` builds — the router-owned variant of `ToolCmd`. |
 | [`ToolRejection`](#ToolRejection) | Type | experimental | A call the router could not hand to a tool: the model named a tool nobody declared, or its `args` failed the tool's `input` schema. |
 | [`ToolResult`](#ToolResult) | Type | experimental | The union of every tool's `ok` value — what a conversation's tool records carry. |
 | [`toolRouter`](#toolRouter) | Function | experimental | Fold a set of `tool()`s into one router — pass it the tools, get back the lookup the agent needs, the handlers it merges, and a reader that turns a settled message back into a plain outcome. |
 | [`ToolRouter`](#ToolRouter) | Interface | experimental | What `toolRouter()` returns: the derived `toolOf` the agent maps a model's call with, the interpret table it merges, the defs it puts on `Machine.cmds`, and the one reader that turns a settled Msg back into the conversation's `ToolOutcome`. |
 | [`ToolsCtx`](#ToolsCtx) | Type | experimental | The ctx a tool set's handlers read, intersected — what `run` asks the host for once the tools are wired into a machine. |
+| [`ToolSettle`](#ToolSettle) | Type | experimental | What a handler is handed beside `args` and `ctx`: the constructors and its call. |
 | [`ToolSettlement`](#ToolSettlement) | Type | experimental | One settled tool, read back off a `ToolMsg` by `outcomeOf`. |
 | [`TurnUsage`](#TurnUsage) | Interface | experimental | The token usage a provider reported for one model call, in the provider's own counts. |
 
@@ -886,14 +893,37 @@ interface Conversation<R> {
 }
 ```
 
+<a id="DeclaredAgentCell"></a>
+
+### `DeclaredAgentCell`
+
+```ts
+type DeclaredAgentCell<T extends AnyToolDef, Recovery extends ModelRecovery | undefined = undefined> =
+  | RecoverableToolName<T>
+  | "tool_rejected"
+  | ([Recovery] extends [undefined] ? never : typeof MsgType.ResilientRun | typeof MsgType.CompactRun)
+```
+
+<a id="DeclaredCells"></a>
+
+### `DeclaredCells`
+
+```ts
+type DeclaredCells<Names extends string> = { readonly [K in Names]: RecoveryDeclared<K> }
+```
+
 <a id="defineAgent"></a>
 
 ### `defineAgent`
 
 ```ts
-function defineAgent<T extends AnyToolDef, D = never>(
-  config: DefineAgentConfig<T, D> & DomainRequired<D, ToolResult<T>>,
-): DefinedAgent<T, D>
+function defineAgent<
+  T extends AnyToolDef,
+  D = never,
+  const Recovery extends ModelRecovery | undefined = undefined,
+>(
+  config: DefineAgentConfig<T, D> & DomainRequired<D, ToolResult<T>> & { readonly modelRecovery?: Recovery },
+): DefinedAgent<T, D, DeclaredAgentCell<T, Recovery>>
 ```
 
 <a id="DefineAgentCompaction"></a>
@@ -1070,6 +1100,13 @@ interface DefineAgentConfig<T extends AnyToolDef, D = never> {
    */
   readonly model: PlainModel<AgentMessage, AgentTurn>;
   /**
+   * What a restart may do with a model call whose answer never came back, for the
+   * turn's call and the compaction summary alike. Needed only to run on a store
+   * that keeps a log, which refuses to start without it. `{ _tag: "repeat" }` calls
+   * the model again, and can pay for the lost call twice.
+   */
+  readonly modelRecovery?: ModelRecovery;
+  /**
    * Observe a tool call that failed, typed against THIS agent's tools: the
    * outcome is `{ kind: "error", _tag, …payload, reason }` over
    * `ToolError`'s union — declared tags, `thrown`, `malformed_result`,
@@ -1157,13 +1194,13 @@ interface DefineAgentConfig<T extends AnyToolDef, D = never> {
 ### `DefinedAgent`
 
 ```ts
-interface DefinedAgent<T extends AnyToolDef, D = never> {
+interface DefinedAgent<T extends AnyToolDef, D = never, Declared extends string = never> {
   /**
    * The machine `run` drives for `input` and the interpret table it runs under
    * — the way down to the raw kernel. Its compaction settle is stamped with
    * `Date.now` at the settle, not with the clock a raw `run` is given.
    */
-  readonly machine: (input: string) => DefinedAgentWired<T, D>;
+  readonly machine: (input: string) => DefinedAgentWired<T, D, Declared>;
   /**
    * Run `input` to its terminal Model. Resolves on `run.phase: "done"`; a
    * failed run rejects with `DriveFailedError` carrying the failed Model.
@@ -1204,11 +1241,21 @@ interface DefinedAgent<T extends AnyToolDef, D = never> {
    * different agent.
    *
    * `with` composes — `agent.with(a).with(b)` puts `b`'s wrapper OUTSIDE `a`'s,
-   * so `b` is entered first and `a`'s cell is what its `next` calls. Naming a
+   * so `b` is entered first and `a`'s cell is what its `next` calls.
+   *
+   * A wrapper is a new cell, so it does not say what a restart may do, whatever the
+   * cell it wraps says: only you know whether it adds an effect of its own. To run
+   * on a store that keeps a log, return `recover(cell, choice)`, or `next` itself.
+   *
+   * Naming a
    * cell the machine has none of throws at `machine(input)`, where the table it
    * is checked against exists.
    */
-  readonly with: (overlay: DefinedAgentOverlay<T>) => DefinedAgent<T, D>;
+  readonly with: <const W extends CellWrappers<DefinedAgentInterpret<T>, Declared>>(
+    overlay: {
+      readonly interpret: W & { readonly [K in string | number | symbol]: never };
+    },
+  ) => DefinedAgent<T, D, DeclaredAfter<Declared, W>>;
 }
 ```
 
@@ -1265,8 +1312,8 @@ type DefinedAgentMsg<T extends AnyToolDef> = AgentMachineMsg | ToolMsg<T>
 ### `DefinedAgentOverlay`
 
 ```ts
-interface DefinedAgentOverlay<T extends AnyToolDef> {
-  readonly interpret: InterpretOverlay<T>;
+interface DefinedAgentOverlay<T extends AnyToolDef, Declared extends string = never> {
+  readonly interpret: InterpretOverlay<T, Declared>;
 }
 ```
 
@@ -1343,12 +1390,12 @@ type DefinedAgentState<T extends AnyToolDef, D = never> = AgentStateOf<ToolResul
 ### `DefinedAgentWired`
 
 ```ts
-type DefinedAgentWired<T extends AnyToolDef, D = never> = {
+type DefinedAgentWired<T extends AnyToolDef, D = never, Declared extends string = never> = {
   readonly events: (
     msg: DefinedAgentMsg<T>,
     state: DefinedAgentState<T, D>,
   ) => readonly DefinedAgentEvent<T>[];
-  readonly interpret: DefinedAgentInterpret<T>;
+  readonly interpret: DefinedAgentInterpret<T> & DeclaredCells<Declared>;
   readonly machine: DefinedAgentMachine<T, D>;
   readonly subscribe: Subscribe<DefinedAgentMsg<T>, deadline.Subs, DefinedAgentCtx<T>>;
 }
@@ -1415,7 +1462,7 @@ interface ImagePart {
 ### `InterpretOverlay`
 
 ```ts
-type InterpretOverlay<T extends AnyToolDef> = CellWrappers<DefinedAgentInterpret<T>>
+type InterpretOverlay<T extends AnyToolDef, Declared extends string = never> = CellWrappers<DefinedAgentInterpret<T>, Declared>
 ```
 
 <a id="isAgentTurn"></a>
@@ -1576,6 +1623,19 @@ class MissingAgentDomainError extends Error {
 }
 ```
 
+<a id="ModelRecovery"></a>
+
+### `ModelRecovery`
+
+```ts
+type ModelRecovery =
+  | { readonly _tag: "repeat" }
+  | {
+    readonly _tag: "hold";
+    readonly check: string;
+  }
+```
+
 <a id="Nudge"></a>
 
 ### `Nudge`
@@ -1601,6 +1661,27 @@ function omitMedia(parts: readonly ContentPart[]): readonly ContentPart[]
 
 ```ts
 type PlainModel<Msg, T = unknown> = (messages: readonly Msg[]) => Promise<T>
+```
+
+<a id="RecoverableTool"></a>
+
+### `RecoverableTool`
+
+```ts
+type RecoverableTool<Name extends string> = {
+  readonly interpret: RecoveryDeclared<Name>;
+}
+```
+
+<a id="RecoverableToolName"></a>
+
+### `RecoverableToolName`
+
+```ts
+type RecoverableToolName<T extends AnyToolDef> = T extends {
+  readonly cmdType: infer Name extends string;
+  readonly interpret: RecoveryDeclared;
+} ? Name : never
 ```
 
 <a id="renderPrompt"></a>
@@ -1721,6 +1802,7 @@ function tool<
   Ok,
   const Tags extends readonly string[],
   Ctx = unknown,
+  Recovery extends "hold" | "query" | "receipt" | "repeat" = never,
 >(
   name: Name & NotReserved<Name>,
   spec: {
@@ -1738,9 +1820,32 @@ function tool<
     readonly err: Tags;
     readonly input: StandardSchemaV1<unknown, Args>;
     readonly ok: StandardSchemaV1<unknown, Ok>;
+    /**
+     * What a restart may do with a call whose reply never came back. Needed only to
+     * run on a store that keeps a log, which refuses to start without it.
+     */
+    readonly recovery?: ToolRecovery<Args, Ok, TaggedError<"thrown" | Tags[number]>> & { readonly _tag: Recovery; };
   },
   handler: ToolHandler<Args, Ok, TaggedError<Tags[number]>, Ctx>,
-): ToolDef<Name, Args, Ok, TaggedError<"thrown" | Tags[number]>, Ctx>
+): CmdDef<Name, ToolInput<Args>, Ok, TaggedError<"thrown" | Tags[number]>> & {
+  /** Phantom — the ctx the handler reads. Never assigned. */
+  readonly __ctx?: Ctx;
+  readonly args: StandardSchemaV1<unknown, Args>;
+  /**
+   * The parts the model reads for an `ok` result, or `null` when the tool
+   * declared no `content` and the model reads the result as data.
+   */
+  readonly content: ((result: Ok) => readonly ContentPart[]) | null;
+  readonly description: string;
+  /**
+   * The colocated handler, as an interpret cell: it returns the tool's
+   * outcome, and the engine mints `<name>_ok` / `<name>_err` from it.
+   */
+  readonly interpret: (
+    cmd: CmdValue<Name, ToolInput<Args>, Ok, TaggedError<"thrown" | Tags[number]>>,
+    ctx: HandlerCtx<Ctx>,
+  ) => Promise<Owed | Outcome<Ok, TaggedError<"thrown" | Tags[number]>>>;
+} & ([Recovery] extends [never] ? unknown : RecoverableTool<Name>)
 ```
 
 <a id="ToolCall"></a>
@@ -1799,7 +1904,7 @@ type ToolDef<Name extends string, Args, Ok, E extends Tagged, Ctx> = CmdDef<Name
   readonly interpret: (
     cmd: CmdValue<Name, ToolInput<Args>, Ok, E>,
     ctx: HandlerCtx<Ctx>,
-  ) => Promise<Outcome<Ok, E>>;
+  ) => Promise<Outcome<Ok, E> | Owed>;
 }
 ```
 
@@ -1868,8 +1973,8 @@ type ToolFailureOf<T extends AnyToolDef> = TaggedFailure<ToolError<T>>
 type ToolHandler<Args, Ok, E extends Tagged, Ctx> = (
   args: Args,
   ctx: HandlerCtx<Ctx>,
-  settle: ToolConstructors<Ok, E>,
-) => Promise<Outcome<Ok, E>>
+  settle: ToolSettle<Args, Ok, E>,
+) => Promise<Outcome<Ok, E> | Owed>
 ```
 
 <a id="ToolInput"></a>
@@ -1929,6 +2034,18 @@ interface ToolRecord<R> {
 }
 ```
 
+<a id="ToolRecovery"></a>
+
+### `ToolRecovery`
+
+```ts
+type ToolRecovery<Args, Ok, E extends Tagged> = RecoveryChoice<ToolInput<Args>, (
+  call: ToolInput<Args>,
+  ctx: any,
+  signal: AbortSignal,
+) => Promise<RecoveryAnswer<Outcome<Ok, E>>>>
+```
+
 <a id="ToolRejectedCmd"></a>
 
 ### `ToolRejectedCmd`
@@ -1981,8 +2098,11 @@ function toolRouter<T extends AnyToolDef>(tools: readonly T[]): ToolRouter<T>
 interface ToolRouter<T extends AnyToolDef> {
   /** Every def the router settles through — hand to `Machine.cmds`. */
   readonly defs: readonly AnyCmdDef[];
-  /** One interpret handler per tool plus the `tool_rejected` handler. */
-  readonly interpret: Interpret<ToolMsg<T>, ToolCmd<T>, ToolsCtx<T>>;
+  /**
+   * One interpret handler per tool plus the `tool_rejected` handler, which only
+   * hands back the refusal its Cmd carries, so it is declared `repeat`.
+   */
+  readonly interpret: Interpret<ToolMsg<T>, ToolCmd<T>, UnionToIntersection<KnownToolCtx<ToolCtxBoxed<T>>>> & DeclaredCells<"tool_rejected" | RecoverableToolName<T>>;
   /**
    * Read a settled tool off a Msg: `null` when the Msg is not one of this
    * router's `<name>_ok` / `<name>_err`. The one place a `{ _tag }` failure is
@@ -2010,6 +2130,21 @@ interface ToolRouter<T extends AnyToolDef> {
 
 ```ts
 type ToolsCtx<T extends AnyToolDef> = UnionToIntersection<KnownToolCtx<ToolCtxBoxed<T>>>
+```
+
+<a id="ToolSettle"></a>
+
+### `ToolSettle`
+
+```ts
+type ToolSettle<Args, Ok, E extends Tagged> = ToolConstructors<Ok, E> & {
+  /**
+   * The call as its Cmd carries it. `callId` with `id` names this one call, on a
+   * second send too, so they are what a key for the receiver is made of. A model
+   * may reuse a `callId` in another turn or run, which `id` tells apart.
+   */
+  readonly call: ToolInput<Args>;
+}
 ```
 
 <a id="ToolSettlement"></a>

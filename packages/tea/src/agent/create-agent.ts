@@ -147,6 +147,8 @@ import {
 } from "./status-table";
 import type {
   AnyToolDef,
+  DeclaredCells,
+  RecoverableToolName,
   ToolCmd,
   ToolMsg,
   ToolResult,
@@ -402,7 +404,8 @@ export type AgentToMachine<T extends AnyToolDef, D = never> = (opts?: {
     AgentMachineMsg | ToolMsg<T>,
     AgentCmd<ToolCmd<T>>,
     ToolsCtx<T>
-  >;
+  > &
+    DeclaredCells<RecoverableToolName<T> | "tool_rejected">;
   readonly subscribe: Subscribe<
     AgentMachineMsg | ToolMsg<T>,
     deadline.Subs,

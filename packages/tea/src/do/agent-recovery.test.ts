@@ -91,6 +91,8 @@ const readWith = (take: Take) =>
       input: z.object({ n: z.number() }),
       ok: z.string(),
       err: [],
+      // Reading a document changes nothing.
+      recovery: { _tag: "repeat" },
     },
     async ({ n }, _ctx, { ok }) => ok(await take(`document-${n}`)),
   );
@@ -146,6 +148,8 @@ const base = (
   summarize?: Compact,
 ) => ({
   model: model(invoke, summarize),
+  // The model is a function in this file: asked again, it only answers again.
+  modelRecovery: { _tag: "repeat" } as const,
   tools: toolRouter([readWith(take)]),
   retry,
 });

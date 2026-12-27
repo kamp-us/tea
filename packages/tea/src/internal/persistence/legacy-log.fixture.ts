@@ -5,6 +5,7 @@
  */
 import { z } from "zod";
 import { Cmd, defineMachine, deliveryIdOf, owed } from "../../index";
+import { recover } from "../../promise";
 
 const ping = Cmd.define("ping", {
   input: z.object({}),
@@ -82,11 +83,16 @@ export const legacyMachine = () =>
   });
 
 /** The handlers: `ping` answers at once, `hold` is owed until an answer arrives. */
+// `ping` answers a constant and `hold` notes its handout: neither sends anything.
+const REPEAT = { _tag: "repeat" } as const;
 export const legacyHandlers = (handed: number[] = []) => ({
-  ping: async (_cmd: unknown, { ok }: { ok: (value: string) => unknown }) =>
-    ok("ok"),
-  hold: async (_cmd: unknown, ctx: unknown) => {
+  ping: recover(
+    async (_cmd: unknown, { ok }: { ok: (value: string) => unknown }) =>
+      ok("ok"),
+    REPEAT,
+  ),
+  hold: recover(async (_cmd: unknown, ctx: unknown) => {
     handed.push(deliveryIdOf(ctx as never) as number);
     return owed();
-  },
+  }, REPEAT),
 });

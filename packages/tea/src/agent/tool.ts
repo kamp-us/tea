@@ -381,9 +381,7 @@ export function tool<
   Ok,
   const Tags extends readonly string[],
   Ctx = unknown,
-  const Recovery extends
-    | ToolRecovery<Args, Ok, TaggedError<Tags[number] | "thrown">>
-    | undefined = undefined,
+  Recovery extends RecoveryChoice<never, never>["_tag"] = never,
 >(
   name: Name & NotReserved<Name>,
   spec: {
@@ -405,16 +403,20 @@ export function tool<
      * What a restart may do with a call whose reply never came back. Needed only to
      * run on a store that keeps a log, which refuses to start without it.
      */
-    readonly recovery?: Recovery;
+    readonly recovery?: ToolRecovery<
+      Args,
+      Ok,
+      TaggedError<Tags[number] | "thrown">
+    > & { readonly _tag: Recovery };
   },
   handler: ToolHandler<Args, Ok, TaggedError<Tags[number]>, Ctx>,
 ): ToolDef<Name, Args, Ok, TaggedError<Tags[number] | "thrown">, Ctx> &
-  ([Recovery] extends [undefined] ? unknown : RecoverableTool<Name>) {
+  ([Recovery] extends [never] ? unknown : RecoverableTool<Name>) {
   const settle: ToolConstructors<Ok, TaggedError<Tags[number]>> = {
     ok: Outcome.ok,
     fail: Outcome.err,
   };
-  // `spec.recovery` was declared on the cell exactly when `Recovery` is not `undefined`.
+  // `spec.recovery` was declared on the cell exactly when `Recovery` names its `_tag`.
   return definedTool<Name, Args, Ok, TaggedError<Tags[number] | "thrown">, Ctx>(
     name,
     spec,

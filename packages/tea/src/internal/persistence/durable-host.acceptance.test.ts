@@ -1,12 +1,15 @@
 import { expect, test } from "vitest";
 import { z } from "zod";
 import { defineMachine, deliveryIdOf } from "../../index";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import {
   copyStorage,
   createStorage,
   durableStore,
 } from "./durable-store.fixture";
+
+// These uploads send nothing: each notes the handout it got.
+const REPEAT = { _tag: "repeat" } as const;
 
 const state = z.object({ files: z.array(z.string()) });
 const message = z.object({ _tag: z.literal("picked"), file: z.string() });
@@ -35,10 +38,10 @@ test("T1: picked is durable before upload starts and a crash there preserves Sta
   const rt = await run(uploader(), {
     store: durableStore(disk, options),
     interpret: {
-      upload: async (_, ctx) => {
+      upload: recover(async (_, ctx) => {
         atWork = copyStorage(disk);
         firstId = deliveryIdOf(ctx);
-      },
+      }, REPEAT),
     },
   }).ready;
   await rt.dispatch({ _tag: "picked", file: "a.png" });
@@ -54,9 +57,9 @@ test("T1: picked is durable before upload starts and a crash there preserves Sta
   const rt2 = await run(uploader(), {
     store: recoveredStore,
     interpret: {
-      upload: async (_, ctx) => {
+      upload: recover(async (_, ctx) => {
         handouts.push(deliveryIdOf(ctx));
-      },
+      }, REPEAT),
     },
   }).ready;
   expect(rt2.getState().files).toEqual(["a.png"]);

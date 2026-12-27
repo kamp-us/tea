@@ -30,6 +30,7 @@ import {
   type LoggedCells,
   type LoopRecovery,
   refuseUndeclaredRecovery,
+  type StoreLogged,
 } from "../internal/engine/recovery";
 import { subGateOf } from "../internal/engine/sub-gate";
 import type {
@@ -248,7 +249,7 @@ export function run<
 >(
   machine: Machine<S, M, C, U, Ctx>,
   opts: PromiseRunOptions<S, M, C, U, Ctx, E> & {
-    readonly store?: { readonly logged?: Logged };
+    readonly store?: StoreLogged<Logged>;
   } & LoggedCells<Logged, NoInfer<C>>,
 ): BootingRun<S, M, E> {
   // Thrown here, before the loop starts, so nothing is loaded or saved.

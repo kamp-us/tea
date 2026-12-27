@@ -154,7 +154,7 @@ describe("a missing declaration is refused at start", () => {
 
   it("a declaration written by hand is held to the same shape", () => {
     const cell = Object.assign(async () => {}, {
-      [Symbol.for("@kampus/tea/recovery")]: { _tag: "receipt" },
+      [Symbol.for("@kampus/tea:recovery")]: { _tag: "receipt" },
     });
     const { journal, calls } = counted();
     expect(() =>

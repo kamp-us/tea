@@ -45,6 +45,8 @@ async function recordedRun(reference: boolean, leakCapture?: number) {
         leakedPixels: z.string().optional(),
       }),
       err: [],
+      // Asked again, it takes another picture under a key of its own.
+      recovery: { _tag: "repeat" },
       content: (r) => [
         {
           type: "image",
@@ -99,6 +101,8 @@ async function recordedRun(reference: boolean, leakCapture?: number) {
   const wired = defineAgent({
     instructions: "Inspect scenes",
     tools: [photo],
+    // The model is a function in this file: asked again, it only answers again.
+    modelRecovery: { _tag: "repeat" },
     model,
   }).machine("inspect");
   type StateOf = NonNullable<Parameters<typeof wired.machine.init>[0]>;

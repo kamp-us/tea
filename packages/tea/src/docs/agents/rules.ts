@@ -70,6 +70,14 @@ export const rules: readonly Rule[] = [
       "awaiting the whole job; durably hand off, return owed(), then dispatch(msg, { answerTo }) on a later call (logged store required)",
   },
   {
+    when: "A run on a log store is refused, or its cells do not compile, because an operation does not say what a restart may do",
+    use: "recover",
+    from: "@kampus/tea/promise",
+    page: "docs/how-to/make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work",
+    instead:
+      "declaring repeat everywhere; choose repeat, receipt, query or hold from what the receiver does with a second request (an agent: recovery on tool(), modelRecovery on defineAgent)",
+  },
+  {
     when: "List what is still waiting for an answer",
     use: "logLedger",
     from: "@kampus/tea",

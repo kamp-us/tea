@@ -29,7 +29,7 @@ import {
  * shared symbol, so a cell one installed copy of tea declared is read by another.
  */
 export const recoveryChoice: unique symbol = Symbol.for(
-  "@kampus/tea/recovery",
+  "@kampus/tea:recovery",
 ) as never;
 
 /**
@@ -129,6 +129,16 @@ export type LoggedCells<Logged extends boolean, C extends Cmd> = [
           };
         }
     : unknown;
+
+/**
+ * The one thing `run` infers `Logged` from. `load` is only here so that a plain
+ * `Store<S>`, which says nothing about a log, shares a property with this type:
+ * TypeScript refuses it otherwise where the Cmds are still a type parameter.
+ */
+export type StoreLogged<Logged extends boolean> = {
+  readonly logged?: Logged;
+  readonly load?: unknown;
+};
 
 /** A choice as the loop calls it: `ask` is already the engine's Promise form. */
 export type LoopRecovery = RecoveryChoice<
@@ -293,4 +303,27 @@ export function parseAnswer(raw: unknown): RecoveryAnswer<unknown> {
         ? answer.why
         : "the receiver's answer does not say what happened",
   };
+}
+
+/**
+ * Whether a record says what the log already keeps. The log keeps what its schema
+ * parsed, so a field the schema dropped is no difference. `clocked`: tea minted the
+ * Msg, so its `at` is when it was read; in a hand-written Msg `at` is the answer's.
+ */
+export function sameAnswer(
+  kept: unknown,
+  read: unknown,
+  clocked: boolean,
+): boolean {
+  const covers = (a: unknown, b: unknown): boolean =>
+    typeof a === "object" && a !== null && typeof b === "object" && b !== null
+      ? Array.isArray(a) === Array.isArray(b) &&
+        Object.entries(a).every(([field, value]) =>
+          covers(value, (b as Record<string, unknown>)[field]),
+        )
+      : Object.is(a, b);
+  return covers(
+    clocked ? { ...(kept as object), at: 0 } : kept,
+    clocked ? { ...(read as object), at: 0 } : read,
+  );
 }

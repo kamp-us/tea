@@ -192,6 +192,7 @@ import {
   logLedger,
   owed,
 } from "../../index";
+import { recover } from "@kampus/tea/promise";
 
 const externalJobInput = z.object({ key: z.string() });
 const externalJob = Cmd.define("external_job", {
@@ -204,13 +205,17 @@ type ExternalJob = ReturnType<typeof externalJob>;
 function handOff(
   enqueue: (work: { id: DeliveryId; cmd: ExternalJob }) => Promise<void>,
 ) {
-  return async (cmd: ExternalJob, ctx: unknown) => {
-    const id = deliveryIdOf(ctx);
-    if (id === undefined)
-      throw new Error("external work needs a logged invocation");
-    await enqueue({ id, cmd }); // Await only the external queue's durable acknowledgement.
-    return owed();
-  };
+  return recover(
+    async (cmd: ExternalJob, ctx: unknown) => {
+      const id = deliveryIdOf(ctx);
+      if (id === undefined)
+        throw new Error("external work needs a logged invocation");
+      await enqueue({ id, cmd }); // Await only the external queue's durable acknowledgement.
+      return owed();
+    },
+    // The queue stores the id with the job in one write and ignores the id after that.
+    { _tag: "receipt", key: (cmd) => cmd.key },
+  );
 }
 // After dispatch and stop: logLedger(await store.readLog()).surviving()
 // #endregion external-work

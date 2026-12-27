@@ -15,9 +15,14 @@ import {
   perCallHostTests,
   storeFor,
 } from "../internal/persistence/per-call-host.fixture";
-import { run } from "../promise";
+import { recover, run } from "../promise";
 import { deadline } from "../resilience";
 import { memoryJournal } from "./index";
+
+// `complete` is a pure function of its Cmd. A `job` hands its delivery id to an owner outside
+// the run, which takes one job per id, so a wake may hand the same id over again.
+const REPEAT = { _tag: "repeat" } as const;
+const BY_JOB = { _tag: "receipt", key: () => "job" } as const;
 
 const boot: Boot = async (store, options = {}) => {
   const arm = deadline.subscribeWith(() => () => {});
@@ -25,7 +30,7 @@ const boot: Boot = async (store, options = {}) => {
     store,
     disposeTimeoutMs: 40,
     onError: (error) => options.errors?.push(error),
-    interpret: { complete: options.handle ?? complete },
+    interpret: { complete: recover(options.handle ?? complete, REPEAT) },
     subscribe: {
       deadline: options.dispose
         ? (...args) => {
@@ -52,7 +57,7 @@ const bootJob: JobBoot = async (store, handle, errors) => {
   const host = await run(jobMachine(), {
     store,
     onError: (error, { phase }) => errors?.push({ error, phase }),
-    interpret: { job: handle },
+    interpret: { job: recover(handle, BY_JOB) },
   }).ready;
   return {
     dispatch: (msg) => host.dispatch(msg),
@@ -67,7 +72,7 @@ owedHostTests("promise", bootJob);
 const bootAnswer: AnswerBoot = async (store, handle, reject, beforeReady) => {
   const booting = run(answerMachine(reject), {
     store,
-    interpret: { job: handle },
+    interpret: { job: recover(handle, BY_JOB) },
     subscribe: { deadline: deadline.subscribeWith(() => () => {}) },
     onError: () => {},
   });

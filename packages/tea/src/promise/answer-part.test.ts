@@ -11,7 +11,10 @@ import { z } from "zod";
 import { Cmd, defineMachine } from "../index";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore, type Journal } from "../persistence";
-import { run } from "./index";
+import { recover, run } from "./index";
+
+// What each handler does is dispatch into its own log, which keeps an answer once by its id.
+const REPEAT = { _tag: "repeat" } as const;
 
 type Model = { readonly notes: readonly number[]; readonly done: boolean };
 type Msg =
@@ -59,7 +62,7 @@ describe("a Promise handler awaits its answer until the log keeps it (#1060)", (
       store: eventSourcedStore(journal, schemas),
       onError: (error) => errors.push(error),
       interpret: {
-        work: async (_cmd, _ctx, dispatch) => {
+        work: recover(async (_cmd, _ctx, dispatch) => {
           const admitted = dispatch?.({ _tag: "stepped", part: 2 }, 2);
           seen.push(admitted instanceof Promise);
           await admitted;
@@ -68,7 +71,7 @@ describe("a Promise handler awaits its answer until the log keeps it (#1060)", (
           // Ignoring the return value runs as before: send-ordered ids.
           dispatch?.({ _tag: "stepped", part: 7 });
           return { _tag: "finished" };
-        },
+        }, REPEAT),
       },
     }).ready;
     await rt.dispatch({ _tag: "start" });
@@ -88,11 +91,11 @@ describe("a Promise handler awaits its answer until the log keeps it (#1060)", (
       store: eventSourcedStore(journal, schemas),
       onError: (error) => errors.push(error),
       interpret: {
-        work: async (_cmd, _ctx, dispatch) => {
+        work: recover(async (_cmd, _ctx, dispatch) => {
           for (const part of [0, -2, 1.5])
             returned.push(dispatch?.({ _tag: "stepped", part }, part));
           return { _tag: "finished" };
-        },
+        }, REPEAT),
       },
     }).ready;
     await rt.dispatch({ _tag: "start" });
@@ -141,7 +144,7 @@ describe("the Cmd.define contract's check passes the part and the admission thro
       store: eventSourcedStore(journal, definedSchemas),
       onError: (error) => errors.push(error),
       interpret: {
-        load: async (_cmd, { ok }, dispatch) => {
+        load: recover(async (_cmd, { ok }, dispatch) => {
           const admitted = dispatch?.({ _tag: "stepped", part: 3 }, 3);
           returned.push(admitted instanceof Promise);
           await admitted;
@@ -150,7 +153,7 @@ describe("the Cmd.define contract's check passes the part and the admission thro
             dispatch?.({ _tag: "load_ok", value: 1, at: 0 } as never, 4),
           );
           return ok(1);
-        },
+        }, REPEAT),
       },
     }).ready;
     await rt.dispatch({ _tag: "start" });

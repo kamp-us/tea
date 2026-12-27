@@ -6,7 +6,7 @@ import {
   type LoggedStore,
   NoCellError,
 } from "../../index";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import { detachWorkOf } from "../../pure/core";
 import {
   type Msg,
@@ -22,6 +22,9 @@ import {
   durableStore,
 } from "./durable-store.fixture";
 
+// These uploads send nothing: they count or note their handout, or answer into the log.
+const REPEAT = { _tag: "repeat" } as const;
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -36,7 +39,7 @@ test("T3: concurrent and repeated caller IDs count once; serialized internal IDs
   const store = durableStore(disk, options);
   const live = await run(machine(), {
     store,
-    interpret: { upload: async () => {} },
+    interpret: { upload: recover(async () => {}, REPEAT) },
   }).ready;
   const input: Msg = { _tag: "picked", file: "a.png" };
   await Promise.all([
@@ -65,7 +68,7 @@ test("T3: concurrent and repeated caller IDs count once; serialized internal IDs
   await live.stop();
   const wake = await run(machine(), {
     store: durableStore(copyStorage(disk), options),
-    interpret: { upload: async () => {} },
+    interpret: { upload: recover(async () => {}, REPEAT) },
   }).ready;
   await wake.dispatch(input, { id: "pick" });
   expect(wake.getState().files).toEqual(["a.png", "a.png", "caller.png"]);
@@ -90,7 +93,7 @@ test("T4: one birth and ten wakes initialize once, finish birth work once, and r
       store: durableStore(backing, options),
       onError: quiet,
       interpret: {
-        upload: async (cmd, ctx) => {
+        upload: recover(async (cmd, ctx) => {
           if (cmd.file === "birth") {
             birthCalls += 1;
             return;
@@ -98,7 +101,7 @@ test("T4: one birth and ten wakes initialize once, finish birth work once, and r
           ids.push(deliveryIdOf(ctx));
           owedDisk = copyStorage(backing);
           throw interrupted;
-        },
+        }, REPEAT),
       },
     });
   const first = await boot(disk).ready;
@@ -135,10 +138,10 @@ test("T6: reducer refusal and handler failure leave the run usable; a failed log
     store,
     onError: quiet,
     interpret: {
-      upload: async () => {
+      upload: recover(async () => {
         handled += 1;
         if (handled === 1) throw new Error("receiver");
-      },
+      }, REPEAT),
     },
   }).ready;
   await expect(
@@ -185,7 +188,7 @@ test("stored deliveries wait for detached answers to be admitted, while the next
     store,
     onError: quiet,
     interpret: {
-      upload: async (cmd, ctx, dispatch) => {
+      upload: recover(async (cmd, ctx, dispatch) => {
         if (cmd.file === "one")
           detachWorkOf(ctx)(
             blocked.promise.then(() => {
@@ -193,7 +196,7 @@ test("stored deliveries wait for detached answers to be admitted, while the next
             }),
           );
         else second.resolve();
-      },
+      }, REPEAT),
     },
   });
   await second.promise;

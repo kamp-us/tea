@@ -3,7 +3,10 @@ import {
   liveEqualsWake,
   type WakeDriver,
 } from "../internal/persistence/durable-wake.fixture";
-import { run } from "./index";
+import { recover, run } from "./index";
+
+// `see` only shows the test the Cmd as the store decoded it.
+const REPEAT = { _tag: "repeat" } as const;
 
 async function settle<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
   const exit = await Effect.runPromiseExit(effect);
@@ -17,7 +20,7 @@ const driver: WakeDriver = async (machine, store, see) => {
       store,
       onError: () => {},
       supervision: "escalate",
-      interpret: { see: (cmd) => Effect.sync(() => see(cmd)) },
+      interpret: { see: recover((cmd) => Effect.sync(() => see(cmd)), REPEAT) },
     }).pipe(Scope.provide(scope)),
   );
   const live = await settle(booting.ready).catch(async (error) => {

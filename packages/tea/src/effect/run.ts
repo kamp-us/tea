@@ -48,6 +48,7 @@ import {
   type LoggedCells,
   type LoopRecovery,
   refuseUndeclaredRecovery,
+  type StoreLogged,
 } from "../internal/engine/recovery";
 import { failHandler } from "../internal/engine/store-session";
 import { subGateOf } from "../internal/engine/sub-gate";
@@ -380,7 +381,7 @@ export function run<
 >(
   machine: Machine<S, M, C, U, Ctx>,
   opts: EffectRunOptions<S, M, C, U, Ctx, E, I, B> & {
-    readonly store?: { readonly logged?: Logged };
+    readonly store?: StoreLogged<Logged>;
   } & LoggedCells<Logged, NoInfer<C>>,
 ): Effect.Effect<
   EffectBootingRun<S, M, E, CellErrors<C, I>>,

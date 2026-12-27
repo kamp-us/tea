@@ -27,8 +27,11 @@ import {
 } from "./index";
 import { memoryJournal } from "./mem";
 import { eventSourcedStore } from "./persistence";
-import { run } from "./promise";
+import { recover, run } from "./promise";
 import { cmdContractOver } from "./pure/core";
+
+// Each handler here notes the Cmd it was handed and leaves it owed. It sends nothing.
+const REPEAT = { _tag: "repeat" } as const;
 
 const anything = <T>(): Schema<T> => ({
   safeParse: (raw: unknown) => ({ success: true, data: raw as T }),
@@ -114,10 +117,10 @@ async function open(journal: ReturnType<typeof memoryJournal>) {
   const live = await run(machine(), {
     store: storeOver(journal),
     interpret: {
-      ask: async (cmd, ctx) => {
+      ask: recover(async (cmd, ctx) => {
         handed.push({ id: deliveryIdOf(ctx) as number, cmd });
         return owed();
-      },
+      }, REPEAT),
     },
     onError: (error) => {
       throw error;
@@ -208,7 +211,7 @@ describe("a def's `loggedCmd`", () => {
           message: anything<{ _tag: string }>(),
           command: anything<ReturnType<typeof plain>>(),
         }),
-        interpret: { plain: async () => owed() },
+        interpret: { plain: recover(async () => owed(), REPEAT) },
         onError: () => {},
       },
     ).ready;
@@ -446,10 +449,10 @@ describe("a def whose `restore` is not the inverse of its `keep`", () => {
         command: anything<Shape & Cmd>(),
       }),
       interpret: {
-        broken: async () => {
+        broken: recover(async () => {
           handled.calls += 1;
           return owed();
-        },
+        }, REPEAT),
       },
       onError: () => {},
     }).ready;
@@ -509,10 +512,10 @@ describe("a def whose `restore` is not the inverse of its `keep`", () => {
           command: anything<Shape & Cmd>(),
         }),
         interpret: {
-          broken: async () => {
+          broken: recover(async () => {
             handled.calls += 1;
             return owed();
-          },
+          }, REPEAT),
         },
         onError: () => {},
       }).ready,

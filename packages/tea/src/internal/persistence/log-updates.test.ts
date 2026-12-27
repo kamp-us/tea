@@ -9,7 +9,10 @@ import { z } from "zod";
 import { Cmd, defineMachine, logUpdates } from "../../index";
 import { memoryJournal } from "../../mem";
 import { eventSourcedStore } from "../../persistence/index";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
+
+// `work` answers a constant.
+const REPEAT = { _tag: "repeat" } as const;
 
 const work = Cmd.define("work", {
   input: z.object({ n: z.number() }),
@@ -69,10 +72,10 @@ describe("logUpdates: each step's Cmds", () => {
       run(machine(true), {
         store: eventSourcedStore(journal, options),
         interpret: {
-          work: async (cmd, { ok }) => {
+          work: recover(async (cmd, { ok }) => {
             handed.push(cmd.n);
             return ok("done");
-          },
+          }, REPEAT),
         },
         onError: (error) => {
           throw error;
@@ -119,7 +122,7 @@ describe("logUpdates: each step's Cmds", () => {
     const journal = memoryJournal();
     const rt = await run(machine(true), {
       store: eventSourcedStore(journal, options),
-      interpret: { work: async (_cmd, { ok }) => ok("done") },
+      interpret: { work: recover(async (_cmd, { ok }) => ok("done"), REPEAT) },
       onError: (error) => {
         throw error;
       },

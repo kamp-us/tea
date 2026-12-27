@@ -27,11 +27,19 @@ import {
 } from "../../index";
 import { memoryJournal } from "../../mem";
 import { fileJournal } from "../../node";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import type { Journal } from "../journal";
 import { projectLog } from "./durable-log/projection";
 import { createLogStore } from "./log-store";
 import { stateOf } from "./state-of.fixture";
+
+// `work` answers a constant. A `job` is handed with its delivery id to an owner outside the
+// run, which takes one job per key, so a wake hands the same one over again.
+const REPEAT = { _tag: "repeat" } as const;
+const BY_KEY = {
+  _tag: "receipt",
+  key: ({ key }: { key: string }) => key,
+} as const;
 
 const EVERY = 100; // the default `snapshotEvery`
 /** 10,000 transitions, then enough more that the wake has a tail after its checkpoint, not an empty one. */
@@ -195,11 +203,11 @@ async function boot(store: Store) {
   const live = await run(machine(), {
     store,
     interpret: {
-      work: async (_cmd, { ok }) => ok("ok"),
-      job: async (cmd, ctx) => {
+      work: recover(async (_cmd, { ok }) => ok("ok"), REPEAT),
+      job: recover(async (cmd, ctx) => {
         handed.push({ id: deliveryIdOf(ctx) as number, cmd });
         return owed();
-      },
+      }, BY_KEY),
     },
     onError: () => {},
   }).ready;

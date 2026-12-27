@@ -99,6 +99,7 @@ import {
   parseAnswer,
   type RecoveryAnswer,
   RecoveryUndeclaredError,
+  sameAnswer,
   UnresolvedDeliveryNotice,
 } from "./recovery";
 import { restore } from "./restore";
@@ -1389,8 +1390,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
 
   /**
    * Settle a delivery with the outcome the receiver recorded for it, without calling
-   * the handler. The record crosses the Cmd's own contract and the log's own message
-   * schema, each once. One that either refuses, or that contradicts an answer this
+   * the handler. The record crosses the Cmd's own contract and the log's own check of
+   * a Msg, each once. One that either refuses, or that contradicts an answer this
    * log already keeps for the delivery, proves nothing and leaves it owed.
    */
   async function settleRecorded(
@@ -1430,25 +1431,6 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       return;
     }
     if (canCompleteDelivery()) await confirm(id);
-  }
-
-  /**
-   * Whether a record says what the log already keeps. The log keeps what its schema
-   * parsed, so a field the schema dropped is no difference. `clocked`: tea minted the
-   * Msg, so its `at` is when it was read; in a hand-written Msg `at` is the answer's.
-   */
-  function sameAnswer(kept: unknown, read: unknown, clocked: boolean): boolean {
-    const covers = (a: unknown, b: unknown): boolean =>
-      typeof a === "object" && a !== null && typeof b === "object" && b !== null
-        ? Array.isArray(a) === Array.isArray(b) &&
-          Object.entries(a).every(([field, value]) =>
-            covers(value, (b as Record<string, unknown>)[field]),
-          )
-        : Object.is(a, b);
-    return covers(
-      clocked ? { ...(kept as object), at: 0 } : kept,
-      clocked ? { ...(read as object), at: 0 } : read,
-    );
   }
 
   // The questions out to receivers. `stop()` ends them, so it never waits one out.

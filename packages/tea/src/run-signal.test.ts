@@ -6,7 +6,7 @@ import {
   type Store,
 } from "./index";
 import { memoryStore } from "./mem";
-import { run } from "./promise";
+import { recover, run } from "./promise";
 
 // `run({ cancellation })`: the stop for a host that holds the runtime itself.
 // Once the signal aborts the runtime queues the cancel Msg, starts no further
@@ -211,7 +211,7 @@ describe.each(REPEATS)("run({ cancellation }) (repeat %i)", () => {
     expect(() =>
       run(machine(), {
         ctx: undefined,
-        interpret,
+        interpret: { work: recover(interpret.work, { _tag: "repeat" }) },
         store,
         cancellation: { signal: new AbortController().signal, cancel: halt },
       }),

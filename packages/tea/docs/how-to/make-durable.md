@@ -259,7 +259,8 @@ Use the [executable per-call recipe](https://github.com/kamp-us/tea/blob/main/pa
 1. Keep absolute deadlines in State. Give the feature one `deadlinesFor` selector,
    and use it in both `deadline.subs(deadlinesFor)` and the host.
 2. Open a fresh journal handle over the same retained storage for every call.
-   Boot on `eventSourcedStore`. The recipe's `deadline.subscribeWith(() => () => {})`
+   Boot on `eventSourcedStore`, with each cell of `interpret` declared as in
+   [step 8](#8-say-what-a-restart-may-do-with-unanswered-work). The recipe's `deadline.subscribeWith(() => () => {})`
    backing starts no in-isolate timer because the host owns the external alarm.
 3. Select deadlines due at the host's current epoch time, and send their existing
    `deadline.exceeded(id, atMs)` messages with stable caller ids. Send the call's
@@ -340,7 +341,9 @@ Use the [executable handler recipe](https://github.com/kamp-us/tea/blob/main/pac
    request pays that on every request; a bounded accessor for owed work is planned.
    Close the journal; this invocation has ended without producing a result Msg.
 3. On a later activation, the handler receives each surviving Cmd with the same
-   id. The external receiver uses that id to ignore an already accepted handoff.
+   id. The external receiver uses that id to ignore an already accepted handoff,
+   which is why the recipe's cell declares `receipt`
+   ([step 8](#8-say-what-a-restart-may-do-with-unanswered-work)).
 4. In the call that receives the worker's reply, use that Cmd's `ok(cmd, value, at)`
    or `err(cmd, declaredError, at)` builder. Dispatch the built Msg with
    `{ answerTo: id }`. Do not combine `answerTo` with a caller `id`.
@@ -438,3 +441,82 @@ A conversion cut off part way leaves the old cells, and the next call carries on
 from the last step written. The old cells are deleted once every step is in the
 new log. A log holding a marker the old store wrote in place of an oversized
 step answers `refused` and is left as it is: that step's Msg is gone.
+
+## 8. Say what a restart may do with unanswered work
+
+A process can stop after a handler sent a request and before the log kept its answer. On
+the next start the log knows the work is owed, and nothing more: the request may have
+landed or not. Only you know what the receiver does with a second one, so a run on a log
+store needs a declaration on every cell of `interpret`. Without one, `run` does not
+compile, and where the store's type was widened or the caller is JavaScript it is refused
+at start with a `RecoveryUndeclaredError`, before anything is loaded or sent. A run on
+any other store needs no declaration.
+
+`recover(handler, choice)` puts it on the cell. Import it from the engine `run` comes
+from, `@kampus/tea/promise` or `@kampus/tea/effect`:
+
+```ts
+import { Cmd, Outcome } from "@kampus/tea";
+import { recover } from "@kampus/tea/promise";
+import { z } from "zod";
+
+const chargeCard = Cmd.define("charge_card", {
+  input: z.object({ order: z.string(), cents: z.number() }),
+  ok: z.object({ receipt: z.string() }),
+  err: ["declined"],
+});
+
+/**
+ * Your payment service. It writes the order, the amount and its first answer
+ * together, returns that answer again, and throws on another amount.
+ */
+interface Payments {
+  charge(
+    order: string,
+    cents: number,
+  ): Promise<{ receipt: string } | "declined">;
+}
+
+const chargeCell = (payments: Payments) =>
+  recover(
+    async (cmd: ReturnType<typeof chargeCard>) => {
+      const answer = await payments.charge(cmd.order, cmd.cents);
+      return answer === "declined"
+        ? Outcome.err({ _tag: "declined" } as const)
+        : Outcome.ok(answer);
+    },
+    { _tag: "receipt", key: (cmd) => cmd.order },
+  );
+```
+
+Pick the choice from what the receiver does, not from what you hope:
+
+| The receiver | Choice | On a restart |
+| --- | --- | --- |
+| does the same thing however often it is asked, such as a read | `{ _tag: "repeat" }` | the handler is called again |
+| writes your key, the input and its first outcome in one step, returns that outcome for the same input, and refuses another input under the key | `{ _tag: "receipt", key }` | the handler is called again with the same key |
+| can say what became of a key | `{ _tag: "query", key, withinMs, ask }` | `ask` runs, for at most `withinMs` |
+| does none of these | `{ _tag: "hold", key, check }` | nothing is sent; `check` tells a person where to look |
+
+`key` is the operation's own business key, read off the Cmd. The delivery id is not one:
+it names a place on this run's log, and the receiver does not know it.
+
+`ask` answers one of three things:
+
+- `{ _tag: "settled", answer }`: the receiver returned the first outcome it recorded. A
+  refusal is an outcome too. The answer is checked by the Cmd's own schemas, once, as a
+  handler's answer is. One they refuse proves neither success nor failure, so the
+  work stays owed.
+- `{ _tag: "cannot_land" }`: the receiver has closed the earlier attempt off, so it can no
+  longer take effect. Only this calls the handler again. "Not found" is not this, because
+  a request still in flight is not found either.
+- `{ _tag: "unknown", why }`: anything else.
+
+Work that stays owed is reported to `onError` as an `UnresolvedDeliveryNotice` with its
+`operation`, `delivery`, `key`, `why` and `nextCheck`. The rest of the run goes on, and a
+later start tries again. When you have found out what happened, answer it as in step 6:
+dispatch the Msg the Cmd's `ok` or `err` builder makes with `{ answerTo: delivery }`.
+
+A function wrapped around a declared cell does not carry the declaration. Call `recover`
+on the outermost one. An agent takes the same choices on its tools and its model:
+[Deploy an agent to a Durable Object](./deploy-an-agent-to-a-durable-object.md#say-what-a-restart-may-do).

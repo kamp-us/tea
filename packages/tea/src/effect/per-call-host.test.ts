@@ -15,7 +15,12 @@ import {
   owedHostTests,
   perCallHostTests,
 } from "../internal/persistence/per-call-host.fixture";
-import { run } from "./index";
+import { recover, run } from "./index";
+
+// `complete` is a pure function of its Cmd. A `job` hands its delivery id to an owner outside
+// the run, which takes one job per id, so a wake may hand the same id over again.
+const REPEAT = { _tag: "repeat" } as const;
+const BY_JOB = { _tag: "receipt", key: () => "job" } as const;
 
 // Observe the actual engine fibers through Effect's runtime callbacks, only
 // in this test module. No observer or global patch ships in either engine.
@@ -70,8 +75,10 @@ const boot: Boot = async (store, options = {}) => {
       disposeTimeoutMs: 40,
       onError: (error) => options.errors?.push(error),
       interpret: {
-        complete: (cmd) =>
-          Effect.promise(() => (options.handle ?? complete)(cmd)),
+        complete: recover(
+          (cmd) => Effect.promise(() => (options.handle ?? complete)(cmd)),
+          REPEAT,
+        ),
       },
       subscribe: {
         deadline: () =>
@@ -104,17 +111,20 @@ const bootJob: JobBoot = async (store, handle, errors) => {
       store,
       onError: (error, { phase }) => errors?.push({ error, phase }),
       interpret: {
-        job: (cmd, ctx) =>
-          Effect.promise(() =>
-            handle(cmd, ctx as Parameters<JobHandler>[1]),
-          ).pipe(
-            Effect.flatMap((answer) => {
-              if (answer === undefined) return Effect.void;
-              if (answer._tag === "Ok") return Effect.succeed(answer.value);
-              if (answer._tag === "Err") return Effect.fail(answer.error);
-              return Effect.succeed(answer);
-            }),
-          ),
+        job: recover(
+          (cmd, ctx) =>
+            Effect.promise(() =>
+              handle(cmd, ctx as Parameters<JobHandler>[1]),
+            ).pipe(
+              Effect.flatMap((answer) => {
+                if (answer === undefined) return Effect.void;
+                if (answer._tag === "Ok") return Effect.succeed(answer.value);
+                if (answer._tag === "Err") return Effect.fail(answer.error);
+                return Effect.succeed(answer);
+              }),
+            ),
+          BY_JOB,
+        ),
       },
     }).pipe(Scope.provide(scope)),
   );
@@ -139,17 +149,20 @@ const bootAnswer: AnswerBoot = async (store, handle, reject, beforeReady) => {
       store,
       onError: () => {},
       interpret: {
-        job: (cmd, ctx) =>
-          Effect.promise(() =>
-            handle(cmd, ctx as Parameters<JobHandler>[1]),
-          ).pipe(
-            Effect.flatMap((answer) => {
-              if (answer === undefined) return Effect.void;
-              if (answer._tag === "Ok") return Effect.succeed(answer.value);
-              if (answer._tag === "Err") return Effect.fail(answer.error);
-              return Effect.succeed(answer);
-            }),
-          ),
+        job: recover(
+          (cmd, ctx) =>
+            Effect.promise(() =>
+              handle(cmd, ctx as Parameters<JobHandler>[1]),
+            ).pipe(
+              Effect.flatMap((answer) => {
+                if (answer === undefined) return Effect.void;
+                if (answer._tag === "Ok") return Effect.succeed(answer.value);
+                if (answer._tag === "Err") return Effect.fail(answer.error);
+                return Effect.succeed(answer);
+              }),
+            ),
+          BY_JOB,
+        ),
       },
       subscribe: { deadline: () => Stream.empty },
     }).pipe(Scope.provide(scope)),

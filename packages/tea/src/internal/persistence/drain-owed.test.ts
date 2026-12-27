@@ -13,10 +13,17 @@ import { z } from "zod";
 import { Cmd, defineMachine, deliveryIdOf, logLedger, owed } from "../../index";
 import { memoryJournal } from "../../mem";
 import { eventSourcedStore } from "../../persistence";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import type { Journal } from "../journal";
 import { messageId } from "./durable-log/format";
 import { withoutView } from "./durable-store.fixture";
+
+// A `job` is handed with its delivery id to an owner outside the run, which takes one job
+// per key, so a wake hands the same one over again.
+const BY_KEY = {
+  _tag: "receipt",
+  key: ({ key }: { key: string }) => key,
+} as const;
 
 const job = Cmd.define("job", {
   input: z.object({ key: z.string() }),
@@ -106,7 +113,7 @@ async function seed(records: number, owedCount: number) {
   const journal = memoryJournal();
   const live = await run(machine(), {
     store: storeOver(journal),
-    interpret: { job: async () => owed() },
+    interpret: { job: recover(async () => owed(), BY_KEY) },
     onError: () => {},
   }).ready;
   const every = Math.floor(records / owedCount);
@@ -129,10 +136,10 @@ async function boot(store: Store) {
   const live = await run(machine(), {
     store,
     interpret: {
-      job: async (cmd, ctx) => {
+      job: recover(async (cmd, ctx) => {
         handed.push({ id: deliveryIdOf(ctx) as number, cmd });
         return owed();
-      },
+      }, BY_KEY),
     },
     onError: () => {},
   }).ready;
@@ -233,7 +240,7 @@ describe("a host drains its owed deliveries by answerTo on eventSourcedStore", (
       const journal = memoryJournal();
       const born = await run(machine(), {
         store: storeOver(journal),
-        interpret: { job: async () => owed() },
+        interpret: { job: recover(async () => owed(), BY_KEY) },
         onError: () => {},
       }).ready;
       await born.stop();

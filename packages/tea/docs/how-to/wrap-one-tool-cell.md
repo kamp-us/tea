@@ -24,8 +24,7 @@ The key is the tool's **name** — a `tool("fetch_rate", …)` is a `Cmd.define`
 effect whose `_tag` is that name, and the interpret cell keyed by it is what the
 kernel calls to run the tool. `next` is the cell `defineAgent` wired: the one
 that calls your handler and returns its outcome. `cmd` is the tool's Cmd, and
-`cmd.callId` is the call's id — a `tool()` handler is not handed it, so a
-wrapper is where you read it.
+`cmd.callId` is the call's id, which a `tool()` handler reads as `call.callId`.
 
 `queued` is a whole defined agent — `run`, `machine` and `with` again. The agent
 you called `.with` on is unchanged, and every cell you did not name is carried
@@ -88,6 +87,27 @@ this call's `callId` whatever your cell returned.
 If you were reaching for `resilient_run_ok` / `resilient_run_err` — those are the agent's
 own private settle Msgs for its model call, and `compact_ok` / `compact_err` are
 compaction's. No tool settles through them, and a wrapped tool cell never sees one.
+
+## On a store that keeps a log
+
+A wrapper is a new function, so it does not carry the `recovery` the tool declared: tea
+cannot know that your wrapper kept it true. Say it again on the wrapper, with `recover`
+from `@kampus/tea/promise`, or the run is refused at start:
+
+```ts
+const declared = agent.with({
+  interpret: {
+    fetch_rate: (next) =>
+      recover(
+        async (cmd, ctx, dispatch) => inTurn(() => next(cmd, ctx, dispatch)),
+        { _tag: "repeat" }, // fetching a rate changes nothing
+      ),
+  },
+});
+```
+
+A wrapper that returns `next` itself needs nothing. The choices are in
+[Make a machine durable](./make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work).
 
 ## Composing, and the error you will meet
 
