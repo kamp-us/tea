@@ -886,18 +886,20 @@ export function stepLoopMachine<R, I, O>(): Machine<
   const overdue = (): readonly [S, readonly C[]] =>
     finish({ kind: "deadline_exceeded" });
 
-  // Every phase must say what `deadline_passed` does; its other cells stay
-  // optional. The row is expanded so that a missing decision is a compile error
-  // on the row whose first line names it.
-  const update: {
+  // Every phase must say what the Msgs in `K` do; its other cells stay optional.
+  // The row is expanded so that a missing decision is a compile error on the row
+  // whose first line names it. `Extract` keeps a misspelled `K` to one error, on
+  // the spelling, and not one more on every row.
+  type Rows<K extends M["_tag"]> = {
     [P in S["_tag"]]: Transitions<S, M, C>[P] &
       Pick<
         ExhaustiveTransitions<S, M, C>[P],
-        "deadline_passed"
+        Extract<K, M["_tag"]>
       > extends infer Row
-      ? { [K in keyof Row]: Row[K] }
+      ? { [T in keyof Row]: Row[T] }
       : never;
-  } = {
+  };
+  const update: Rows<"deadline_passed"> = {
     idle: {
       start: (_, m) => [
         {
