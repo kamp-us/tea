@@ -20,7 +20,8 @@ guides use are each defined in the [glossary](../glossary.md).
 
 - [Upgrade a logged Effect host](./upgrade-a-logged-effect-host.md) — replace
   0.40.1's `load()` with `logState`, let a [handler](../glossary.md#handler)
-  skip the outside work it already saved, and open a 0.40.1 log in place.
+  skip the outside work it already saved, and hand over a 0.40.1 log once, checked
+  against the receiver's records.
 
 ## Adopt tea in existing code
 

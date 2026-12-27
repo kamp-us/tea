@@ -96,7 +96,7 @@ export const renew: Program<
 
 // ── The logged machine ──────────────────────────────────────────────────────
 
-const exit = z.discriminatedUnion("_tag", [
+export const exit = z.discriminatedUnion("_tag", [
   z.object({ _tag: z.literal("ok"), value: z.unknown() }),
   z.object({ _tag: z.literal("err"), error: z.unknown() }),
 ]);
@@ -108,6 +108,7 @@ const answer = z.object({
   input: z.json(),
   exit,
 });
+export type Answer = z.infer<typeof answer>;
 /** Which run this log is for. A log answers one request and no other. */
 const request = z.object({
   runId: z.string(),

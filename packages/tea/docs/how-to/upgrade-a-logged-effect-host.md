@@ -270,7 +270,10 @@ For each run:
 3. **Ask the receiver** what it did for this run: the operation, its input and
    its outcome. Look under the keys the old host sent. If it sent none, look by
    what else ties an action to this run, such as the order number. Take every
-   action that may be this run's.
+   action that may be this run's, each with its key, or `null` if none was sent.
+   Take the run's id, program and input from **whoever made the request**, such as
+   your order table. An old log may not name its run, so do not copy them from the
+   arguments you are about to pass.
 4. **Hand it over** with the records you found, using the function below. This is
    the point of no return.
 
@@ -283,10 +286,11 @@ import { eventSourcedStore } from "@kampus/tea/persistence";
 import { Effect, Exit as End } from "effect";
 import { z } from "zod";
 import {
+  type Answer,
   type Call,
   canonical,
   contracts,
-  type Exit,
+  exit,
   type HostOptions,
   type Outside,
   openLog,
@@ -298,20 +302,40 @@ import {
   type Tool,
 } from "./saved-answers.mts";
 
-/** One action, as the receiver's own records tell it. */
-export interface Recorded {
-  readonly tool: Tool;
-  readonly input: unknown;
-  readonly exit: Exit;
-}
-
-/** What the receiver says about one run. Never fill it from today's program. */
-export interface Evidence {
-  /** Every action that may be this run's, whatever key it came under, or none. */
-  readonly records: readonly Recorded[];
+/** What the receiver's records, and whoever made the request, say of one run. */
+const evidenceOf = z.object({
+  /** Whose records these are, from where the request was made. Not from the log. */
+  request: z.object({
+    runId: z.string().min(1),
+    program: z.string(),
+    input: z.json(),
+  }),
+  /** Every action that may be this run's. `key: null` says none was sent. */
+  records: z.array(
+    z.object({
+      key: z.string().nullable(),
+      tool: z.enum(["reserve", "charge"]),
+      input: z.json(),
+      exit,
+    }),
+  ),
   /** The old host is stopped, nothing it sent is on its way, no record is left out. */
-  readonly complete: true;
-}
+  complete: z.literal(true),
+});
+export type Evidence = z.infer<typeof evidenceOf>;
+
+/** An answer as its tool's own schemas read it, from the log or the receiver. */
+const parsed = ({ tool, input, exit }: Omit<Answer, "part">) => {
+  const { input: asked, ok, err } = contracts[tool];
+  return {
+    tool,
+    input: canonical(asked, input),
+    exit:
+      exit._tag === "ok"
+        ? { _tag: exit._tag, value: canonical(ok, exit.value) }
+        : { _tag: exit._tag, error: canonical(err, exit.error) },
+  };
+};
 
 type Fields = Record<string, unknown>;
 
@@ -324,35 +348,38 @@ export const handOver = <In, Out, Err>(
 ) =>
   Effect.gen(function* () {
     // Evidence is often read from a file, where no type holds.
-    if (evidence.complete !== true)
+    const given = evidenceOf.safeParse(evidence);
+    if (!given.success)
       return yield* refuse(
-        "the evidence does not say it is complete, so a charge may be missing from it",
+        `the evidence does not settle the run: ${z.prettifyError(given.error)}`,
       );
-    const request: Request = {
-      runId,
-      program: program.name,
-      input: canonical(program.input, input),
-      // Not the host's own form, so the host goes on refusing this log.
-      keys: "handed over",
-    };
+    const { request: named, records } = given.data;
+    const wanted = canonical(program.input, input);
+    if (
+      named.runId !== runId ||
+      named.program !== program.name ||
+      !isDeepStrictEqual(canonical(program.input, named.input), wanted)
+    )
+      return yield* refuse(
+        `the evidence is for ${JSON.stringify(named)}, not ${JSON.stringify({ runId, program: program.name, input: wanted })}`,
+      );
+    // `keys` is not the host's own form, so the host goes on refusing this log.
+    const request = { ...named, input: wanted, keys: "handed over" };
 
     // 1. Run the program on the records alone. It stops at the first call they
     // do not answer with exactly one record.
-    const left = evidence.records.map(({ tool, input, exit }) => ({
-      tool,
-      input,
-      exit,
-    }));
-    const used: Recorded[] = [];
+    const left = records.map((r) => ({ key: r.key, ...parsed(r) }));
+    const used: ReturnType<typeof parsed>[] = [];
     const replay: Call = (tool, raw) =>
       Effect.suspend(() => {
         const asked = canonical(contracts[tool].input, raw);
         const fits = left.filter(
           (r) => r.tool === tool && isDeepStrictEqual(r.input, asked),
         );
-        const [record] = fits;
-        if (record === undefined || fits.length > 1) return Effect.interrupt;
-        left.splice(left.indexOf(record), 1);
+        const [found] = fits;
+        if (found === undefined || fits.length > 1) return Effect.interrupt;
+        left.splice(left.indexOf(found), 1);
+        const { key: _, ...record } = found;
         used.push(record);
         return replyOf(tool, record.exit);
       });
@@ -365,34 +392,51 @@ export const handOver = <In, Out, Err>(
         `these records are not one for each call of "${program.name}": ${JSON.stringify(left)}`,
       );
 
-    // 2. Read the old shape, and hold it against those records. A field the log
-    // has is kept as it is; a field it lacks comes from the evidence.
-    const answered = (a: Fields) => ({
-      input: used[Number(a.part) - 1]?.input ?? null,
-      ...a,
-    });
-    const asked = (held: unknown) => ({
-      ...request,
-      ...(held as Partial<Request>),
+    // 2. Read the old shape, and hold it against that evidence. A field the log
+    // has is kept; a field it lacks comes from the evidence.
+    const answered = (a: Fields) => {
+      const record = used[Number(a.part) - 1];
+      if (!record)
+        throw new Error(
+          `refused: the receiver has no record of part ${a.part}`,
+        );
+      return { input: record.input, ...a };
+    };
+    const asked = (held: unknown) => ({ ...request, ...(held as Fields) });
+    const own = (held: Request) => ({
+      ...held,
+      input: canonical(program.input, held.input),
       keys: request.keys,
     });
     const store = eventSourcedStore(journal, {
       ...schemas,
       ...snapshot,
-      state: z.preprocess((raw) => {
-        const s = raw as Fields & { answers?: Fields[] };
-        if (s._tag === "idle") return s;
-        const answers = s.answers?.map(answered);
-        return { ...s, request: asked(s.request), answers };
-      }, schemas.state),
-      message: z.preprocess((raw) => {
-        const m = raw as Fields;
-        if (m._tag === "answered") return answered(m);
-        // This writer kept the program and input beside `_tag`.
-        return m._tag === "start"
-          ? { ...m, request: asked(m.request ?? m) }
-          : m;
-      }, schemas.message),
+      state: z
+        .preprocess((raw) => {
+          const s = raw as Fields & { answers?: Fields[] };
+          if (s._tag === "idle") return s;
+          const answers = s.answers?.map(answered);
+          return { ...s, request: asked(s.request), answers };
+        }, schemas.state)
+        .transform((s) => {
+          if (s._tag === "idle") return s;
+          if (s._tag === "done") return { ...s, request: own(s.request) };
+          const answers = s.answers.map((a) => ({ ...a, ...parsed(a) }));
+          return { ...s, request: own(s.request), answers };
+        }),
+      message: z
+        .preprocess((raw) => {
+          const m = raw as Fields;
+          if (m._tag === "answered") return answered(m);
+          // This writer kept the program and input beside `_tag`.
+          return m._tag === "start"
+            ? { ...m, request: asked(m.request ?? m) }
+            : m;
+        }, schemas.message)
+        .transform((m) => {
+          if (m._tag === "answered") return { ...m, ...parsed(m) };
+          return m._tag === "start" ? { ...m, request: own(m.request) } : m;
+        }),
     });
     const log = yield* Effect.promise(() => store.readLog());
     const msgs = log.records.flatMap(({ record }) =>
@@ -425,8 +469,16 @@ export const handOver = <In, Out, Err>(
   }).pipe(Effect.scoped);
 ```
 
-It checks before it writes, and stops when anything is left to guess:
+Check both files. The import of a `.mts` file needs one option more than before:
 
+```sh
+npx tsc --noEmit --strict --allowImportingTsExtensions --target ES2022 --module NodeNext --moduleResolution NodeNext saved-answers.mts hand-over.mts
+```
+
+`handOver` checks before it writes, and stops when anything is left to guess:
+
+- **Evidence for another run**, or that names no run, or does not say whether a
+  key was sent.
 - **A record no call asks for**, or two that fit one call.
 - **An answer on the log the receiver does not confirm**, or a different outcome.
 - **A log for another request**, or with more than one start.
@@ -436,8 +488,10 @@ with whoever runs the receiver. Do not start it again under a new run id: that
 sends new keys.
 
 Evidence that does not say `complete: true` is refused before the log is read.
-That is all the code can do: it cannot tell a false `true` from a real one, and
-on a false one it charges again. If you cannot say it, stop.
+That is all the code can do. It cannot tell a false `true` from a real one, and on
+a false one it charges again. Nor can it tell when a log that names no run is
+handed over with another run's evidence that happens to fit. If you cannot vouch
+for both, stop.
 
 If it passes, each call with a record gets the recorded outcome and is not sent.
 A later call goes out under your new key. The log stays marked, so the host goes

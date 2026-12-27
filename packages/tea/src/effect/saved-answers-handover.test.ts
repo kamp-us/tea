@@ -20,11 +20,12 @@ import { Cause, Effect, Exit as End } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
 import { z } from "zod";
 import {
+  type Answer,
   buy,
   type Call,
   canonical,
   contracts,
-  type Exit,
+  exit,
   type HostOptions,
   type Outside,
   openLog,
@@ -43,20 +44,40 @@ import { eventSourcedStore } from "../persistence";
 // own, so that only the test program, which reads tea from source, imports the
 // example.
 // #region handover
-/** One action, as the receiver's own records tell it. */
-export interface Recorded {
-  readonly tool: Tool;
-  readonly input: unknown;
-  readonly exit: Exit;
-}
-
-/** What the receiver says about one run. Never fill it from today's program. */
-export interface Evidence {
-  /** Every action that may be this run's, whatever key it came under, or none. */
-  readonly records: readonly Recorded[];
+/** What the receiver's records, and whoever made the request, say of one run. */
+const evidenceOf = z.object({
+  /** Whose records these are, from where the request was made. Not from the log. */
+  request: z.object({
+    runId: z.string().min(1),
+    program: z.string(),
+    input: z.json(),
+  }),
+  /** Every action that may be this run's. `key: null` says none was sent. */
+  records: z.array(
+    z.object({
+      key: z.string().nullable(),
+      tool: z.enum(["reserve", "charge"]),
+      input: z.json(),
+      exit,
+    }),
+  ),
   /** The old host is stopped, nothing it sent is on its way, no record is left out. */
-  readonly complete: true;
-}
+  complete: z.literal(true),
+});
+export type Evidence = z.infer<typeof evidenceOf>;
+
+/** An answer as its tool's own schemas read it, from the log or the receiver. */
+const parsed = ({ tool, input, exit }: Omit<Answer, "part">) => {
+  const { input: asked, ok, err } = contracts[tool];
+  return {
+    tool,
+    input: canonical(asked, input),
+    exit:
+      exit._tag === "ok"
+        ? { _tag: exit._tag, value: canonical(ok, exit.value) }
+        : { _tag: exit._tag, error: canonical(err, exit.error) },
+  };
+};
 
 type Fields = Record<string, unknown>;
 
@@ -69,35 +90,38 @@ export const handOver = <In, Out, Err>(
 ) =>
   Effect.gen(function* () {
     // Evidence is often read from a file, where no type holds.
-    if (evidence.complete !== true)
+    const given = evidenceOf.safeParse(evidence);
+    if (!given.success)
       return yield* refuse(
-        "the evidence does not say it is complete, so a charge may be missing from it",
+        `the evidence does not settle the run: ${z.prettifyError(given.error)}`,
       );
-    const request: Request = {
-      runId,
-      program: program.name,
-      input: canonical(program.input, input),
-      // Not the host's own form, so the host goes on refusing this log.
-      keys: "handed over",
-    };
+    const { request: named, records } = given.data;
+    const wanted = canonical(program.input, input);
+    if (
+      named.runId !== runId ||
+      named.program !== program.name ||
+      !isDeepStrictEqual(canonical(program.input, named.input), wanted)
+    )
+      return yield* refuse(
+        `the evidence is for ${JSON.stringify(named)}, not ${JSON.stringify({ runId, program: program.name, input: wanted })}`,
+      );
+    // `keys` is not the host's own form, so the host goes on refusing this log.
+    const request = { ...named, input: wanted, keys: "handed over" };
 
     // 1. Run the program on the records alone. It stops at the first call they
     // do not answer with exactly one record.
-    const left = evidence.records.map(({ tool, input, exit }) => ({
-      tool,
-      input,
-      exit,
-    }));
-    const used: Recorded[] = [];
+    const left = records.map((r) => ({ key: r.key, ...parsed(r) }));
+    const used: ReturnType<typeof parsed>[] = [];
     const replay: Call = (tool, raw) =>
       Effect.suspend(() => {
         const asked = canonical(contracts[tool].input, raw);
         const fits = left.filter(
           (r) => r.tool === tool && isDeepStrictEqual(r.input, asked),
         );
-        const [record] = fits;
-        if (record === undefined || fits.length > 1) return Effect.interrupt;
-        left.splice(left.indexOf(record), 1);
+        const [found] = fits;
+        if (found === undefined || fits.length > 1) return Effect.interrupt;
+        left.splice(left.indexOf(found), 1);
+        const { key: _, ...record } = found;
         used.push(record);
         return replyOf(tool, record.exit);
       });
@@ -110,34 +134,51 @@ export const handOver = <In, Out, Err>(
         `these records are not one for each call of "${program.name}": ${JSON.stringify(left)}`,
       );
 
-    // 2. Read the old shape, and hold it against those records. A field the log
-    // has is kept as it is; a field it lacks comes from the evidence.
-    const answered = (a: Fields) => ({
-      input: used[Number(a.part) - 1]?.input ?? null,
-      ...a,
-    });
-    const asked = (held: unknown) => ({
-      ...request,
-      ...(held as Partial<Request>),
+    // 2. Read the old shape, and hold it against that evidence. A field the log
+    // has is kept; a field it lacks comes from the evidence.
+    const answered = (a: Fields) => {
+      const record = used[Number(a.part) - 1];
+      if (!record)
+        throw new Error(
+          `refused: the receiver has no record of part ${a.part}`,
+        );
+      return { input: record.input, ...a };
+    };
+    const asked = (held: unknown) => ({ ...request, ...(held as Fields) });
+    const own = (held: Request) => ({
+      ...held,
+      input: canonical(program.input, held.input),
       keys: request.keys,
     });
     const store = eventSourcedStore(journal, {
       ...schemas,
       ...snapshot,
-      state: z.preprocess((raw) => {
-        const s = raw as Fields & { answers?: Fields[] };
-        if (s._tag === "idle") return s;
-        const answers = s.answers?.map(answered);
-        return { ...s, request: asked(s.request), answers };
-      }, schemas.state),
-      message: z.preprocess((raw) => {
-        const m = raw as Fields;
-        if (m._tag === "answered") return answered(m);
-        // This writer kept the program and input beside `_tag`.
-        return m._tag === "start"
-          ? { ...m, request: asked(m.request ?? m) }
-          : m;
-      }, schemas.message),
+      state: z
+        .preprocess((raw) => {
+          const s = raw as Fields & { answers?: Fields[] };
+          if (s._tag === "idle") return s;
+          const answers = s.answers?.map(answered);
+          return { ...s, request: asked(s.request), answers };
+        }, schemas.state)
+        .transform((s) => {
+          if (s._tag === "idle") return s;
+          if (s._tag === "done") return { ...s, request: own(s.request) };
+          const answers = s.answers.map((a) => ({ ...a, ...parsed(a) }));
+          return { ...s, request: own(s.request), answers };
+        }),
+      message: z
+        .preprocess((raw) => {
+          const m = raw as Fields;
+          if (m._tag === "answered") return answered(m);
+          // This writer kept the program and input beside `_tag`.
+          return m._tag === "start"
+            ? { ...m, request: asked(m.request ?? m) }
+            : m;
+        }, schemas.message)
+        .transform((m) => {
+          if (m._tag === "answered") return { ...m, ...parsed(m) };
+          return m._tag === "start" ? { ...m, request: own(m.request) } : m;
+        }),
     });
     const log = yield* Effect.promise(() => store.readLog());
     const msgs = log.records.flatMap(({ record }) =>
@@ -197,6 +238,10 @@ const cases = names.flatMap((name) =>
 const asked = { sku: "tea", cents: 900 };
 const paid = End.succeed({ hold: "tea#1", receipt: "r1:900" });
 
+type Recorded = Evidence["records"][number];
+// Whoever placed the order says this. A "no-key" log does not name its run.
+const theRun = { runId: "r", program: "buy", input: asked };
+
 const copies: string[] = [];
 afterEach(() => {
   for (const dir of copies.splice(0)) rmSync(dir, { recursive: true });
@@ -208,13 +253,13 @@ function opened(name: string) {
   copies.push(dir);
   cpSync(join(written, name), dir, { recursive: true });
   const log = join(dir, "log");
-  const held = (): (Recorded & { key: string | null })[] =>
+  const held = (): Recorded[] =>
     JSON.parse(readFileSync(join(dir, "receiver.json"), "utf8"));
   const records = held();
   const sent: string[] = [];
   const once = (
     tool: "reserve" | "charge",
-    input: unknown,
+    input: Recorded["input"],
     key: string,
     value: unknown,
   ) =>
@@ -250,7 +295,8 @@ const exitOf = <A, E>(effect: Effect.Effect<A, E>) =>
   Effect.runPromise(Effect.exit(effect));
 const said = <A, E>(exit: End.Exit<A, E>) =>
   End.isFailure(exit) ? String(Cause.squash(exit.cause)) : "no failure";
-const all = (records: readonly Recorded[]): Evidence => ({
+const all = (records: Recorded[]): Evidence => ({
+  request: theRun,
   records,
   complete: true,
 });
@@ -323,12 +369,9 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
 
   it("stops on evidence that does not settle it, and writes nothing", async () => {
     const { options, records, sent, bytes } = open();
-    const [reserve, charge] = records as readonly Recorded[] as [
-      Recorded,
-      Recorded,
-    ];
+    const [reserve, charge] = records as [Recorded, Recorded];
     const before = bytes();
-    const unsettled: [string, readonly Recorded[], string][] = [
+    const unsettled: [string, Recorded[], string][] = [
       ["two charges", [reserve, charge, charge], "not one for each call"],
       [
         "another amount",
@@ -336,7 +379,7 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
         "not one for each call",
       ],
       ["no reservation", [charge], "not one for each call"],
-      ["nothing", [], "differ on part 1"],
+      ["nothing", [], "no record of part 1"],
       [
         "another hold",
         [{ ...reserve, exit: { _tag: "ok", value: { hold: "b" } } }, charge],
@@ -379,17 +422,115 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
     for (const held of [[reserve], records]) {
       // As it comes from a file: parsed, and never checked against the type.
       const evidence = JSON.parse(
-        JSON.stringify({ ...complete, records: held }),
+        JSON.stringify({ request: theRun, ...complete, records: held }),
       );
       const refused = await exitOf(
         handOver(buy, asked, evidence, { ...options, journal }),
       );
-      expect(said(refused)).toContain("does not say it is complete");
+      expect(said(refused)).toContain("→ at complete");
     }
     expect(read).toBe(0);
     expect(sent).toEqual([]);
     expect(charges()).toBe(1);
     expect(bytes()).toEqual(before);
+  });
+
+  it("stops on another run, or a run no one named, and writes nothing", async () => {
+    const { options, records, sent, bytes } = open();
+    const before = bytes();
+    const theirs = { ...theRun, runId: "someone-else" };
+    const { runId: _, ...unnamed } = theRun;
+    const [keyed] = records.map(({ key: _key, ...record }) => record);
+    const evidence = all(records);
+    const refusals: [string, unknown, string, string][] = [
+      [
+        "the host is for another run",
+        evidence,
+        "someone-else",
+        "evidence is for",
+      ],
+      [
+        "the evidence is for another run",
+        { ...evidence, request: theirs },
+        "r",
+        "evidence is for",
+      ],
+      [
+        "the evidence is for another input",
+        { ...evidence, request: { ...theRun, input: { ...asked, cents: 1 } } },
+        "r",
+        "evidence is for",
+      ],
+      [
+        "no run is named",
+        { ...evidence, request: unnamed },
+        "r",
+        "→ at request.runId",
+      ],
+      ["no request", { ...evidence, request: undefined }, "r", "→ at request"],
+      [
+        "it is not said if a key was sent",
+        { ...evidence, records: [keyed, ...records.slice(1)] },
+        "r",
+        "→ at records[0].key",
+      ],
+    ];
+    for (const [what, given, runId, says] of refusals) {
+      const parsedJson = JSON.parse(JSON.stringify(given));
+      const refused = await exitOf(
+        handOver(buy, asked, parsedJson, { ...options, runId }),
+      );
+      expect(said(refused), what).toContain(says);
+      expect(bytes(), what).toEqual(before);
+    }
+    // Both name another run. Only a log that holds its own run id can object.
+    if (name.startsWith("another-key")) {
+      const refused = await exitOf(
+        handOver(
+          buy,
+          asked,
+          { ...evidence, request: theirs },
+          { ...options, runId: "someone-else" },
+        ),
+      );
+      expect(said(refused)).toContain("does not hold one start");
+      expect(bytes()).toEqual(before);
+    }
+    expect(sent).toEqual([]);
+  });
+
+  it.each([
+    {
+      end: "result",
+      exit: { _tag: "ok" as const, value: { receipt: "r1:900", at: 99 } },
+      outcome: paid,
+    },
+    {
+      end: "refusal",
+      exit: { _tag: "err" as const, error: { _tag: "declined", at: 99 } },
+      outcome: End.fail({ _tag: "declined" }),
+    },
+  ])("a recorded $end with more than its schema keeps gives the same end every time", async ({
+    exit,
+    outcome,
+  }) => {
+    const { options, records, sent, bytes } = open();
+    const [reserve, charge] = records as [Recorded, Recorded];
+    const evidence = all([
+      { ...reserve, input: { sku: "tea", at: 99 } },
+      { ...charge, exit },
+    ]);
+    evidence.request = { ...theRun, input: { ...asked, at: 99 } };
+    expect(await exitOf(handOver(buy, asked, evidence, options))).toEqual(
+      outcome,
+    );
+    const after = bytes();
+    for (const _ of [2, 3])
+      expect(await exitOf(handOver(buy, asked, evidence, options))).toEqual(
+        outcome,
+      );
+    expect(bytes()).toEqual(after);
+    expect(sent).toEqual([]);
   });
 
   it("stops when two records fit one call, and writes nothing", async () => {
@@ -406,6 +547,7 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
         }),
     };
     const other: Recorded = {
+      key: null,
       tool: "charge",
       input: { cents: 900 },
       exit: { _tag: "ok", value: { receipt: "r2:900" } },
@@ -427,7 +569,16 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
       unknown
     >;
     expect(
-      said(await exitOf(handOver(other, asked, all(records), options))),
+      said(
+        await exitOf(
+          handOver(
+            other,
+            asked,
+            { ...all(records), request: { ...theRun, program: "gift" } },
+            options,
+          ),
+        ),
+      ),
     ).toContain("does not hold one start");
     expect(bytes()).toEqual(before);
     expect(sent).toEqual([]);
