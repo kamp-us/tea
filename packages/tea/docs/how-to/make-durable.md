@@ -317,6 +317,34 @@ every call. Your `command` schema must accept the kept form, which for the model
 `payload: null`. `readLog()` and `logLedger()` return Cmds as the log holds them, kept;
 `logUpdates(machine, log)` restores each step's Cmds against the State after the step.
 
+Give each distinct agent run its own empty log. `agent.run(input, { store })` needs an
+empty store for a fresh start. The lower-level `machine(input)` also accepts an
+`agent_start` for another `runId` on the same log, but that message carries no input, so a
+wake that replays or first applies it uses the input of the machine doing the waking. For
+example, run `A` finishes with input `"First"`, the host wires `machine("Second")` and starts
+`B`, and the process dies before the model answers. The host then wakes the log with
+`machine("Third")`:
+
+| The log since `B` started | The model is asked |
+|---|---|
+| a checkpoint holds the start of `B` | `"Second"` |
+| no checkpoint | `"Third"`; `"Second"` is nowhere in the log |
+| the start of `B` is admitted and not yet applied | `"Third"` |
+
+Tea does not detect this and does not refuse the wake. The automatic refusal above is only
+for a model call already owed with no call id. If an old log holds an `agent_start` for more
+than one `runId`, check it in your host before you wake it:
+
+1. Read it with `readLog()`, which writes nothing. In its `records`, list each `agent_start`
+   after the newest of its `checkpoints`, with those admitted and not yet applied.
+2. Match each `runId` to the input your own authoritative records say it was given. Do not
+   take it from the current configuration, or from the State `logUpdates` shows.
+3. Wake with that original input, through `machine(input)`, only if it is the right one for
+   every start the wake will replay or apply. One input cannot serve two such runs that were
+   given different ones.
+4. If any of this is unclear, keep the log's original bytes and do not wake it until you
+   have reconciled it.
+
 Because a wake runs `update` again, `update` must be pure: the same State and Msg give
 the same State. In development each live step runs `update` twice and refuses a step
 whose two States differ. A wake runs the code deployed now, so keep a Msg's case in
