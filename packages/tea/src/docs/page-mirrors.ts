@@ -469,6 +469,7 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
       ),
       ...regions("examples/inspect-owed.ts", "first-read"),
       ...regions("src/docs/how-to/make-durable.test.ts", "convert"),
+      { file: "examples/save-note.ts" },
     ],
     only: true,
   },

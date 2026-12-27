@@ -1,12 +1,12 @@
 /**
  * The durability how-to's compile-and-run gate (#542).
  *
- * `docs/how-to/make-durable.md` walks a reader from a hand-written `Store` to
- * a fenced file two processes share. Its blocks are `examples/downloader.ts`
- * and this file's `#region` bodies, verbatim (`../page-mirrors.ts` holds the
- * row), so the page shows code the test program compiles. It runs here too:
- * the regions sit at module level and execute once, in page order, and the
- * tests below read what they left behind.
+ * The blocks in steps 1–7 of `docs/how-to/make-durable.md` are
+ * `examples/downloader.ts` and this file's `#region` bodies, verbatim
+ * (`../page-mirrors.ts` holds the row), so the page shows code the test program
+ * compiles. It runs here too: the regions sit at module level and execute once,
+ * in page order, and the tests below read what they left behind. Step 8 is
+ * `examples/save-note.ts`, which `src/effect/save-restart.test.ts` runs.
  */
 
 // biome-ignore-all assist/source/organizeImports: the `#region` markers below
