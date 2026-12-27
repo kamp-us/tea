@@ -39,7 +39,8 @@ import {
   detectUpdateForm,
   foldUpdates,
   lookupCell,
-  NoCellError,
+  type NoCellError,
+  noCellError,
   Outcome,
 } from "./pure/core";
 
@@ -1858,9 +1859,7 @@ function tryStep<S, M extends { _tag: string }, C extends Cmd>(
 ): Outcome<readonly [S, readonly C[]], NoCellError> {
   const found = lookupCell<S, M, C>(machine, state, msg);
   if (found.cell === undefined) {
-    return Outcome.err(
-      new NoCellError(msg._tag, found.stateName, found.acceptedTypes),
-    );
+    return Outcome.err(noCellError(msg._tag, found));
   }
   return Outcome.ok(invoke(found.cell, state, msg));
 }

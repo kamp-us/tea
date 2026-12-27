@@ -1005,10 +1005,59 @@ export function formOf(machine: {
   return machine.__form ?? detectUpdateForm(machine.update);
 }
 
+// === cellsFor / ownCell: THE decision of what a table declares ===
+//
+// Dispatch, the refusal and every inspection helper read these, so they cannot
+// disagree about which cells exist. Only a table's OWN entries count: a name it
+// inherits (`toString` from `Object.prototype`, a cell from a prototype row) is
+// not a handler its author declared here, while an own cell named `toString`
+// is. Own names are read rather than enumerable ones, so a class's static
+// handler is listed as well as dispatched.
+type OwnCells = Readonly<Record<string, unknown>>;
+
+function ownRow(update: object, stateType: string): OwnCells | undefined {
+  if (!Object.hasOwn(update, stateType)) return undefined;
+  const row = (update as OwnCells)[stateType];
+  return (typeof row === "object" && row !== null) || typeof row === "function"
+    ? (row as OwnCells)
+    : undefined;
+}
+
+function ownCell(cells: object | undefined, msgType: string): unknown {
+  if (cells === undefined || !Object.hasOwn(cells, msgType)) return undefined;
+  const cell = (cells as OwnCells)[msgType];
+  return typeof cell === "function" ? cell : undefined;
+}
+
+function cellKeysOf(cells: object | undefined): readonly string[] {
+  return cells === undefined
+    ? []
+    : Object.getOwnPropertyNames(cells).filter(
+        (key) => ownCell(cells, key) !== undefined,
+      );
+}
+
+/** Where a refused lookup looked, so its message can name the place to check. */
+type LookupPlace = "no-state" | "flat" | "row" | "no-row";
+
+/** The cells a non-nullish `state` dispatches into, and where they sit. */
+function cellsFor(
+  machine: { update: object; __form?: UpdateForm },
+  state: unknown,
+): { readonly cells: object | undefined; readonly place: LookupPlace } {
+  if (formOf(machine) === "reducer") {
+    return { cells: machine.update, place: "flat" };
+  }
+  // The ONE sanctioned `state as { _tag }` read: the Transitions overload
+  // constrains S to `{ _tag: string }` at the `defineMachine` boundary, but that
+  // constraint is erased on the runtime-facing `object` here (#275).
+  const cells = ownRow(machine.update, (state as { _tag: string })._tag);
+  return { cells, place: cells === undefined ? "no-row" : "row" };
+}
+
 // === NoCellError: the named cell-lookup failure (#276) ===
 //
-// An unknown `msg._tag` (wire data reaching dispatch) or a type-bypassed
-// missing cell used to surface as a bare `TypeError: ... is not a function`
+// A Msg with no cell used to surface as a bare `TypeError: ... is not a function`
 // deep inside dispatch — no msg._tag, no state name, nothing actionable. The
 // guard lives in `applyCell` because it is the single dispatch primitive
 // every stepping site goes through (#275), so one guard covers `run`,
@@ -1021,6 +1070,25 @@ export function formOf(machine: {
 // load-bearing case, so the message states it in words rather than rendering an
 // empty list — a caller skimming `accepts: []` reads a formatting artefact,
 // not a dead end.
+//
+// The message says only what the lookup knows: nothing ran, where it looked and
+// what that place accepts. It does not guess how the Msg got here, because an
+// omitted cell is an ordinary, typed way to refuse one (#203).
+function whereToCheck(stateName: string, place?: LookupPlace): string {
+  switch (place) {
+    case "flat":
+      return "Check the machine's flat update table, keyed by msg._tag.";
+    case "row":
+      return `Check the "${stateName}" row of the machine's update table.`;
+    case "no-row":
+      return `The machine's update table has no "${stateName}" row.`;
+    case "no-state":
+      return "There was no state to handle it in.";
+    case undefined:
+      return "Check the machine's update table.";
+  }
+}
+
 /**
  * Thrown when a Msg is dispatched to a state that has no update cell for it. It
  * names the Msg type, the state, and the Msg types that state does accept.
@@ -1029,18 +1097,25 @@ export class NoCellError extends Error {
   override readonly name = "NoCellError";
   readonly _tag = "NoCellError" as const;
   constructor(
+    msgType: string,
+    stateName: string,
+    /** The Msg types the refusing state has cells for; empty when it has none. */
+    acceptedTypes: readonly string[],
+  );
+  // `place` is on the implementation signature only, so the published
+  // constructor stays as it was. `noCellError` below is the one caller.
+  constructor(
     public readonly msgType: string,
     public readonly stateName: string,
     /** The Msg types the refusing state has cells for; empty when it has none. */
     public readonly acceptedTypes: readonly string[],
+    place?: LookupPlace,
   ) {
     super(
-      // The pre-#14 text is kept VERBATIM as a prefix: a caller matching on it
-      // keeps matching, and the new clause only ever appends.
+      // Up to the dash is the identifying prefix callers match on.
       `@kampus/tea: no update cell for msg._tag "${msgType}" in state ` +
-        `"${stateName}" — the machine's update does not handle this Msg ` +
-        `(an unknown wire msg._tag, or a missing cell reached by bypassing ` +
-        `the mapped types).` +
+        `"${stateName}" — no update handler ran, so the state did not change ` +
+        `and no Cmds were returned. ${whereToCheck(stateName, place)}` +
         (acceptedTypes.length === 0
           ? ` This state accepts no Msg at all.`
           : ` This state accepts: ${acceptedTypes
@@ -1048,6 +1123,20 @@ export class NoCellError extends Error {
               .join(", ")}.`),
     );
   }
+}
+
+/** The error for a lookup that found no cell, from what the lookup itself read. */
+export function noCellError(
+  msgType: string,
+  miss: Extract<CellLookup<never, never, never>, { cell: undefined }>,
+): NoCellError {
+  const Refusal = NoCellError as new (
+    msgType: string,
+    stateName: string,
+    acceptedTypes: readonly string[],
+    place: LookupPlace,
+  ) => NoCellError;
+  return new Refusal(msgType, miss.stateName, miss.acceptedTypes, miss.place);
 }
 
 // Reducer-form State carries no mandatory discriminant; best-effort read of a
@@ -1097,31 +1186,7 @@ export function acceptedTypes<S>(
   state: S,
 ): readonly string[] {
   if (state === undefined || state === null) return [];
-  if (formOf(machine) === "reducer") {
-    // Dispatch here never consults the state, so the flat table's own keys are
-    // the whole accepted set — the same reading `msgKeysOf` gives this form,
-    // and it is well-defined for an untagged state.
-    return cellKeysOf(machine.update);
-  }
-  const table = machine.update as Record<
-    string,
-    Record<string, unknown> | undefined
-  >;
-  const row = table[(state as unknown as { _tag: string })._tag];
-  // A state with no row at all — a type-bypassed or absent `state._tag` —
-  // accepts nothing, which is true of it.
-  return row === undefined || row === null ? [] : cellKeysOf(row);
-}
-
-// `lookupCell` admits a cell only on `typeof cell === "function"`, so the
-// accept-set reading applies the SAME admission (#196). A non-function row
-// value is unreachable through the mapped `Transitions`/`Reducer` types and
-// reachable through a cast or wire-shaped data, and reporting one as accepted
-// promises a dispatch the refusal path would then refuse.
-function cellKeysOf(row: object): readonly string[] {
-  return Object.keys(row).filter(
-    (key) => typeof (row as Record<string, unknown>)[key] === "function",
-  );
+  return cellKeysOf(cellsFor(machine, state).cells);
 }
 
 /**
@@ -1142,8 +1207,8 @@ function keepState<S>(state: S): readonly [S, readonly never[]] {
 
 // === lookupCell: THE single cell SELECTION, split from the invocation ===
 //
-// The form-branching (`reducer` → flat `update[msg._tag]`; `transitions` →
-// `update[state._tag][msg._tag]`) lives here and NOWHERE else. `applyCell`
+// Which cells a state has is `cellsFor`'s answer, and whether one of them takes
+// the Msg is `ownCell`'s; inspection reads the same two. `applyCell`
 // (throwing) and `tryApplyCell` (`Result`-returning, in `../runtime-types`)
 // are both thin skins over this one selection, so the two error disciplines
 // can never disagree about WHICH cell a `(machine, state, msg)` triple picks
@@ -1171,6 +1236,7 @@ export type CellLookup<S, M, C extends Cmd> =
       readonly cell: undefined;
       readonly stateName: string;
       readonly acceptedTypes: readonly string[];
+      readonly place: LookupPlace;
     };
 
 export function lookupCell<S, M extends { _tag: string }, C extends Cmd>(
@@ -1190,43 +1256,27 @@ export function lookupCell<S, M extends { _tag: string }, C extends Cmd>(
       cell: undefined,
       stateName: stateNameOf(state),
       acceptedTypes: acceptedTypes(machine, state),
+      place: "no-state",
     };
   }
   // A Msg addressed to another instance selects the keep-State sentinel.
   // Check before the table so a dropped Msg cannot raise NoCellError.
   const drop = identityDrop(machine.identity, state, msg);
   if (drop) return { cell: keepState, stateName: stateNameOf(state), drop };
-  if (formOf(machine) === "reducer") {
-    const record = machine.update as Record<string, CellFn | undefined>;
-    const cell = record[msg._tag];
-    const stateName = stateNameOf(state);
-    return typeof cell === "function"
-      ? { cell, stateName }
-      : {
-          cell: undefined,
-          stateName,
-          acceptedTypes: acceptedTypes(machine, state),
-        };
-  }
-  const table = machine.update as Record<
-    string,
-    Record<string, CellFn | undefined> | undefined
-  >;
-  // The ONE sanctioned `state as unknown as { _tag }` read: the Transitions
-  // overload constrains S to `{ _tag: string }` at the `defineMachine`
-  // boundary, but that constraint is erased on the runtime-facing `object`
-  // here — every former per-site copy of this double-cast collapsed into
-  // this line (#275).
-  const stateKey = (state as unknown as { _tag: string })._tag;
-  const cell = table[stateKey]?.[msg._tag];
-  const stateName = String(stateKey);
-  return typeof cell === "function"
-    ? { cell, stateName }
-    : {
-        cell: undefined,
+  const { cells, place } = cellsFor(machine, state);
+  const stateName =
+    place === "flat"
+      ? stateNameOf(state)
+      : String((state as unknown as { _tag: string })._tag);
+  const cell = ownCell(cells, msg._tag) as CellFn | undefined;
+  return cell === undefined
+    ? {
+        cell,
         stateName,
         acceptedTypes: acceptedTypes(machine, state),
-      };
+        place,
+      }
+    : { cell, stateName };
 }
 
 // === applyCell: THE single reducer-vs-transitions dispatch primitive ===
@@ -1271,7 +1321,7 @@ export function applyCellOrIgnore<S, M extends { _tag: string }, C extends Cmd>(
 ): CellResult<S, C> {
   const found = lookupCell<S, M, C>(machine, state, msg);
   if (found.cell === undefined) {
-    throw new NoCellError(msg._tag, found.stateName, found.acceptedTypes);
+    throw noCellError(msg._tag, found);
   }
   if (found.drop === missingAnswerIdentity) return missingAnswerIdentity;
   return found.drop ? null : found.cell(state, msg);
@@ -1342,22 +1392,14 @@ export function msgKeysOf(machine: {
   update: object;
   __form?: UpdateForm;
 }): readonly string[] {
-  const keys = Object.keys(machine.update);
-  if (keys.length === 0) return [];
-  if (formOf(machine) === "reducer") return keys;
-  const table = machine.update as Record<string, object | undefined>;
-  const seen = new Set<string>();
-  const union: string[] = [];
-  for (const stateKey of keys) {
-    const row = table[stateKey];
-    if (row === null || row === undefined) continue;
-    for (const msgKey of Object.keys(row)) {
-      if (seen.has(msgKey)) continue;
-      seen.add(msgKey);
-      union.push(msgKey);
+  if (formOf(machine) === "reducer") return cellKeysOf(machine.update);
+  const union = new Set<string>();
+  for (const stateType of Object.keys(machine.update)) {
+    for (const msgType of cellKeysOf(ownRow(machine.update, stateType))) {
+      union.add(msgType);
     }
   }
-  return union;
+  return [...union];
 }
 
 // === describeMachine / acceptsOf: the per-state accept-sets, as a reading ===
@@ -1419,14 +1461,11 @@ export function describeMachine(machine: {
 }): MachineShape {
   const msgs = msgKeysOf(machine);
   if (formOf(machine) === "reducer") return { form: "reducer", msgs };
-  const table = machine.update as Record<string, object | undefined>;
-  const states = Object.keys(table);
-  const accepts: Record<string, readonly string[]> = {};
-  for (const stateKey of states) {
-    const row = table[stateKey];
-    accepts[stateKey] =
-      row === null || row === undefined ? [] : Object.keys(row);
-  }
+  const states = Object.keys(machine.update);
+  // `fromEntries` defines each key, so no state name can reach a prototype.
+  const accepts = Object.fromEntries(
+    states.map((name) => [name, cellKeysOf(ownRow(machine.update, name))]),
+  );
   return { form: "transitions", msgs, states, accepts };
 }
 
@@ -1442,9 +1481,7 @@ export function acceptsOf(
   machine: { update: object; __form?: UpdateForm },
   stateType: string,
 ): readonly string[] {
-  const shape = describeMachine(machine);
-  if (shape.form === "reducer") return shape.msgs;
-  return shape.accepts[stateType] ?? [];
+  return cellKeysOf(cellsFor(machine, { _tag: stateType }).cells);
 }
 
 // === Reducer<S, M, C>: record-of-handlers form of `update` ===
