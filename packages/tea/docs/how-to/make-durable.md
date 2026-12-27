@@ -384,7 +384,10 @@ State your schema accepts, else at the birth, and stops after `toSeq`. Over a jo
 `ranged: true`, as tea's own are, it holds the State it is folding, a page of four frames and
 the messages admitted and not yet applied. Any other journal answers each page with the whole
 rest of the log. The store also keeps two numbers for each frame it read to find a checkpoint,
-for as long as you keep the store. Each row also carries `messageBytes` and `bytes`,
+for as long as you keep the store, and the first read of an early step can visit every later
+checkpoint. `logSteps` reads a log written by 0.42 or later and refuses damage in the frames it
+reads. It says nothing about the frames it did not read, and takes the step count from the
+checkpoint it starts at: `readLog()` checks the whole log. Each row also carries `messageBytes` and `bytes`,
 the UTF-8 bytes the journal holds for the step's message and for the step (its message and the
 commit that applied it). `logStepCount(store)` says how many steps the log has applied, from
 the newest checkpoint on, and `logBirth(store)` gives the State the log was born with, the
@@ -419,8 +422,9 @@ Each entry holds the delivery's `id` and its Cmd under `effect`. Pass the store,
 earlier, which have no `logOwed`, use `logLedger(await store.readLog()).surviving()`; it reads
 the whole log.
 
-`logOwed` reads the newest checkpoint and the frames after it. It reads the whole log when no
-checkpoint is usable, as before a run's first one, and for a store you wrote yourself.
+`logOwed` reads the newest checkpoint and the frames after it, as `logStepCount` does. Both read
+the whole log before a run's first checkpoint, when the newest one cannot be used even if an
+older one could be, and for a store you wrote yourself.
 
 `effect` is the Cmd as the log stores it, so one whose def has a `loggedCmd` lacks what `keep`
 left out; a wake hands its handler the whole one. An entry says only that the log holds no

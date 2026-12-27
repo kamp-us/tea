@@ -355,6 +355,10 @@ export type StoredLogUpdate<S, M, C> = {
  * whose State the schema accepts, else at the birth, and stops after `toSeq`. A store that is not
  * `eventSourcedStore` refuses.
  *
+ * It reads a log written by 0.42 or later, and refuses damage in the frames it reads. It says
+ * nothing about the frames it did not read, and takes the step count from the checkpoint it
+ * starts at. Finding the way to an early step can visit every later checkpoint the first time.
+ *
  * Over a journal with `ranged: true` a read holds the State it is folding, a page of four frames
  * and the messages admitted and not yet applied. Any other journal answers each page with the
  * whole rest of the log. For its lifetime the store keeps two numbers for each frame it read to
@@ -429,7 +433,8 @@ export async function logBirth<S, M extends { _tag: string }, C>(
 }
 
 /**
- * How many steps the store's log has applied, read from its newest checkpoint on.
+ * How many steps the store's log has applied, read from its newest checkpoint on. When that one
+ * cannot be used the whole log is read, even if an older checkpoint could be.
  *
  * @experimental
  */
@@ -444,9 +449,9 @@ export async function logStepCount<S, M extends { _tag: string }, C>(
 /**
  * The deliveries the store's log still owes, oldest first: what
  * `logLedger(await store.readLog()).surviving()` gives, read from the newest checkpoint and the
- * frames after it instead of from the whole log. It starts no handler. A log with no usable
- * checkpoint, and a store that is not `eventSourcedStore`, are read whole. A log nothing has
- * written to owes nothing.
+ * frames after it instead of from the whole log. It starts no handler. When the newest checkpoint
+ * cannot be used the whole log is read, even if an older one could be, and so is a store that is
+ * not `eventSourcedStore`. A log nothing has written to owes nothing.
  *
  * Each `effect` is the Cmd as the log stores it: a wake gives a handler what `loggedCmd` left
  * out. An entry says the log holds no confirmation, not that the work failed or may be sent again.

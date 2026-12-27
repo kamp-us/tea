@@ -561,6 +561,103 @@ describe("logSteps: a checkpoint whose State the schema no longer accepts", () =
     });
   });
 
+  /** The log with some of its frames gone, and its head as it was. */
+  const without = (inner: Journal, gone: readonly number[]): Journal => ({
+    ...inner,
+    read: async (stream, after, limit) => {
+      const result = await inner.read(stream, after);
+      return result._tag !== "read"
+        ? result
+        : {
+            ...result,
+            entries: result.entries
+              .filter(({ seq }) => !gone.includes(seq))
+              .slice(0, limit),
+          };
+    },
+  });
+
+  // Step n is the message at frame 2n and its commit at 2n + 1.
+  it.each([
+    { gone: [12, 13], range: { fromSeq: 4, toSeq: 8 } },
+    { gone: [12], range: { fromSeq: 4, toSeq: 8 } },
+    { gone: [1], range: { fromSeq: 1, toSeq: 3 } },
+    // The message a checkpoint's own step applies: the read starts just after it.
+    { gone: [400], range: { fromSeq: 205, toSeq: 225 } },
+    { gone: [402, 403], range: { fromSeq: 205, toSeq: 225 } },
+  ])("refuses missing frames $gone inside $range.fromSeq to $range.toSeq", async ({
+    gone,
+    range,
+  }) => {
+    const store = open(without(await decoratedAt([]), gone), strict);
+    await expect(store.readLog()).rejects.toThrow();
+    await expect(collected(logSteps(today, store, range))).rejects.toThrow(
+      `frame ${gone[0]} is missing`,
+    );
+  });
+
+  it("refuses a log cut short of its head, and says nothing of frames it did not read", async () => {
+    const tail = Array.from({ length: 40 }, (_, i) => 762 + i);
+    const cut = open(without(await decoratedAt([]), tail), strict);
+    await expect(
+      collected(logSteps(today, cut, { fromSeq: 375 })),
+    ).rejects.toThrow("frame 762 is missing");
+    const early = await collected(
+      logSteps(today, cut, { fromSeq: 1, toSeq: 3 }),
+    );
+    expect(early.map(({ seq }) => seq)).toEqual([1, 2, 3]);
+  });
+
+  it.each([
+    9999, 402, 399, 3,
+  ])("refuses a checkpoint that says it holds the State through %i, wherever it is read", async (through) => {
+    const store = open(
+      damaged(await decoratedAt([]), (frame) => ({
+        ...frame,
+        snapshot: { ...(frame.snapshot as object), through },
+      })),
+      strict,
+    );
+    await expect(store.readLog()).rejects.toThrow(
+      "Invalid checkpoint boundary",
+    );
+    for (const range of [
+      { fromSeq: 198, toSeq: 202 },
+      { fromSeq: 205, toSeq: 225 },
+    ])
+      await expect(collected(logSteps(today, store, range))).rejects.toThrow(
+        "checkpoint at frame 401 cannot be read: Invalid checkpoint boundary",
+      );
+    // A window that never reads it is not refused for it.
+    const range = { fromSeq: 301, toSeq: 321 };
+    expect(await collected(logSteps(today, store, range))).toHaveLength(21);
+  });
+
+  it.each([
+    { applied: 0, baseline: 101 },
+    { applied: 199, baseline: 200 },
+    { through: 9999 },
+    { pending: [] },
+    { owed: [{ _tag: "effect_owed", id: 1, effect: {} }] },
+  ])("never starts at a checkpoint whose anchor is incoherent: %o", async (broken) => {
+    const store = open(
+      damaged(await decoratedAt([]), (frame) => ({
+        ...frame,
+        anchor: { ...(frame.anchor as object), ...broken },
+      })),
+      strict,
+    );
+    const whole = await store.readLog();
+    for (const range of [
+      { fromSeq: 150, toSeq: 152 },
+      { fromSeq: 198, toSeq: 202 },
+      { fromSeq: 205, toSeq: 225 },
+    ])
+      expect(bare(await collected(logSteps(today, store, range)))).toEqual(
+        logUpdates(today, whole, range),
+      );
+  });
+
   it("reports a journal that cannot be read there, and does not start earlier instead", async () => {
     const inner = await older();
     const store = open({

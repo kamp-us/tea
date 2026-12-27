@@ -6,19 +6,23 @@ import type {
 } from "../../../runtime-types";
 import type { Journal, JournalRead } from "../../journal";
 import {
-  type CheckpointMetadata,
   checkpointState,
+  type DecodedAnchor,
   decodeAnchor,
   decodeFrame,
   frameAnchor,
   framePointer,
   integer,
 } from "./codec";
-import { refusalMessage } from "./refusals";
+import { fold, installAnchor } from "./projection";
+import { isRefusal, type LogRefusal, refusalMessage } from "./refusals";
 
 /** Frames read at once. A checkpoint frame holds a State, so a page stays small. */
 const PAGE = 4;
 const utf8 = new TextEncoder();
+
+/** An admitted message not yet committed: where it is, and the bytes the journal holds for it. */
+type Admitted = { readonly seq: number; readonly bytes: number };
 
 export type WindowRow<S, M, C> = {
   readonly seq: number;
@@ -105,22 +109,49 @@ export function logWindowOf<S, M, C>(
     if (record !== undefined) links.set(seq, link);
     return link;
   };
-  /** As the full fold has it, a State the schema rejects is no State point (ADR 0049). */
-  const statePoint = (snapshot: CheckpointMetadata | null) => {
-    if (snapshot === null) return null;
-    const held = checkpointState(snapshot.rawState, options.state);
-    return held._tag === "decoded"
-      ? { through: snapshot.through, state: held.state }
-      : null;
-  };
-  /** Whether a fold can start at this frame. Damage is refused by the rows, which cross it. */
-  const startsFold = (record: string): boolean => {
+  const decodeCheckpointState = (rawState: unknown) =>
+    checkpointState(rawState, options.state);
+  /**
+   * The anchor of a checkpoint a fold can start at, held to the rules a wake adopts one by.
+   * Damage in the frame itself is refused by the rows, which cross it from an earlier start.
+   */
+  const startOf = (record: string, at: number): DecodedAnchor<M, C> | null => {
     const frame = decodeFrame(record, options);
-    return (
-      frame._tag === "ok" &&
-      frame.value.snapshot._tag === "ok" &&
-      statePoint(frame.value.snapshot.value) !== null
+    if (frame._tag !== "ok" || frame.value.snapshot._tag !== "ok") return null;
+    const { row, storedState, snapshot } = frame.value;
+    const anchor = decodeAnchor(frameAnchor(record), options);
+    if (anchor._tag !== "ok") return null;
+    const before = installAnchor<S, M, C>(anchor.value, at - 1);
+    const source = anchor.value.pending[0];
+    if (
+      isRefusal(before) ||
+      source === undefined ||
+      row.record._tag !== "applied" ||
+      snapshot.value?.through !== source.seq
+    )
+      return null;
+    const after = fold(
+      before,
+      [
+        {
+          row,
+          bytes: 0,
+          storedState,
+          stored: null,
+          snapshot: {
+            ...snapshot.value,
+            source: {
+              admission: source,
+              committed: row.record,
+              appliedCount: anchor.value.applied + 1,
+            },
+          },
+        },
+      ],
+      { decodeCheckpointState },
     );
+    // As the full fold has it, a State the schema rejects is no State point (ADR 0049).
+    return isRefusal(after) || after[0].snapshot === null ? null : anchor.value;
   };
   const checkpointBefore = async (head: number, fromStep: number) => {
     let at = (await linkAt(head)).pointer;
@@ -128,10 +159,8 @@ export function logWindowOf<S, M, C>(
       const { applied } = await linkAt(at);
       if (applied !== undefined && applied < fromStep) {
         const record = await frameAt(at);
-        if (record !== undefined && startsFold(record)) {
-          const anchor = decodeAnchor(frameAnchor(record), options);
-          if (anchor._tag === "ok") return { seq: at, anchor: anchor.value };
-        }
+        const anchor = record === undefined ? null : startOf(record, at);
+        if (anchor !== null) return { seq: at, anchor };
       }
       const earlier: number | undefined =
         at > 1 ? (await linkAt(at - 1)).pointer : undefined;
@@ -139,50 +168,70 @@ export function logWindowOf<S, M, C>(
     }
     return null;
   };
+  const missing = (seq: number) =>
+    new Error(`The log's frame ${seq} is missing`);
   function* rowsOf(
+    after: number,
     entries: JournalRead["entries"],
-    admitted: Map<string, number>,
+    admitted: Map<string, Admitted>,
   ): Generator<WindowRow<S, M, C>> {
+    let next = after + 1;
     for (const entry of entries) {
+      if (entry.seq > next) throw missing(next);
       const frame = decodeFrame(entry.record, options);
       if (frame._tag !== "ok")
         throw new Error(
           `The log's frame ${entry.seq} cannot be read: ${refusalMessage(frame)}`,
         );
-      if (frame.value.row.seq !== entry.seq)
+      if (entry.seq !== next || frame.value.row.seq !== entry.seq)
         throw new Error(`The log's frame ${entry.seq} is out of order`);
+      next += 1;
       const record = frame.value.row.record;
       const bytes = utf8.encode(entry.record).byteLength;
       let messageBytes = 0;
+      let source: Admitted | undefined;
       if (record._tag === "message") {
-        admitted.set(record.id, bytes);
+        admitted.set(record.id, { seq: entry.seq, bytes });
         messageBytes = bytes;
       } else if (record._tag === "applied" || record._tag === "receipt") {
-        messageBytes = admitted.get(record.sourceId) ?? 0;
+        source = admitted.get(record.sourceId);
+        messageBytes = source?.bytes ?? 0;
         admitted.delete(record.sourceId);
       }
-      const snapshot = frame.value.snapshot;
-      if (snapshot._tag !== "ok")
+      const { snapshot } = frame.value;
+      const refuse = (refusal: LogRefusal): never => {
         throw new Error(
-          `The log's checkpoint at frame ${entry.seq} cannot be read: ${refusalMessage(snapshot)}`,
+          `The log's checkpoint at frame ${entry.seq} cannot be read: ${refusalMessage(refusal)}`,
         );
+      };
+      if (snapshot._tag !== "ok") return refuse(snapshot);
+      // A checkpoint in the log holds the State after the message its own frame commits.
+      if (snapshot.value !== null && snapshot.value.through !== source?.seq)
+        return refuse({ _tag: "invalid_checkpoint_boundary" });
+      const held =
+        snapshot.value && decodeCheckpointState(snapshot.value.rawState);
       yield {
         seq: entry.seq,
         record,
         bytes,
         messageBytes,
-        checkpoint: statePoint(snapshot.value),
+        checkpoint:
+          source !== undefined && held?._tag === "decoded"
+            ? { through: source.seq, state: held.state }
+            : null,
       };
     }
   }
   async function* pagesFrom(
     after: number,
-    admitted: Map<string, number>,
+    admitted: Map<string, Admitted>,
   ): AsyncGenerator<Iterable<WindowRow<S, M, C>>> {
     for (;;) {
       const from = after;
       const page = await operate(() => readOf(from, PAGE));
-      yield rowsOf(page.entries, admitted);
+      if (page.entries.length === 0 && from < page.head)
+        throw missing(from + 1);
+      yield rowsOf(from, page.entries, admitted);
       after = page.entries.at(-1)?.seq ?? after;
       if (page.entries.length === 0 || after >= page.head) return;
     }
@@ -192,7 +241,7 @@ export function logWindowOf<S, M, C>(
     const head = (await readOf(Number.MAX_SAFE_INTEGER, 1)).head;
     if (head === 0) return null;
     const start = fromStep <= 1 ? null : await checkpointBefore(head, fromStep);
-    const admitted = new Map<string, number>();
+    const admitted = new Map<string, Admitted>();
     if (start === null)
       return {
         applied: 0,
@@ -202,10 +251,8 @@ export function logWindowOf<S, M, C>(
       };
     for (const { seq, record } of start.anchor.pending) {
       const frame = await frameAt(seq);
-      admitted.set(
-        record.id,
-        frame === undefined ? 0 : utf8.encode(frame).byteLength,
-      );
+      if (frame === undefined) throw missing(seq);
+      admitted.set(record.id, { seq, bytes: utf8.encode(frame).byteLength });
     }
     return {
       applied: start.anchor.applied,
