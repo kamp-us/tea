@@ -1,7 +1,7 @@
 {
   // The files that reach this package the way an INSTALLER does — through the
   // published specifiers, against `dist`, not through `src`: the worked
-  // examples.
+  // examples, and a program that ships beside its guide in `docs/how-to/`.
   //
   // Kept apart from `tsconfig.json` because that one compiles `src` against
   // itself and so can never catch an export map that resolves internally and

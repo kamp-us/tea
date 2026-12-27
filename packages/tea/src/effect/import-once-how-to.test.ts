@@ -51,4 +51,41 @@ describe("the import-once how-to", () => {
       ids: "7,8",
     });
   });
+
+  it("ids that are inherited property names import once, like any other", () => {
+    expect(report.inheritedNames).toHaveLength(4);
+    for (const {
+      lost,
+      lostOld,
+      corrected,
+      correctedOld,
+    } of report.inheritedNames) {
+      for (const row of [lost, lostOld])
+        expect(row).toMatchObject({ calls: 1, ids: "7,8", applied: 1 });
+      for (const row of [corrected, correctedOld])
+        expect(row).toMatchObject({ calls: 2, ids: "7,8", applied: 1 });
+    }
+  });
+
+  it("an unsupported id is refused before a call, and the run goes on", () => {
+    expect(report.unsupportedIds).toHaveLength(4);
+    for (const row of report.unsupportedIds)
+      expect(row).toMatchObject({ calls: 1, ids: "7,8" });
+  });
+
+  it("an older log that held the id is refused, and a repair recovers it", () => {
+    expect(report.damagedLogs).toHaveLength(8);
+    for (const { failure, state } of report.damagedLogs) {
+      expect(failure).toMatchObject({ _tag: "StoreFailed", operation: "load" });
+      expect(state.imports).toMatchObject({
+        other: { status: "imported" },
+        "import-1": { status: "imported" },
+      });
+    }
+  });
+
+  it("a source with no text of its own is refused before an id is given", () => {
+    for (const row of report.unreadableSources)
+      expect(row).toMatchObject({ calls: 2, ids: "7,8" });
+  });
 });
