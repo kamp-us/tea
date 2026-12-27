@@ -100,8 +100,18 @@ import {
 } from "./store-session";
 import type { SubAdmission } from "./sub-gate";
 
-/** Owed work ready for its handler; `null` is a kept Cmd whose def restored none. */
-type HandedWork<C> = { readonly id: DeliveryId; readonly effect: C | null };
+/** Owed work ready for its handler. */
+type HandedWork<C> = {
+  /** The delivery as the log keeps it. */
+  readonly owed: OwedEffect<C>;
+  /** What its def restores from a State; `null` when that State does not ask for it. */
+  readonly effect: C | null;
+  /**
+   * Whether the State that issued it asked for it. If so, a later `null` says the run has
+   * since dropped the work; if not, the def's `restore` is not the inverse of its `keep`.
+   */
+  readonly asked: boolean;
+};
 
 // === The extension points ===
 
@@ -649,9 +659,13 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   let consumed = 0;
   /**
    * What a message's step committed and never handed out, because the read before a handout
-   * was refused. It stays owed on the log; a repeat of the message goes on from here.
+   * was refused. It stays owed on the log; a repeat of the message goes on from here, with
+   * the Cmds restored again from the State held by then, as a wake restores them.
    */
-  const unstarted = new Map<string, readonly HandedWork<C>[]>();
+  const unstarted = new Map<
+    string,
+    readonly Pick<HandedWork<C>, "owed" | "asked">[]
+  >();
   let admitReady!: () => void;
   let refuseAdmission!: (error: unknown) => void;
   const admissionReady = new Promise<void>((resolve, reject) => {
@@ -730,16 +744,16 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       ? { cmds: written, kept: true }
       : { cmds: written };
   };
+  // `asked` is known for work offered before; the first offer finds it out.
   const restored = (
-    owed: readonly OwedEffect<C>[],
+    owed: OwedEffect<C>,
     at: S,
-  ): readonly { readonly id: DeliveryId; readonly effect: C | null }[] =>
-    logged === undefined
-      ? owed
-      : owed.map(({ id, effect }) => ({
-          id,
-          effect: logged.restore(effect, at),
-        }));
+    asked?: boolean,
+  ): HandedWork<C> => {
+    const effect =
+      logged === undefined ? owed.effect : logged.restore(owed.effect, at);
+    return { owed, effect, asked: asked ?? effect !== null };
+  };
   // In development, before a step is logged: a def's `restore` must give back the Cmd its
   // `keep` was given, from the State the step made, and `keep` must not change what it kept.
   // A wake builds the Cmd it hands out from `restore`, so a pair that is not inverse hands
@@ -1171,24 +1185,29 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
   }
 
   async function runDeliveries(
-    owed: readonly HandedWork<C>[],
+    work: readonly HandedWork<C>[],
     recoveredState?: S,
     sourceId?: string,
   ): Promise<void> {
-    for (const [at, { id, effect }] of owed.entries()) {
+    for (const [at, { owed, effect, asked }] of work.entries()) {
+      const { id } = owed;
       if (gate === "abandoned" || session?.poisoned() || storeClosed) return;
       if (!session) return;
       let owes: boolean;
       try {
         owes = await session.owes(id);
       } catch (error) {
-        if (sourceId !== undefined) unstarted.set(sourceId, owed.slice(at));
+        if (sourceId !== undefined)
+          unstarted.set(
+            sourceId,
+            work.slice(at).map(({ owed, asked }) => ({ owed, asked })),
+          );
         throw error;
       }
       if (!owes) continue;
       if (!canCompleteDelivery()) return;
       if (effect === null) {
-        if (recoveredState === undefined) {
+        if (!asked) {
           // The step that issued this Cmd made the State it was restored from, so a State
           // that does not ask for it is a def whose `restore` is not the inverse of `keep`.
           // Confirming it would drop the work with nothing said, and the run would wait for
@@ -1199,7 +1218,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           failedHandler(error);
           throw error;
         }
-        // On a wake, the def's restore found that the State no longer asks for this Cmd.
+        // On a wake or a repeat, restore found that the State no longer asks for this Cmd.
         await session.write((store) => store.confirmEffect(id));
         continue;
       }
@@ -1303,8 +1322,10 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     for (const callback of installedCallbacks) callback();
     let cmds: readonly C[] = [];
     try {
-      const handed = restored(owed, next);
-      // A wake's deliveries are not this transition's Cmds.
+      // A wake's deliveries are not this transition's Cmds, and their own State asked for them.
+      const handed = owed.map((work) =>
+        restored(work, next, recovering ? true : undefined),
+      );
       if (!recovering)
         cmds = handed.flatMap(({ effect }) =>
           effect === null ? [] : [effect],
@@ -1393,9 +1414,14 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
 
   /** Hand out what a refused read kept a message's step from starting, if anything. */
   async function resume(sourceId: string): Promise<void> {
-    const rest = unstarted.get(sourceId) ?? [];
+    const rest = unstarted.get(sourceId);
+    if (rest === undefined) return;
+    const handed = rest.map(({ owed, asked }) =>
+      restored(owed, state as S, asked),
+    );
     unstarted.delete(sourceId);
-    await runDeliveries(rest, undefined, sourceId);
+    // Not a recovery: observers heard of these Cmds when their step committed.
+    await runDeliveries(handed, undefined, sourceId);
   }
 
   function admitLogged(

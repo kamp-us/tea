@@ -99,7 +99,9 @@ The engine reads once more just before it hands a Cmd to its cell: is this Cmd s
 If the guard refuses that read, the State is already committed, the cell has not run, and
 the Cmd stays owed. The dispatch fails with your error, and later inputs go on. Dispatch
 the same `id` again once you hold the lease, and the engine runs what never started, and
-only that. An input sent without an `id` cannot be repeated, so its Cmd waits for the next
+only that. It offers that work as a wake would: a Cmd whose def has a `loggedCmd` is
+restored from the State the run holds by then, and one that State no longer asks for is
+confirmed and never run. An input sent without an `id` cannot be repeated, so its Cmd waits for the next
 time the run is opened. A repeat never runs a cell that has already started, even one that
 failed.
 

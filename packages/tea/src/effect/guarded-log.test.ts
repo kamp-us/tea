@@ -1203,3 +1203,202 @@ it("an answer sent by position is never sent again at the next position", async 
   expect(await messages(journal)).toEqual([...kept, step(3)]);
   expect(logLedger(await open(journal).readLog()).surviving()).toHaveLength(1);
 });
+
+/**
+ * Work whose refused read left it owed, over a def that says when the State still asks for it.
+ * A repeat offers it as a wake does: from what the log keeps, and the State the run holds now.
+ */
+describe.each(
+  (["promise", "effect"] as const).flatMap((engine) =>
+    (["whole", "compact"] as const).flatMap((form) =>
+      [1, 100].map((every) => ({ engine, form, every })),
+    ),
+  ),
+)("$engine engine, a loggedCmd kept $form, a checkpoint every $every", ({
+  engine,
+  form,
+  every,
+}) => {
+  type Held = { readonly current: number; readonly text: string };
+  const job = CoreCmd.define("job", {
+    input: z.object({ n: z.number(), text: z.string().nullable() }),
+    ok: z.number(),
+    err: [],
+    loggedCmd: {
+      keep: (cmd) => (form === "whole" ? cmd : { ...cmd, text: null }),
+      restore: (kept, state) => {
+        const { current, text } = state as Held;
+        // Job 10 n + 1 is the second one an input asks for.
+        if (Math.floor(kept.n / 10) !== current) return null;
+        return form === "whole" ? kept : { ...kept, text };
+      },
+    },
+  });
+  type Job = ReturnType<typeof job>;
+  type In =
+    | { readonly _tag: "ask"; readonly n: number; readonly jobs?: number }
+    | { readonly _tag: "edit"; readonly text: string }
+    | { readonly _tag: "cancel" };
+  const jobs = defineMachine({
+    types: { model: {} as Held, msg: {} as In },
+    cmds: [job],
+    init: (loaded) => [loaded ?? { current: 0, text: "" }, []],
+    update: {
+      ask: (_s, m) => {
+        const next = { current: m.n, text: `ask ${m.n}` };
+        return [
+          next,
+          Array.from({ length: m.jobs ?? 1 }, (_, i) =>
+            job({ n: m.n * 10 + i, text: next.text }),
+          ),
+        ];
+      },
+      edit: (s, m) => [{ ...s, text: m.text }, []],
+      cancel: (s) => [{ ...s, current: 0 }, []],
+      job_ok: (s) => [s, []],
+      job_err: (s) => [s, []],
+    },
+  });
+  const ask = (n: number, count = 1): In => ({ _tag: "ask", n, jobs: count });
+  const cancel: In = { _tag: "cancel" };
+
+  const story = () => {
+    const journal = memoryJournal({ fenced: true });
+    const ran: (readonly [number, string | null])[] = [];
+    // Refuse a read once: how many jobs have run by then, and how many reads to let by first.
+    const refuse: { ran: number; skip: number }[] = [];
+    let appends = 0;
+    let committed = false;
+    const watched: FencedJournal = {
+      ...journal,
+      appendFenced: (stream, records, expected) => {
+        appends += 1;
+        committed ||= records[0].includes('"_tag":"applied"');
+        return journal.appendFenced(stream, records, expected);
+      },
+    };
+    const guard: LogGuard = async (operation) => {
+      const before = appends;
+      const result = await operation();
+      const next = refuse[0];
+      if (committed && appends === before && next?.ran === ran.length) {
+        if (next.skip-- > 0) return result;
+        refuse.shift();
+        throw new LeaseLost("nobody");
+      }
+      return result;
+    };
+    const options = {
+      state: z.object({ current: z.number(), text: z.string() }),
+      message: tagged<In | Settled<typeof job>>(),
+      command: tagged<Job>(),
+      snapshotEvery: every,
+      fenced: true as const,
+    };
+    const start = async () => {
+      const store = eventSourcedStore(watched, { ...options, guard });
+      const cell = (cmd: Job) => {
+        ran.push([cmd.n, cmd.text]);
+        return cmd.n;
+      };
+      if (engine === "promise") {
+        const live = await runPromise(jobs, {
+          store,
+          onError: () => {},
+          interpret: { job: async (cmd, { ok }) => ok(cell(cmd)) },
+        }).ready;
+        return {
+          dispatch: (msg: In, id: string) => live.dispatch(msg, { id }),
+          idle: () => live.idle(),
+          stop: () => live.stop(),
+        };
+      }
+      const scope = Scope.makeUnsafe();
+      const booting = await Effect.runPromise(
+        runEffect(jobs, {
+          store,
+          onError: () => {},
+          interpret: { job: (cmd: Job) => Effect.sync(() => cell(cmd)) },
+        }).pipe(Scope.provide(scope)),
+      );
+      const live = await Effect.runPromise(booting.ready);
+      return {
+        dispatch: (msg: In, id: string) =>
+          Effect.runPromise(live.dispatch(msg, { id })),
+        idle: () => Effect.runPromise(live.idle()),
+        stop: async () => {
+          await Effect.runPromise(live.stop());
+          await Effect.runPromise(Scope.close(scope, Exit.void));
+        },
+      };
+    };
+    const owing = async () =>
+      logLedger(await eventSourcedStore(journal, options).readLog())
+        .surviving()
+        .map(({ effect }) => effect.n);
+    const refused = async (promise: Promise<unknown>) =>
+      expect(rootCause(await failure(promise))).toBeInstanceOf(LeaseLost);
+    return { ran, refuse, start, owing, refused };
+  };
+
+  for (const cancelled of [false, true])
+    for (const by of ["a repeat", "a wake"] as const)
+      it(`${cancelled ? "cancelled" : "active"} work is ${cancelled ? "confirmed and never run" : "run once"} by ${by}`, async () => {
+        const { ran, refuse, start, owing, refused } = story();
+        let live = await start();
+        refuse.push({ ran: 0, skip: 0 });
+        await refused(live.dispatch(ask(1), "one"));
+        expect([ran, await owing()]).toEqual([[], [10]]);
+        if (cancelled) await live.dispatch(cancel, "two");
+        if (by === "a wake") {
+          await live.stop();
+          live = await start();
+          await live.idle();
+          // The repeat's own Msg is never what runs: the log's is.
+        } else await live.dispatch(ask(5), "one");
+        expect(ran).toEqual(cancelled ? [] : [[10, "ask 1"]]);
+        expect(await owing()).toEqual([]);
+        await live.dispatch(ask(1), "one");
+        expect(ran).toHaveLength(cancelled ? 0 : 1);
+        await live.stop();
+      });
+
+  it("a second refusal keeps what is left, and never what has started", async () => {
+    for (const cancelled of [false, true]) {
+      const { ran, refuse, start, owing, refused } = story();
+      const live = await start();
+      refuse.push({ ran: 1, skip: 0 });
+      await refused(live.dispatch(ask(1, 3), "one"));
+      await live.idle();
+      expect([ran, await owing()]).toEqual([[[10, "ask 1"]], [11, 12]]);
+      // The repeat's own check passes, and the read before its handout is refused again.
+      refuse.push({ ran: 1, skip: 1 });
+      await refused(live.dispatch(ask(1, 3), "one"));
+      expect([ran.length, await owing(), refuse]).toEqual([1, [11, 12], []]);
+      if (cancelled) await live.dispatch(cancel, "two");
+      await live.dispatch(ask(1, 3), "one");
+      expect(ran.map(([n]) => n)).toEqual(cancelled ? [10] : [10, 11, 12]);
+      expect(await owing()).toEqual([]);
+      await live.stop();
+    }
+  });
+
+  it("work a later input asks for runs beside it, and the older work is offered from the State now", async () => {
+    const { ran, refuse, start, owing, refused } = story();
+    const live = await start();
+    refuse.push({ ran: 0, skip: 0 });
+    await refused(live.dispatch(ask(1), "one"));
+    await live.dispatch(ask(2), "two");
+    expect([ran, await owing()]).toEqual([[[20, "ask 2"]], [10]]);
+    await live.dispatch(ask(1), "one");
+    expect([ran, await owing()]).toEqual([[[20, "ask 2"]], []]);
+
+    refuse.push({ ran: 1, skip: 0 });
+    await refused(live.dispatch(ask(3), "three"));
+    await live.dispatch({ _tag: "edit", text: "edited" }, "four");
+    await live.dispatch(ask(3), "three");
+    expect(ran.slice(1)).toEqual([[30, form === "whole" ? "ask 3" : "edited"]]);
+    expect(await owing()).toEqual([]);
+    await live.stop();
+  });
+});
