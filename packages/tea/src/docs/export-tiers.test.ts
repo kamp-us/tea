@@ -58,4 +58,21 @@ describe("docs/explanation/export-tiers.md agrees with MAINTAINING.md", async ()
 
     expect(named).toEqual(stamped(maintaining, "experimental"));
   });
+
+  it("names every experimental export of the stable `./persistence` that is stamped by name", () => {
+    /** The names in the paragraph that opens with `eventSourcedStore`, up to its subpath. */
+    const named = (text: string) =>
+      [
+        ...(text
+          .split("\n\n")
+          .find((paragraph) => paragraph.startsWith("`eventSourcedStore`"))
+          ?.split("`./persistence`")[0]
+          ?.matchAll(/`([^`]+)`/g) ?? []),
+      ]
+        .map((mention) => mention[1])
+        .sort();
+
+    expect(named(maintaining)).toContain("LogGuard");
+    expect(named(page)).toEqual(named(maintaining));
+  });
 });

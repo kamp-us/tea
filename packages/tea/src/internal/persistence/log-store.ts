@@ -5,6 +5,7 @@ import {
   type EventSourcedOptions,
   type FencedStore,
   type LoggedStore,
+  type LogMessage,
   type LogRead,
   type LogRecord,
   type LogStep,
@@ -76,8 +77,10 @@ type Recovery = "anchored" | "full";
  * - What it throws reaches the caller as thrown, or as the `cause` of the engine's error. A
  *   throw before `operation` is called does no storage work.
  * - `operation` may be called again after it fails, to retry a write whose reply was lost.
- *   The retry recovers its own append, landed or not, and refuses with `StoreConflictError`
- *   when another writer moved the head. Check ownership again first.
+ *   Read the lease again before every retry: an append with a lost reply is found by its
+ *   bytes, and another writer that folded the same pending message wrote the same bytes.
+ * - A `StoreConflictError` is final. Another writer moved the head, and every retry in that
+ *   guard call is refused with the same error.
  * - It refuses a call after it succeeded, and then the whole operation fails: a guard that
  *   undid the write must throw. It refuses once the guard has settled, and the next
  *   operation waits for the last call to end.
@@ -149,19 +152,26 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   let expected: number | undefined;
   let tail: Promise<unknown> = Promise.resolve();
   const { guard } = options;
-  /** The append that failed in this slot, and the head it expected: did it land or not? */
+  /** The append that failed in this slot, the head it expected, and whether it can have landed. */
   let unsettled:
-    | { readonly after: number; readonly batch: readonly string[] }
+    | {
+        readonly after: number;
+        readonly batch: readonly string[];
+        readonly uncertain: boolean;
+      }
     | undefined;
   /**
    * Before a guard runs a failed operation again: the journal holds what it held before the
-   * failed append, or that and the append. Any other head is a rival's, and is never adopted.
+   * failed append, or that and an append whose outcome was unknown. Any other head is a
+   * rival's, and is never adopted. Equal bytes alone prove nothing: a rival's wake folds the
+   * same pending message to the same frame.
    */
   const recoverOwnAppend = async (): Promise<void> => {
     if (unsettled === undefined) return;
-    const { after, batch } = unsettled;
+    const { after, batch, uncertain } = unsettled;
     const { head, entries } = await readOf(key, after);
     const landed =
+      uncertain &&
       head === after + batch.length &&
       batch.every((bytes, i) => entries[i]?.record === bytes);
     if (head === after || landed) {
@@ -180,6 +190,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     let settled = false;
     let succeeded = false;
     let again: Error | undefined;
+    let conflict: StoreConflictError | undefined;
     let running: Promise<unknown> = Promise.resolve();
     try {
       const result = await guard(() => {
@@ -194,10 +205,17 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
             );
             throw again;
           }
-          await recoverOwnAppend();
-          const value = await use();
-          succeeded = true;
-          return value;
+          // Another writer moved the log. That is final: the same refusal answers every retry.
+          if (conflict !== undefined) throw conflict;
+          try {
+            await recoverOwnAppend();
+            const value = await use();
+            succeeded = true;
+            return value;
+          } catch (error) {
+            if (error instanceof StoreConflictError) conflict = error;
+            throw error;
+          }
         });
         running = next.catch(() => {});
         return next;
@@ -522,6 +540,13 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
         Extract<Operation<S, M, C>, { _tag: "append_message" }>,
         "stored" | "settled"
       >;
+  const appendOf = (message: LogMessage<M>) => ({
+    _tag: "append_message" as const,
+    message,
+    stored: admittedAs(message.id),
+    settled: readModel.settled.has(message.id),
+  });
+  const policy = { snapshotEvery: every, snapshotEveryBytes: everyBytes };
   const operation = async (input: Input): Promise<Operation<S, M, C>> => {
     type Cases = {
       [K in Input["_tag"]]: (
@@ -551,12 +576,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       return record;
     };
     const facts = {
-      append_message: (op) => ({
-        _tag: "append_message",
-        message: op.message,
-        stored: admittedAs(op.message.id),
-        settled: readModel.settled.has(op.message.id),
-      }),
+      append_message: (op) => appendOf(op.message),
       birth: (step) => {
         const record = readModel.rows.get(1)?.record;
         const committed: Birth<S, M, C> | null =
@@ -614,12 +634,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     const op = (await operation(input)) as Operation<S, M, C> & {
       readonly _tag: K;
     };
-    const [, writes] = requireVerb(
-      decide(projection, op, {
-        snapshotEvery: every,
-        snapshotEveryBytes: everyBytes,
-      }),
-    );
+    const [, writes] = requireVerb(decide(projection, op, policy));
     const prepareResponse = (row: Row | null) => {
       const reply = structuredClone(
         requireVerb(response<S, M, C, K>(before, op, row, writes)),
@@ -642,6 +657,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       return reply;
     };
     let writeStarted = false;
+    let uncertain = true;
     let batch: [string, ...string[]] | undefined;
     const after = projection.version;
     try {
@@ -686,6 +702,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
               expected ?? 0,
             )
           : await journal.append(key, batch);
+      if (ack._tag === "journal_io") uncertain = ack.uncertain;
       if (ack._tag !== "appended") edge(ack);
       if (ack._tag !== "appended") throw new Error("unreachable");
       expected = ack.head;
@@ -703,7 +720,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       return prepareResponse(written);
     } catch (error) {
       if (guard !== undefined && batch !== undefined)
-        unsettled = { after, batch };
+        unsettled = { after, batch, uncertain };
       if (writeStarted) loaded = false;
       throw error;
     }
@@ -729,7 +746,16 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
         ].recover();
       return guard === undefined ? fresh() : serial(fresh);
     },
-    ...(guard === undefined ? {} : { check: () => serial(async () => {}) }),
+    ...(guard === undefined
+      ? {}
+      : {
+          check: () => serial(async () => {}),
+          keeps: (message: LogMessage<M>) => {
+            if (!loaded) return false;
+            const verb = decide(projection, appendOf(message), policy);
+            return !isRefusal(verb) && verb[1].length === 0;
+          },
+        }),
   };
   const readFull = async (): Promise<LogRead<S, M, C>> => {
     await read();

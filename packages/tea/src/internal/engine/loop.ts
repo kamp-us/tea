@@ -92,7 +92,12 @@ import { refusalMessage } from "../persistence/durable-log/refusals";
 import { deepEqual } from "../persistence/trace-replay";
 import { type InstalledStateRead, installedState } from "./installed-state";
 import { restore } from "./restore";
-import { handlerFailed, keptAnswer, storeSession } from "./store-session";
+import {
+  handlerFailed,
+  keptAnswer,
+  LogWriteFailure,
+  storeSession,
+} from "./store-session";
 import type { SubAdmission } from "./sub-gate";
 
 // === The extension points ===
@@ -614,6 +619,8 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     ordinal: number;
     readonly detached: Promise<unknown>[];
     readonly admissions: Promise<unknown>[];
+    /** The first answer sent by order that the log refused. */
+    refused?: Promise<void>;
   }
   let invocation: Invocation | undefined;
   let refused = false;
@@ -1208,9 +1215,18 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
           part === undefined
             ? messageId("answer", id, single ? 0 : ++own.ordinal)
             : answerPartId(id, part);
+        // Send order names this answer, so a caught refusal sent again would take the next
+        // name. Nothing more is sent by order, and the delivery stays owed.
+        if (part === undefined && own.refused !== undefined) return own.refused;
         const turn = admitLogged(msg, "loop", inputId);
-        // The delivery rests on the first admission. A refused repeat of it kept nothing back.
-        own.admissions.push((turns.get(inputId) ?? turn).admitted);
+        // A refused repeat of a named part is on the log all the same.
+        const kept = turn.admitted.catch((error) => {
+          if (part === undefined) own.refused = turn.admitted;
+          else if (error instanceof LogWriteFailure && error.kept) return;
+          throw error;
+        });
+        kept.catch(() => {});
+        own.admissions.push(kept);
         turn.folded.catch(reportUndelivered);
         return turn.admitted;
       };
@@ -1379,15 +1395,13 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
       throw new Error("Durable admission requires a logged store");
     const at = Date.now();
     const append = () =>
-      session.write((store) =>
-        store.appendMessage({
-          _tag: "message",
-          id: inputId,
-          at,
-          msg,
-          ...(answerTo === undefined ? {} : { answerTo }),
-        }),
-      );
+      session.append({
+        _tag: "message",
+        id: inputId,
+        at,
+        msg,
+        ...(answerTo === undefined ? {} : { answerTo }),
+      });
     const prepareAnswer = async (id: DeliveryId) => {
       const parsed = integer(id, 1);
       // Boundary parsing uses the codec's existing positive-safe-integer rule.

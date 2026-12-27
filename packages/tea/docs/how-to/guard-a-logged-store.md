@@ -102,7 +102,10 @@ store call rejects with that same error, and the engine's error carries it as it
 `cause`. A refused write ends the activation's writes, as any failed write does: stop the
 run, and to drive it again open a new store under a new token. A refused repeat or a
 refused read wrote nothing, so it fails alone: if your check refused because the lease
-service was briefly away, the owner's later writes go on.
+service was briefly away, the owner's later writes go on. That holds for a repeat of
+anything in the log's repeat window, saved before a restart or after it. A cell that sends
+answers without a `part` is the exception inside its own run: their ids follow send order,
+so after a refused one it can send no more that way, and its Cmd stays owed.
 
 One store's operations run one at a time, so a lock that cannot be taken twice is safe.
 Do not call the guarded store from its own guard, not even to read: it would wait for
@@ -110,10 +113,16 @@ itself.
 
 ## Retry inside the guard
 
-The guard may call `operation` again after it fails. Check the token before each retry.
-If the first append landed and only its reply was lost, the store finds it and does not
-write it twice; if it never landed, the store writes it. If another writer has moved the
-log since, the retry is refused with `StoreConflictError` and takes nothing over.
+The guard may call `operation` again after it fails, for a write whose reply was lost. If
+the append landed, the store finds it and does not write it twice; if it never landed, the
+store writes it.
+
+**Read the lease again before each retry.** The store finds a lost append by its bytes, and
+they do not say who wrote them. A host that wakes and folds the same pending message writes
+the same bytes you were about to, so only your lease can tell its commit from yours.
+
+`StoreConflictError` is final: another writer moved the log, whatever it wrote. Every retry
+in that guard call is refused with the same error, and nothing is taken over.
 
 Do not call `operation` again after it succeeds, as a transaction helper does when it
 rolls back and starts over. The store refuses, and the whole operation fails even if your

@@ -66,6 +66,12 @@ export type DurableView<S, M, C> = {
    * for a repeated admission it can answer from memory, which otherwise makes no store call.
    */
   check?(): Promise<void>;
+  /**
+   * Whether appending this message would write nothing, because the log already keeps it.
+   * Only a guarded store has it. It answers from memory, without the guard, so it says how a
+   * failed append is to be read and never answers a caller.
+   */
+  keeps?(message: LogMessage<M>): boolean;
 };
 
 /** Internal capability of a store that keeps a projection. */

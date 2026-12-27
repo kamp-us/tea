@@ -16,7 +16,8 @@
  *
  * A host's `guard` runs on the same path, so it goes through the same cells: one that only checks
  * changes nothing, and one that runs its operation again after a failure recovers its own refused
- * or lost append, and never adopts a head B moved.
+ * or lost append, and never adopts a head B moved. B may move it with A's own bytes: a wake that
+ * folds A's pending message commits exactly what A was about to.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,6 +31,7 @@ import { memoryJournal } from "../../mem";
 import { fileJournal } from "../../node";
 import { eventSourcedStore, type LogGuard } from "../../persistence";
 import { run } from "../../promise";
+import { StoreConflictError } from "../../runtime-types";
 import type { FencedJournal, Journal } from "../journal";
 import { durableView, messageId } from "./durable-log/format";
 import { projectLog } from "./durable-log/projection";
@@ -122,6 +124,7 @@ function surviving(
 /** A fenced journal that records every append, and fails or races the next log append on demand. */
 function writer(inner: FencedJournal) {
   const appended: string[] = [];
+  const batches: (readonly string[])[] = [];
   let armed:
     | { outcome: Outcome; first: () => Promise<void>; skip: number }
     | undefined;
@@ -130,6 +133,7 @@ function writer(inner: FencedJournal) {
     fenced: true,
     async appendFenced(stream, records, expected) {
       appended.push(stream);
+      batches.push(records);
       const fault = stream === logKey ? armed : undefined;
       if (fault !== undefined && fault.skip > 0) {
         fault.skip -= 1;
@@ -160,6 +164,7 @@ function writer(inner: FencedJournal) {
   return {
     journal,
     appended,
+    batches,
     /** Fault the log append after `skip` others; `first` runs just before it (B's turn, in a race). */
     arm(
       outcome: Outcome,
@@ -294,6 +299,59 @@ describe.each(
           );
           await checkpointsRideTheirFrames(disk.cold());
         });
+
+        // Before A's admission there is nothing of A's for a wake to fold.
+        if (point !== "admission")
+          it("B only wakes during it, and commits A's pending message with the same bytes", async () => {
+            const disk = storage(kind);
+            const a = writer(disk.handle());
+            const b = writer(disk.handle());
+            let owner = "a";
+            // Same bytes and a lost reply look alike to the log, so only the lease tells them apart.
+            const leased: LogGuard = async (operation) => {
+              const attempt = () => {
+                if (owner !== "a") throw new Error("the lease moved");
+                return operation();
+              };
+              return attempt().catch(attempt);
+            };
+            const live = await open(
+              a,
+              guarding === "retry" && outcome === "lost_ack"
+                ? leased
+                : guards[guarding],
+            );
+            for (let i = 0; i < points[point].warm; i++)
+              await live.dispatch({ _tag: "tick", by: "a" });
+            const warmed = live.getState().a;
+            let rival: Awaited<ReturnType<typeof open>> | undefined;
+            a.arm(outcome, points[point].skip, async () => {
+              owner = "b";
+              rival = await open(b, guards[guarding]);
+            });
+            const error = await live.dispatch({ _tag: "tick", by: "a" }).then(
+              () => undefined,
+              (e) => e,
+            );
+            if (rival === undefined) throw new Error("B never woke");
+            expect(b.batches).toEqual([a.batches.at(-1)]);
+            expect(error).toBeDefined();
+            if (outcome === "ok")
+              expect(error.cause).toBeInstanceOf(StoreConflictError);
+
+            const attempts = a.batches.length;
+            expect(
+              await rejects(() => live.dispatch({ _tag: "tick", by: "a" })),
+            ).toBe(true);
+            expect(a.batches).toHaveLength(attempts);
+            for (let i = 0; i < 3; i++)
+              await rival.dispatch({ _tag: "tick", by: "b" });
+            expect((await settled(disk.cold())).state).toEqual({
+              a: warmed + 1,
+              b: 3,
+            });
+            await checkpointsRideTheirFrames(disk.cold());
+          });
       });
     });
   },

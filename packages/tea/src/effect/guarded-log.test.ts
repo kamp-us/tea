@@ -669,6 +669,68 @@ describe.each(["promise", "effect"] as const)("%s engine", (engine) => {
       }
     });
 
+  it("a repeat refused after a restart wrote nothing, so it fails alone; a refused new save still ends the writes", async () => {
+    const { journal, calls } = counted(memoryJournal({ fenced: true }));
+    // Its admission is dropped by a checkpoint, and its id kept in the window.
+    const first = await boot(open(journal, undefined, 2), async () => 9);
+    for (const n of [1, 2, 3]) await first.dispatch(step(n), { id: `m${n}` });
+    await first.stop();
+    const held = lease();
+    const live = await boot(open(journal, held.guard, 2), async () => 9);
+    for (const id of ["m1", "m3"]) {
+      held.at.owner = "nobody";
+      const before = calls.n;
+      expect(
+        rootCause(await failure(live.dispatch(step(0), { id }))),
+      ).toMatchObject({ message: "nobody" });
+      expect(calls.n).toBe(before);
+    }
+    held.at.owner = "A";
+    await live.dispatch(step(0), { id: "m1" });
+    await live.dispatch(step(4), { id: "m4" });
+    expect(live.state()).toEqual([1, 2, 3, 4]);
+    held.at.owner = "nobody";
+    await failure(live.dispatch(step(5), { id: "m5" }));
+    held.at.owner = "A";
+    for (const id of ["m1", "m6"])
+      expect(
+        rootCause(await failure(live.dispatch(step(6), { id }))),
+      ).toBeInstanceOf(LeaseLost);
+    expect(await messages(journal)).toEqual([1, 2, 3, 4].map(step));
+    await failure(live.stop());
+  });
+
+  it("after a restart, a cell that catches a refused repeat finishes its delivery, and a refused new save leaves it owed", async () => {
+    for (const refuseNew of [false, true]) {
+      const journal = memoryJournal({ fenced: true });
+      await cell(journal, lease(), async (_cmd, { save }) => {
+        await save(step(1), 1);
+        throw new Error("the activation ended here");
+      });
+      const held = lease();
+      const live = await boot(
+        open(journal, held.guard),
+        async (_cmd, { save }) => {
+          held.at.owner = "nobody";
+          expect(rootCause(await failure(save(step(1), 1)))).toBeInstanceOf(
+            LeaseLost,
+          );
+          if (refuseNew) await failure(save(step(2), 2));
+          held.at.owner = "A";
+          await failure(save(step(1), 1));
+          return 9;
+        },
+      );
+      await failure(live.idle());
+      await failure(live.stop());
+      const log = await open(journal).readLog();
+      expect(logLedger(log).surviving()).toHaveLength(refuseNew ? 1 : 0);
+      expect(await logState(machine, open(journal))).toEqual(
+        refuseNew ? [1] : [1, 9],
+      );
+    }
+  });
+
   it("a caller's repeated id is shared by the owner and refused to a stale one", async () => {
     const { journal, calls } = counted(memoryJournal({ fenced: true }));
     const held = lease();
@@ -814,4 +876,39 @@ describe.each(["promise", "effect"] as const)("%s engine", (engine) => {
         (await messages(journal)).filter(({ _tag }) => _tag === "go"),
       ).toEqual([1, 2, 3, 4].map(go));
     });
+});
+
+it("an answer sent by position is never sent again at the next position", async () => {
+  const journal = memoryJournal({ fenced: true });
+  const held = lease();
+  let restarted = false;
+  const start = () =>
+    runPromise(machine, {
+      store: open(journal, held.guard),
+      onError: () => {},
+      interpret: {
+        work: async (_cmd, { ok }, dispatch) => {
+          if (restarted) held.at.owner = "nobody";
+          const first = await failure(Promise.resolve(dispatch?.(step(1))));
+          held.at.owner = "A";
+          if (first !== undefined)
+            await failure(Promise.resolve(dispatch?.(step(1))));
+          await dispatch?.(step(2));
+          if (!restarted) throw new Error("the activation ended here");
+          return ok(9);
+        },
+      },
+    }).ready;
+  const before = await start();
+  await failure(before.dispatch(go(1)));
+  await failure(before.stop());
+  const kept = await messages(journal);
+  restarted = true;
+  const after = await start();
+  await failure(after.idle());
+  // The refusal ended this delivery, not the run.
+  await after.dispatch(step(3));
+  await failure(after.stop());
+  expect(await messages(journal)).toEqual([...kept, step(3)]);
+  expect(logLedger(await open(journal).readLog()).surviving()).toHaveLength(1);
 });
