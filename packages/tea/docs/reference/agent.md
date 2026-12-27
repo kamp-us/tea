@@ -632,11 +632,17 @@ interface AgentState<R> {
   readonly failure: AgentFailure | null;
   /**
    * The user's request this run answers, durable beside `instructions` and
-   * read by `brainCall` the same way. `null` when the config named none. Set
-   * at `init`, and kept by the first `start`. A `start` that replaces what the
-   * Model holds, another run or a cancel from before any start, sets it to what
-   * the config names then. A Model saved before 0.41 with no run has none, and its
-   * first `start` sets it the same way.
+   * read by `brainCall` the same way. `null` when the config named none.
+   *
+   * The birth sets it, and the first `start` keeps it: a run replayed from a log
+   * answers the request in its birth, whatever the host that wakes it names. A
+   * State saved with no log, whose run has not begun, takes the waking host's
+   * request instead. A later `start`, one for another run or one after a cancel
+   * from before any start, sets it to what the config names then.
+   *
+   * A Model saved before 0.41 with no run has none, and its first `start` sets it
+   * as a later one does, unless another message, as `agent_boot`, comes first:
+   * that sets it to `null`.
    */
   readonly input: string | null;
   /**
@@ -1262,13 +1268,18 @@ interface DefinedAgent<T extends AnyToolDef, D = never, Declared extends string 
    * failed run rejects with `DriveFailedError` carrying the failed Model.
    *
    * With a `store`, the same call is also the resume: a Model the Store hands
-   * back mid-run is booted (`agent_boot`) at its one outstanding effect —
-   * same `runId`, no tool re-run — and one already `done` resolves as it is.
-   * A resumed run keeps the request it was started with, and `input` is not
-   * read. A fresh start needs an empty Store: give each distinct run its own.
-   * Check two kinds of old log before you wake them, as `input` is read there: one
-   * where a start replaced another run, and one born before 0.41 whose first start
-   * was never applied (see "Make a machine durable").
+   * back mid-run is booted (`agent_boot`) at its one outstanding effect, with
+   * the same `runId`, and one already `done` resolves as it is. A tool whose
+   * answer was saved is not run again; one lost before that is. A resumed run
+   * keeps the request it was started with, not `input`. A fresh start needs an
+   * empty Store: give each distinct run its own.
+   *
+   * None of that is certain for a log 0.44 or older wrote. A wake can read
+   * `input`, answer another request, or repeat a call and drop its answer, and
+   * mostly nothing refuses it. Check such a log first, against your own record of
+   * the request (see "Make a machine durable"). If the run rejects with
+   * `StoreRefusedError` for a call with no id, reconcile that call before you try
+   * again, in a new run too.
    *
    * It resolves with DefinedAgentResolvedState — the Model whose `run`
    * slice is narrowed to the ENDED phases, so `(await agent.run(i)).run.runId`
