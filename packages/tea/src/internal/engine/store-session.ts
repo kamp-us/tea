@@ -26,7 +26,26 @@ export function storeSession<S, M, C>(
       throw new StoreRefusedError(what, { cause });
     }
   };
+  const write = <T>(
+    use: (store: LoggedStore<S, M, C>) => Promise<T>,
+  ): Promise<T> => {
+    const next = tail.then(async () => {
+      if (failed) throw failed;
+      if (!open()) throw new Error("Durable store session is closed");
+      try {
+        return await use(logged);
+      } catch (cause) {
+        failed = new LogWriteFailure(cause);
+        throw failed;
+      }
+    });
+    tail = next.catch(() => {});
+    return next;
+  };
+  const { check } = view;
   return {
+    /** A repeated save on a guarded store, failing as a save the guard refuses does. */
+    repeat: check && (() => write(() => check())),
     owes: (id: DeliveryId) =>
       refusing(() => view.owes(id), "durable ledger could not be read"),
     recover: () =>
@@ -45,20 +64,7 @@ export function storeSession<S, M, C>(
         () => tail.then(() => view.pending(inputId)),
         "durable log could not be read",
       ),
-    write<T>(use: (store: LoggedStore<S, M, C>) => Promise<T>): Promise<T> {
-      const next = tail.then(async () => {
-        if (failed) throw failed;
-        if (!open()) throw new Error("Durable store session is closed");
-        try {
-          return await use(logged);
-        } catch (cause) {
-          failed = new LogWriteFailure(cause);
-          throw failed;
-        }
-      });
-      tail = next.catch(() => {});
-      return next;
-    },
+    write,
     poisoned: () => failed,
   };
 }

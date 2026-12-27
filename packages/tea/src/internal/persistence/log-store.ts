@@ -67,6 +67,24 @@ import {
 
 type Recovery = "anchored" | "full";
 
+/**
+ * A host's own function around each operation of an `eventSourcedStore`: check a lease, open
+ * a transaction, retry. It is called once per operation, whether the store answers from memory
+ * (`Cmd.answers(ctx).kept`), reads the journal (`logState`, `readLog`), writes, or repeats a
+ * save the log already keeps. Call `operation` and return its result.
+ *
+ * - What it throws reaches the caller as thrown, or as the `cause` of the engine's error. A
+ *   throw before `operation` is called does no storage work.
+ * - `operation` may be called again after it fails, to retry a write whose reply was lost.
+ *   Check ownership again first: the retry reads the new head and takes the fence. It
+ *   refuses once the guard has settled, and the next operation waits for the last call to end.
+ * - One store's operations run one at a time, so its guard is never entered twice at once.
+ * - Do not call the guarded store from its own guard: it would wait for itself.
+ *
+ * @experimental
+ */
+export type LogGuard = <T>(operation: () => Promise<T>) => Promise<T>;
+
 /** The size of a frame is its UTF-8 bytes, as a journal stores it. */
 const utf8 = new TextEncoder();
 
@@ -76,7 +94,10 @@ const notHeld =
 
 export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: Journal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced?: boolean },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced?: boolean;
+    readonly guard?: LogGuard;
+  },
   recovery: Recovery = "anchored",
 ) {
   type Row = PersistedLogRecord<LogRecord<S, M, C>>;
@@ -124,8 +145,38 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   let checkpointAt = 0;
   let expected: number | undefined;
   let tail: Promise<unknown> = Promise.resolve();
+  const { guard } = options;
+  const guarded = async <T>(use: () => Promise<T>): Promise<T> => {
+    if (guard === undefined) return use();
+    let settled = false;
+    let running: Promise<unknown> = Promise.resolve();
+    try {
+      return await guard(() => {
+        if (settled)
+          return Promise.reject(
+            new Error("A log store's guard ran its operation after it settled"),
+          );
+        const next = running.then(use);
+        running = next.catch(() => {});
+        return next;
+      });
+    } finally {
+      // The slot stays taken until the work the guard started is over, even when it gave up.
+      settled = true;
+      await running;
+    }
+  };
   const serial = <T>(use: () => Promise<T>): Promise<T> => {
-    const next = tail.then(use);
+    const next = tail.then(async () => {
+      const head = expected;
+      try {
+        return await guarded(use);
+      } catch (error) {
+        // The guard may have undone what its operation read or wrote (a rolled-back transaction).
+        if (guard !== undefined && expected !== head) loaded = false;
+        throw error;
+      }
+    });
     tail = next.catch(() => {});
     return next;
   };
@@ -624,8 +675,15 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       }),
     ),
     // Inspect in a fresh anchored view without invalidating the writer's fence.
-    recoverCurrent: () =>
-      createLogStore(journal, options).store[durableView].recover(),
+    // The guard runs once, here, and in the writer's slot, so it never overlaps itself.
+    recoverCurrent: () => {
+      const fresh = () =>
+        createLogStore(journal, { ...options, guard: undefined }).store[
+          durableView
+        ].recover();
+      return guard === undefined ? fresh() : serial(fresh);
+    },
+    ...(guard === undefined ? {} : { check: () => serial(async () => {}) }),
   };
   const readFull = async (): Promise<LogRead<S, M, C>> => {
     await read();
@@ -747,21 +805,32 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
  *
  * Build an engine-facing durable log from opaque journal storage and schemas.
  * Opt into fencing explicitly with a FencedJournal and `{ fenced: true }`.
+ * A `guard` runs around every operation, those answered from memory included; pass one
+ * instead of wrapping the store's methods. See {@link LogGuard}.
  * The caller owns the journal and closes it after the activation ends.
  *
  * @experimental
  */
 export function eventSourcedStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: FencedJournal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced: true },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced: true;
+    readonly guard?: LogGuard;
+  },
 ): LoggedStore<S, M, C> & FencedStore<S>;
 export function eventSourcedStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: Journal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced?: false },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced?: false;
+    readonly guard?: LogGuard;
+  },
 ): LoggedStore<S, M, C>;
 export function eventSourcedStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: Journal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced?: boolean },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced?: boolean;
+    readonly guard?: LogGuard;
+  },
 ): LoggedStore<S, M, C> | (LoggedStore<S, M, C> & FencedStore<S>) {
   return createLogStore(journal, options).store;
 }

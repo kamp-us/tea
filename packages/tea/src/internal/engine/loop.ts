@@ -1359,7 +1359,19 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
     answerTo?: DeliveryId,
   ) {
     const existing = turns.get(inputId);
-    if (existing && answerTo === undefined) return existing;
+    if (existing && answerTo === undefined) {
+      // The repeat shares the first admission and its fold. A guarded store still asks
+      // its host whether this owner may, and `admitted` waits for that, never for the fold.
+      const repeat = session?.repeat;
+      if (repeat === undefined) return existing;
+      const admitted = existing.admitted.then(repeat);
+      const folded = enqueueStep(msg, origin, async () => {
+        await admitted;
+        await existing.folded;
+      });
+      admitted.catch(() => {});
+      return { admitted, folded };
+    }
     if (session === undefined)
       throw new Error("Durable admission requires a logged store");
     const at = Date.now();

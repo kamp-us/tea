@@ -61,6 +61,11 @@ export type DurableView<S, M, C> = {
    * log already holds the id; this tells a won retry (still pending) from a repeat.
    */
   pending(inputId: string): Promise<boolean>;
+  /**
+   * Run the store's guard over nothing. Only a guarded store has it: the engine calls it
+   * for a repeated admission it can answer from memory, which otherwise makes no store call.
+   */
+  check?(): Promise<void>;
 };
 
 /** Internal capability of a store that keeps a projection. */

@@ -1,0 +1,614 @@
+/**
+ * `eventSourcedStore`'s `guard` (#1154): a host's own function runs once around each
+ * operation, those the store or the engine answers from memory included, on both engines.
+ * It lives under `src/effect/` because it imports `effect`, which only this entry may do.
+ */
+
+import { Effect, Exit, Scope } from "effect";
+import { describe, expect, it } from "vitest";
+import { z } from "zod";
+import {
+  Cmd as CoreCmd,
+  type DispatchOptions,
+  defineMachine,
+  type LoggedStore,
+  logLedger,
+  logState,
+  type Owed,
+  owed,
+  type Settled,
+} from "../index";
+import { withoutView } from "../internal/persistence/durable-store.fixture";
+import { memoryJournal } from "../mem";
+import {
+  eventSourcedStore,
+  type FencedJournal,
+  type Journal,
+  type JournalEntry,
+  type LogGuard,
+} from "../persistence";
+import { run as runPromise } from "../promise";
+import { Cmd, run as runEffect } from "./index";
+
+const work = CoreCmd.define("work", {
+  input: z.object({ n: z.number() }),
+  ok: z.number(),
+  err: [],
+});
+type Work = ReturnType<typeof work>;
+type Model = readonly number[];
+type Msg =
+  | { readonly _tag: "go"; readonly n: number }
+  | { readonly _tag: "step"; readonly value: number }
+  | Settled<typeof work>;
+const go = (n: number): Msg => ({ _tag: "go", n });
+const step = (value: number): Msg => ({ _tag: "step", value });
+
+const machine = defineMachine({
+  types: { model: {} as Model, msg: {} as Msg },
+  cmds: [work],
+  init: (loaded) => [loaded ?? [], []],
+  update: {
+    go: (s, m) => [s, [work({ n: m.n })]],
+    step: (s, m) => [[...s, m.value], []],
+    work_ok: (s, m) => [[...s, m.value], []],
+    work_err: (s) => [s, []],
+  },
+});
+const tagged = <T>() =>
+  z.looseObject({ _tag: z.string() }) as unknown as z.ZodType<T>;
+const schemas = {
+  state: z.array(z.number()) as z.ZodType<Model>,
+  message: tagged<Msg>(),
+  command: tagged<Work>(),
+};
+type Store = LoggedStore<Model, Msg, Work>;
+const open = (
+  journal: FencedJournal,
+  guard?: LogGuard,
+  snapshotEvery = 100,
+): Store =>
+  eventSourcedStore(journal, {
+    ...schemas,
+    snapshotEvery,
+    fenced: true,
+    guard,
+  });
+
+type Cell = (
+  cmd: Work,
+  answers: { save(msg: Msg, part: number): Promise<void> },
+) => Promise<number | Owed>;
+type Live = {
+  dispatch(msg: Msg, opts?: DispatchOptions): Promise<void>;
+  state(): Model;
+  idle(): Promise<void>;
+  stop(): Promise<void>;
+};
+type Boot = (
+  store: Store,
+  cell: Cell,
+  onError?: (error: unknown) => void,
+) => Promise<Live>;
+
+const engines: Record<"promise" | "effect", Boot> = {
+  promise: async (store, cell, onError = () => {}) => {
+    const live = await runPromise(machine, {
+      store,
+      onError,
+      interpret: {
+        work: async (cmd, { ok }, dispatch) => {
+          const answer = await cell(cmd, {
+            save: async (msg, part) => dispatch?.(msg, part),
+          });
+          return typeof answer === "number" ? ok(answer) : answer;
+        },
+      },
+    }).ready;
+    return {
+      dispatch: (msg, opts) => live.dispatch(msg, opts),
+      state: () => live.getState(),
+      idle: () => live.idle(),
+      stop: () => live.stop(),
+    };
+  },
+  effect: async (store, cell, onError = () => {}) => {
+    const scope = Scope.makeUnsafe();
+    const booting = await Effect.runPromise(
+      runEffect(machine, {
+        store,
+        onError,
+        interpret: {
+          work: (cmd: Work, ctx: unknown) =>
+            Effect.promise(() =>
+              cell(cmd, {
+                save: (msg, part) => {
+                  const answers = Cmd.answers<Msg>(ctx);
+                  if (answers === undefined) throw new Error("no log");
+                  return Effect.runPromise(answers.save(msg, part));
+                },
+              }),
+            ),
+        },
+      }).pipe(Scope.provide(scope)),
+    );
+    const live = await Effect.runPromise(booting.ready);
+    return {
+      dispatch: (msg, opts) => Effect.runPromise(live.dispatch(msg, opts)),
+      state: () => live.getState(),
+      idle: () => Effect.runPromise(live.idle()),
+      stop: async () => {
+        await Effect.runPromise(live.stop());
+        await Effect.runPromise(Scope.close(scope, Exit.void));
+      },
+    };
+  },
+};
+
+class LeaseLost extends Error {}
+/** A host rule: refuse once `owner` is not `me`, and refuse being entered twice at once. */
+function lease(me = "A") {
+  const at = { owner: me, entered: 0, inside: false };
+  const guard: LogGuard = async (operation) => {
+    if (at.inside) throw new Error("the guard was entered twice");
+    if (at.owner !== me) throw new LeaseLost(at.owner);
+    at.inside = true;
+    at.entered += 1;
+    try {
+      return await operation();
+    } finally {
+      at.inside = false;
+    }
+  };
+  return { at, guard };
+}
+function counted(inner: FencedJournal) {
+  const calls = { n: 0 };
+  const journal: FencedJournal = {
+    ...inner,
+    read: (...args) => {
+      calls.n += 1;
+      return inner.read(...args);
+    },
+    appendFenced: (...args) => {
+      calls.n += 1;
+      return inner.appendFenced(...args);
+    },
+  };
+  return { journal, calls };
+}
+const rootCause = (error: unknown): unknown => {
+  let at = error;
+  while (
+    typeof at === "object" &&
+    at !== null &&
+    !(at instanceof LeaseLost) &&
+    "cause" in at &&
+    at.cause !== undefined
+  )
+    at = at.cause;
+  return at;
+};
+const failure = (promise: Promise<unknown>): Promise<unknown> =>
+  promise.then(
+    () => undefined,
+    (error) => error,
+  );
+/** The log's messages by kind, without the times and generated ids. */
+const messages = async (journal: FencedJournal): Promise<Msg[]> =>
+  (await open(journal).readLog()).records.flatMap(({ record }) =>
+    record._tag === "message" ? [record.msg] : [],
+  );
+const birth = {
+  _tag: "birth" as const,
+  at: 0,
+  state: [],
+  cmds: [work({ n: 1 })],
+  timers: [],
+};
+const message = (id: string, value: number) => ({
+  _tag: "message" as const,
+  id,
+  at: 0,
+  msg: step(value),
+});
+
+describe("one store operation runs its guard once", () => {
+  /** Every public operation, the fresh inspection included. */
+  const operations: Record<string, (store: Store) => Promise<unknown>> = {
+    readLog: (store) => store.readLog(),
+    logState: (store) => logState(machine, store),
+    "a new message": (store) => store.appendMessage(message("new", 2)),
+    "a kept message": (store) => store.appendMessage(message("kept", 1)),
+    "a commit": (store) =>
+      store.commitStep({
+        _tag: "applied",
+        sourceId: "kept",
+        state: [1],
+        cmds: [],
+        timers: [],
+      }),
+    "a confirmation": (store) => store.confirmEffect(1),
+    checkpoint: (store) => store.checkpoint(),
+  };
+  const seeded = async () => {
+    const { journal, calls } = counted(memoryJournal({ fenced: true }));
+    const { at, guard } = lease();
+    const store = open(journal, guard);
+    await store.commitStep(birth);
+    await store.appendMessage(message("kept", 1));
+    calls.n = 0;
+    at.entered = 0;
+    return { store, calls, at };
+  };
+
+  it.each(Object.keys(operations))("%s", async (name) => {
+    const { store, at } = await seeded();
+    await operations[name]?.(store);
+    expect(at.entered).toBe(1);
+  });
+
+  it.each(
+    Object.keys(operations),
+  )("%s: refused with the guard's own error, before any journal call", async (name) => {
+    const { store, calls, at } = await seeded();
+    at.owner = "B";
+    expect(await failure(operations[name]?.(store) as never)).toBeInstanceOf(
+      LeaseLost,
+    );
+    expect(calls.n).toBe(0);
+    at.owner = "A";
+    expect((await store.appendMessage(message("after", 3))).appended).toBe(
+      true,
+    );
+    expect(calls.n).toBe(1);
+  });
+
+  it("a non-reentrant guard takes writes and fresh reads started together, without nesting or waiting on itself", async () => {
+    const { store, at } = await seeded();
+    const started = Object.values(operations).flatMap((use) => [
+      use(store),
+      logState(machine, store),
+      store.readLog(),
+    ]);
+    await Promise.all(started);
+    expect(at.entered).toBe(started.length);
+    expect(at.inside).toBe(false);
+  });
+});
+
+describe("what a guard may do with its operation", () => {
+  const plain = (journal: Journal, guard: LogGuard) =>
+    eventSourcedStore(journal, { ...schemas, guard });
+
+  it("a guard that undoes a write leaves the store reading the journal again", async () => {
+    let rows: JournalEntry[] = [];
+    let keep = true;
+    const journal: Journal = {
+      read: async (stream, after) => {
+        const own = stream.includes('"log"') ? rows : [];
+        return {
+          _tag: "read",
+          head: own.length,
+          entries: own.filter(({ seq }) => seq > after),
+        };
+      },
+      append: async (_stream, records) => {
+        const entries = records.map((record, i) => ({
+          seq: rows.length + i + 1,
+          record,
+        }));
+        rows = [...rows, ...entries];
+        return { _tag: "appended", head: rows.length, entries };
+      },
+      close: async () => {},
+    };
+    const rolledBack = new Error("rolled back");
+    const store = plain(journal, async (operation) => {
+      const before = rows;
+      const result = await operation();
+      if (keep) return result;
+      rows = before;
+      throw rolledBack;
+    });
+    await store.commitStep(birth);
+    keep = false;
+    expect(await failure(store.appendMessage(message("a", 1)))).toBe(
+      rolledBack,
+    );
+    keep = true;
+    expect(await store.appendMessage(message("a", 1))).toMatchObject({
+      version: 2,
+      appended: true,
+    });
+  });
+
+  it("a guard that gives up holds the slot until its operation ends, and cannot start one later", async () => {
+    let release = () => {};
+    const inner = memoryJournal();
+    let slow = false;
+    const journal: Journal = {
+      ...inner,
+      append: async (stream, records) => {
+        if (slow)
+          await new Promise<void>((resolve) => {
+            release = resolve;
+          });
+        return inner.append(stream, records);
+      },
+    };
+    const gaveUp = new Error("gave up");
+    let late: (() => Promise<unknown>) | undefined;
+    const store = plain(journal, async (operation) => {
+      if (!slow) return operation();
+      late = operation;
+      return Promise.race([
+        operation(),
+        new Promise<never>((_, reject) => setTimeout(reject, 5, gaveUp)),
+      ]);
+    });
+    await store.commitStep(birth);
+    slow = true;
+    const refused = failure(store.appendMessage(message("a", 1)));
+    const next = store.appendMessage(message("b", 2));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    slow = false;
+    release();
+    expect(await refused).toBe(gaveUp);
+    expect((await next).version).toBe(3);
+    await expect(late?.()).rejects.toThrow("after it settled");
+    expect((await store.readLog()).version).toBe(3);
+  });
+});
+
+describe.each(["promise", "effect"] as const)("%s engine", (engine) => {
+  const boot = engines[engine];
+
+  /** Run one cell over a guarded store; `probe` is what it does with its answers. */
+  const cell = async (
+    journal: FencedJournal,
+    held: ReturnType<typeof lease>,
+    probe: Cell,
+    first = true,
+  ) => {
+    const errors: unknown[] = [];
+    const live = await failureOr(
+      boot(open(journal, held.guard), probe, (e) => errors.push(e)),
+    );
+    if (first && live !== undefined)
+      await failure(live.dispatch(go(1), { id: "one" })).then((e) => {
+        if (e !== undefined) errors.push(e);
+      });
+    await (live && failure(live.idle()));
+    await (live && failure(live.stop()));
+    return errors.map(rootCause);
+  };
+  const failureOr = <T>(promise: Promise<T>) => promise.catch(() => undefined);
+
+  it("sequential saves of one part before its fold share one admission, and do not wait for the fold", async () => {
+    const { journal, calls } = counted(memoryJournal({ fenced: true }));
+    const held = lease();
+    let live: Live | undefined;
+    const seen: { state: Model; calls: number; entered: number }[] = [];
+    live = await boot(open(journal, held.guard), async (_cmd, { save }) => {
+      for (const value of [1, 2, 3]) {
+        await save(step(value), 1);
+        seen.push({
+          state: live?.state() ?? [],
+          calls: calls.n,
+          entered: held.at.entered,
+        });
+      }
+      return 9;
+    });
+    await live.dispatch(go(1));
+    await live.stop();
+    expect(seen.map(({ state }) => state)).toEqual([[], [], []]);
+    // The owner's repeats write and read nothing, and each still asked the guard.
+    expect(new Set(seen.map((at) => at.calls)).size).toBe(1);
+    const [a, b, c] = seen.map((at) => at.entered) as [number, number, number];
+    expect([b - a, c - b]).toEqual([1, 1]);
+    expect(
+      (await messages(journal)).filter(({ _tag }) => _tag === "step"),
+    ).toEqual([step(1)]);
+    expect(await logState(machine, open(journal))).toEqual([1, 9]);
+  });
+
+  it("a stale owner's repeat before the fold is refused, with no journal call", async () => {
+    const { journal, calls } = counted(memoryJournal({ fenced: true }));
+    const held = lease();
+    let after = Number.NaN;
+    let passed = false;
+    const errors = await cell(journal, held, async (_cmd, { save }) => {
+      await save(step(1), 1);
+      held.at.owner = "B";
+      after = calls.n;
+      await save(step(1), 1);
+      passed = true;
+      return 9;
+    });
+    expect(passed).toBe(false);
+    expect(errors.some((error) => error instanceof LeaseLost)).toBe(true);
+    expect(calls.n).toBe(after);
+  });
+
+  for (const stale of [false, true])
+    it(`a repeat after reopening: ${stale ? "a stale owner is refused" : "the owner shares the kept answer"}`, async () => {
+      const { journal, calls } = counted(memoryJournal({ fenced: true }));
+      await cell(journal, lease(), async (_cmd, { save }) => {
+        await save(step(1), 1);
+        throw new Error("the activation ended here");
+      });
+      const kept = (await messages(journal)).length;
+      const held = lease();
+      let after = Number.NaN;
+      let passed = false;
+      const errors = await cell(
+        journal,
+        held,
+        async (_cmd, { save }) => {
+          if (stale) held.at.owner = "B";
+          after = calls.n;
+          await save(step(2), 1);
+          passed = true;
+          return 9;
+        },
+        false,
+      );
+      expect(passed).toBe(!stale);
+      if (stale) {
+        expect(errors.some((error) => error instanceof LeaseLost)).toBe(true);
+        expect(calls.n).toBe(after);
+        expect(await messages(journal)).toHaveLength(kept);
+      } else {
+        expect(errors).toEqual([]);
+        expect(await logState(machine, open(journal))).toEqual([1, 9]);
+      }
+    });
+
+  it("a caller's repeated id is shared by the owner and refused to a stale one", async () => {
+    const { journal, calls } = counted(memoryJournal({ fenced: true }));
+    const held = lease();
+    const live = await boot(open(journal, held.guard), async () => 9);
+    await live.dispatch(step(1), { id: "one" });
+    const after = calls.n;
+    await live.dispatch(step(1), { id: "one" });
+    expect(live.state()).toEqual([1]);
+    held.at.owner = "B";
+    expect(
+      rootCause(await failure(live.dispatch(step(1), { id: "one" }))),
+    ).toBeInstanceOf(LeaseLost);
+    expect(calls.n).toBe(after);
+    await failure(live.stop());
+  });
+
+  it("fresh reads beside a running machine never enter a non-reentrant guard twice", async () => {
+    const journal = memoryJournal({ fenced: true });
+    const store = open(journal, lease().guard);
+    const errors: unknown[] = [];
+    const live = await boot(
+      store,
+      async (cmd, { save }) => {
+        // From inside a cell, while its own dispatch is still open.
+        const reading = [logState(machine, store), store.readLog()];
+        await save(step(cmd.n), 1);
+        await Promise.all([...reading, logState(machine, store)]);
+        return cmd.n * 10;
+      },
+      (error) => errors.push(error),
+    );
+    await Promise.all(
+      [1, 2, 3].flatMap((n) => [
+        live.dispatch(go(n), { id: String(n) }),
+        logState(machine, store),
+      ]),
+    );
+    await live.stop();
+    expect(errors).toEqual([]);
+    expect([...live.state()].sort((a, b) => a - b)).toEqual([
+      1, 2, 3, 10, 20, 30,
+    ]);
+  });
+
+  it("owed work, answers and confirmations match the unguarded store across a checkpoint and a restart", async () => {
+    const story = async (guard?: LogGuard) => {
+      const journal = memoryJournal({ fenced: true });
+      const handed: (readonly [string, number])[] = [];
+      const start = (name: string) =>
+        boot(open(journal, guard, 2), async (cmd) => {
+          handed.push([name, cmd.n]);
+          return cmd.n === 2 ? owed() : cmd.n * 10;
+        });
+      const outstanding = async () =>
+        logLedger(await open(journal).readLog()).surviving();
+      const first = await start("first");
+      for (const n of [1, 2, 3]) await first.dispatch(go(n), { id: String(n) });
+      await first.stop();
+      const between = await outstanding();
+      const second = await start("second");
+      const [left] = await outstanding();
+      if (left === undefined) throw new Error("nothing is owed");
+      await second.dispatch(work.ok(left.effect, 20, 0), {
+        answerTo: left.id,
+      });
+      await second.dispatch(go(4), { id: "4" });
+      await second.stop();
+      const log = await open(journal).readLog();
+      return {
+        handed,
+        between,
+        after: await outstanding(),
+        state: second.state(),
+        checkpoints: log.checkpoints,
+        records: JSON.parse(
+          JSON.stringify(log.records, (key, value) =>
+            key === "at" ? 0 : value,
+          ),
+        ) as { record: { _tag: string } }[],
+      };
+    };
+    const direct = await story();
+    expect(direct.between).toHaveLength(1);
+    expect(direct.after).toEqual([]);
+    expect(direct.state).toEqual([10, 30, 20, 40]);
+    expect(direct.checkpoints?.length).toBeGreaterThan(0);
+    expect(
+      direct.records.some(({ record }) => record._tag === "confirmed"),
+    ).toBe(true);
+    expect(await story(lease().guard)).toEqual(direct);
+  });
+
+  /** The reply to input `lost`'s own append is lost after the append landed. */
+  const losing = (inner: FencedJournal, lost: number): FencedJournal => ({
+    ...inner,
+    appendFenced: async (stream, records, expected) => {
+      const answer = await inner.appendFenced(stream, records, expected);
+      return records.some((record) =>
+        record.includes(`"id":"[\\"caller\\",\\"input-${lost}\\"]"`),
+      )
+        ? {
+            _tag: "journal_io",
+            operation: "append",
+            message: "reply lost",
+            uncertain: true,
+          }
+        : answer;
+    },
+  });
+  const retry: LogGuard = (operation) => operation().catch(operation);
+  const stores: Record<string, (journal: FencedJournal) => Store> = {
+    "a guard that retries": (journal) => open(journal, retry),
+    "a custom store with no view": (journal) => {
+      const base = open(journal);
+      return {
+        ...withoutView(base),
+        appendMessage: (m) => retry(() => base.appendMessage(m)),
+      };
+    },
+  };
+  for (const [kind, make] of Object.entries(stores))
+    it.each([
+      1, 2, 3,
+    ])(`${kind}: input %i's lost reply applies it once, and the inputs after it succeed`, async (lost) => {
+      const journal = memoryJournal({ fenced: true });
+      const ran: number[] = [];
+      const errors: unknown[] = [];
+      const live = await boot(
+        make(losing(journal, lost)),
+        async (cmd) => {
+          ran.push(cmd.n);
+          return cmd.n * 10;
+        },
+        (error) => errors.push(error),
+      );
+      for (const n of [1, 2, 3, 4])
+        await live.dispatch(go(n), { id: `input-${n}` });
+      await live.stop();
+      expect(errors).toEqual([]);
+      expect(ran).toEqual([1, 2, 3, 4]);
+      expect(live.state()).toEqual([10, 20, 30, 40]);
+      expect(
+        (await messages(journal)).filter(({ _tag }) => _tag === "go"),
+      ).toEqual([1, 2, 3, 4].map(go));
+    });
+});

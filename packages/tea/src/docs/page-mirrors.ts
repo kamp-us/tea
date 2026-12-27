@@ -429,6 +429,11 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
     only: true,
   },
   {
+    page: "docs/how-to/guard-a-logged-store.md",
+    shows: regions("examples/guarded-lease.ts", "guard", "open"),
+    only: true,
+  },
+  {
     page: "docs/how-to/make-durable.md",
     shows: [
       { file: "examples/downloader.ts" },
