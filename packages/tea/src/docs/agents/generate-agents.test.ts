@@ -64,19 +64,30 @@ function tierCell(rule: Rule, from: ReferenceInputs): string {
     : symbols.map((s) => `\`${s.name}\` ${s.tier}`).join(", ");
 }
 
-/** Where to read, and whether what it prints runs whole. */
+/** How much of `page` runs as printed. Every row reading that page says the same. */
+function readLabel(page: string, from: ReferenceInputs): string {
+  const [path] = page.split("#");
+  for (const { page: other, example } of from.recommendations)
+    if (typeof example === "object" && other.split("#")[0] === path)
+      return `(steps 1–${example.steps})`;
+  return "(partial)";
+}
+
+/** Where to read, how much of it runs, and where the whole program is if elsewhere. */
 function answerCell(
   rule: Rule,
   from: ReferenceInputs,
   link: (path: string) => string,
 ): string {
-  if (rule.example === undefined) return `[Read](${link(rule.page)}) (partial)`;
+  const target = link(rule.page);
+  const label = readLabel(rule.page, from);
+  if (rule.example === undefined) return `[Read](${target}) ${label}`;
   if (typeof rule.example !== "string")
-    return `[Read and run](${link(rule.page)}) (steps 1–${rule.example.steps})`;
+    return `[Read and run](${target}) ${label}`;
   const home = exampleHome(rule, from.recommendations);
   return home === undefined || home === rule.page
-    ? `[Read and run](${link(rule.page)})`
-    : `[Read](${link(rule.page)}), [run](${link(home)})`;
+    ? `[Read and run](${target})`
+    : `[Read](${target}) ${label}, [run](${link(home)})`;
 }
 
 const LEGEND = [
@@ -285,6 +296,30 @@ describe("coding agent guide", { timeout: 60_000 }, () => {
 
     it("the complete guide stays below 12KB", () => {
       expect(Buffer.byteLength(renderAgents(), "utf8")).toBeLessThan(12_000);
+    });
+
+    it("a target carries one label wherever it is read, and a row one run link", () => {
+      for (const index of [
+        renderAgents(),
+        renderReadme(docs.get("docs/README.md") ?? ""),
+      ]) {
+        const answers = index
+          .split("\n")
+          .flatMap((line) => line.match(/ \| (\[Read.*) \|$/)?.[1] ?? []);
+        expect(answers).toHaveLength(rules.length);
+        const labels = new Map<string, string>();
+        for (const answer of answers) {
+          const [, verb = "", target = "", label = ""] =
+            answer.match(/^\[([^\]]+)\]\(([^)]+)\)(?: (\([^)]+\)))?/) ?? [];
+          // Only a page that is itself the whole program goes without a label.
+          if (verb === "Read") expect(label, answer).not.toBe("");
+          expect(label, answer).toBe(labels.get(target) ?? label);
+          labels.set(target, label);
+          const runs = answer.match(/run\]\(/g) ?? [];
+          expect(runs.length, answer).toBeLessThanOrEqual(1);
+          expect(runs.length === 1 || label === "(partial)", answer).toBe(true);
+        }
+      }
     });
 
     it("the committed indexes are what the generator writes", async () => {

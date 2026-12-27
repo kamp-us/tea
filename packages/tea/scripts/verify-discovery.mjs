@@ -40,24 +40,31 @@ const withCheck = (code, check) =>
   `import check from "node:assert/strict";\n${code}\n${check}\nconsole.log("${CHECKED}");\n`;
 
 // make-durable.md, steps 1 to 4, is the restart a reader can follow in Node.
-// One process runs them and is killed mid-download; the next loads its file.
+// The page's own flow is held to its shape: B resumes what A stopped at. Then
+// its machine and store run on a second file with the inputs below, the process
+// is killed mid-download, and the next process loads that exact checkpoint.
 const RESTART_PAGE = "docs/how-to/make-durable.md";
 const BEFORE_KILL = `
-check.equal(resumed._tag === "downloading" && resumed.received, 1);
+check.notEqual(resumed._tag as string, "idle");
+check.deepEqual(resumed, a.getState());
 check.equal(takenOver, true);
-await second.dispatch({ _tag: "start", total: 3 });
-await second.dispatch({ _tag: "chunk", size: 1 });
+const own = await run(downloader, {
+  store: fileStore(process.env.RESTART_FILE ?? "", parse, { fenced: true }),
+  onError,
+}).ready;
+await own.dispatch({ _tag: "start", total: 3 });
+await own.dispatch({ _tag: "chunk", size: 1 });
 process.kill(process.pid, "SIGKILL");`;
 const AFTER_RESTART = `
 import { fileStore } from "@kampus/tea/node";
 import { run } from "@kampus/tea/promise";
 const again = await run(downloader, {
-  store: fileStore(process.env.DOWNLOAD_FILE ?? "", parse, { fenced: true }),
+  store: fileStore(process.env.RESTART_FILE ?? "", parse, { fenced: true }),
   onError: (error) => { throw error; },
 }).ready;
 check.deepEqual(again.getState(), { _tag: "downloading", received: 1, total: 3 });
 await again.dispatch({ _tag: "chunk", size: 2 });
-check.equal(again.getState()._tag, "done");
+check.deepEqual(again.getState(), { _tag: "done", total: 3 });
 await again.stop();`;
 
 const slug = (heading) =>
@@ -100,7 +107,8 @@ export function verifyDiscovery(project) {
   const write = (name, text) => writeFileSync(join(project, name), text);
   const env = {
     ...process.env,
-    DOWNLOAD_FILE: join(project, "restart-download.json"),
+    DOWNLOAD_FILE: join(project, "page-download.json"),
+    RESTART_FILE: join(project, "restart-download.json"),
   };
   const exec = (...args) =>
     spawnSync(process.execPath, args, { cwd: project, encoding: "utf8", env });
@@ -176,7 +184,8 @@ export function verifyDiscovery(project) {
     if (printed === undefined) assert.ok(ran.stdout.includes(CHECKED), name);
     else assert.equal(ran.stdout, printed, `${name} printed something else`);
   }
-  rmSync(env.DOWNLOAD_FILE, { force: true });
+  for (const file of [env.DOWNLOAD_FILE, env.RESTART_FILE])
+    rmSync(file, { force: true });
   const killed = runTs("restart-1.ts");
   assert.equal(killed.signal, "SIGKILL", killed.stderr);
   const restarted = runTs("restart-2.ts");
