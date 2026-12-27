@@ -82,9 +82,8 @@ async function start(
   onError: (error: unknown) => void = (error) => {
     throw error;
   },
-  engine: typeof run = run,
 ): Promise<Running> {
-  return (await engine(
+  return (await run(
     wired.machine as never,
     {
       ...wired,
@@ -383,39 +382,39 @@ describe("a call the State no longer waits on", () => {
 
 // The same cases on the Effect engine are in `src/effect/logged-prompt.test.ts`.
 describe("a call owed by a released writer's log, on the Promise engine", () => {
-  const wakeOn =
-    (engine: typeof run): Wake =>
-    async ({ store, onError, handed, input }) => {
-      const wired = wiredFor(input);
-      const rt = await start(
-        {
-          ...wired,
-          interpret: {
-            ...wired.interpret,
-            resilient_run: (...args: Parameters<Brain>) => {
-              handed.push(args[0]);
-              return (wired.interpret.resilient_run as Brain)(...args);
-            },
-          },
-        } as Wiring,
-        store,
-        onError,
-        engine,
-      );
-      await rt.idle();
-      await rt.stop();
-    };
-  const wake = wakeOn(run);
+  const wake: Wake = async ({ store, onError, handed, wired }) => {
+    const rt = await start(
+      {
+        ...wired,
+        interpret: {
+          ...wired.interpret,
+          ...Object.fromEntries(
+            (["resilient_run", "compact_run"] as const).map((call) => [
+              call,
+              (...args: Parameters<Brain>) => {
+                handed.push(args[0]);
+                return (wired.interpret[call] as Brain)(...args);
+              },
+            ]),
+          ),
+        },
+      } as Wiring,
+      store,
+      onError,
+    );
+    await rt.idle();
+    await rt.stop();
+  };
 
   it.each(
     releasedLogs,
-  )("$writer ($prompt prompt), $tail, $stand", async (log) => {
+  )("$writer $lost ($prompt prompt), $tail, $stand", async (log) => {
     await expectOwedCallKept(log, wake);
   });
 
   it.each(
     releasedLogs,
-  )("$writer ($prompt prompt), $tail, $stand, woken for another request", async (log) => {
+  )("$writer $lost ($prompt prompt), $tail, $stand, woken for another request", async (log) => {
     await expectOwedCallKept(log, wake, "CHANGED");
   });
 
@@ -425,13 +424,27 @@ describe("a call owed by a released writer's log, on the Promise engine", () => 
     await expectWakeRefused(log, wake);
   });
 
-  it.each(
-    unidentifiedLogs,
-  )("0.40.1 (no call id), $lostIn, $tail, $stand: an engine from another install refuses too", async (log) => {
-    vi.resetModules();
-    const other = await import("../promise");
-    expect(other.run).not.toBe(run);
-    await expectWakeRefused(log, wakeOn(other.run));
+  // An app can hold two installs of tea: the agent built by one, and `run` and the store of the
+  // other.
+  describe("with the agent built by another install", () => {
+    const otherAgent = async () => {
+      vi.resetModules();
+      const other = await import("./fixtures/released-writer-wake");
+      expect(other.wiredFor).not.toBe(wiredFor);
+      return other.wiredFor;
+    };
+
+    it.each(
+      releasedLogs,
+    )("$writer $lost ($prompt prompt), $tail, $stand", async (log) => {
+      await expectOwedCallKept(log, wake, "CHANGED", await otherAgent());
+    });
+
+    it.each(
+      unidentifiedLogs,
+    )("0.40.1 (no call id), $lostIn, $tail, $stand: the wake is refused", async (log) => {
+      await expectWakeRefused(log, wake, await otherAgent());
+    });
   });
 
   it("refuses a call with neither an id nor its prompt, and confirms nothing", async () => {
@@ -468,7 +481,7 @@ describe("a call owed by a released writer's log, on the Promise engine", () => 
     const before = await store.readLog();
     const handed: unknown[] = [];
     await expect(
-      wake({ store, onError: () => {}, handed }),
+      wake({ store, onError: () => {}, handed, wired }),
     ).rejects.toBeInstanceOf(StoreRefusedError);
     expect(handed).toEqual([]);
     expect(await store.readLog()).toEqual(before);

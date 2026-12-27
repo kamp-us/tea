@@ -25,7 +25,7 @@ import {
   isFencedStore,
   SubFailedError,
 } from "../../runtime-types";
-import { owedRefusalOf } from "../owed-refusal";
+import { owedCallsOf } from "../owed-calls";
 import type { Extension, ExtensionFactory, LoopServices } from "./loop";
 
 type AnyExtension<S, M, C> = ExtensionFactory<S, M, C>;
@@ -159,13 +159,19 @@ export function cmdDefinitions<S, M extends { _tag: string }, C>(
       logged,
     } = cmdContractOver(defs, clock);
     const defined = new Set(defs.map((d) => d.cmdType));
+    const calls = owedCallsOf(defs);
     return {
       answer: (cmd, msg) => answer(cmd as { _tag: string }, msg) as M,
       logged: {
         keep: (cmd) => logged.keep(cmd as { _tag: string }) as C,
-        refusal: (cmd) => owedRefusalOf(defs, cmd as { _tag: string }),
-        restore: (cmd, state) =>
-          logged.restore(cmd as { _tag: string }, state) as C | null,
+        refusal: (cmd) => calls?.refusal(cmd as { _tag: string }) ?? null,
+        // A defined Cmd's own `restore` says whether the State still asks for it.
+        restore: (cmd, state) => {
+          const owed = cmd as { _tag: string };
+          if (defined.has(owed._tag))
+            return logged.restore(owed, state) as C | null;
+          return calls?.awaited(owed, state) === false ? null : cmd;
+        },
       },
       interpret: (next) => async (cmd, dispatch, failed) => {
         const type = (cmd as { _tag: string })._tag;

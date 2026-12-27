@@ -25,7 +25,7 @@ import {
   type MalformedResult,
   type TaggedError,
 } from "../index";
-import { refusingOwed } from "../internal/owed-refusal";
+import { carryingOwedCalls, type OwedCalls } from "../internal/owed-calls";
 import { unchecked } from "../internal/schema";
 import { MsgType } from "../protocol";
 import type { AgentTurn } from "./types";
@@ -246,10 +246,11 @@ export const brainRun = runCmdDef<"act", LlmOk<"act", BrainOutputs>>();
  * it is not waiting on is never handed out, whichever way the log holds it. One
  * an older log holds with its prompt is handed out as written, and `requestOf`
  * is not asked.
- *
- * An owed call logged with no id, by a version from before calls had one, refuses
- * the wake: nothing says whether the State waits on that call or on another, and
- * its answer would be dropped for the id it lacks.
+ * The def also carries what this agent says of either model call a log owes, the
+ * brain call or the summary ({@link OwedCalls}). One logged with no id, by a
+ * version from before calls had one, refuses the wake: nothing says whether the
+ * State waits on that call or on another, and its answer would be dropped for the
+ * id it lacks.
  */
 export function brainRunFrom(source: {
   readonly awaits: (state: unknown, id: string) => boolean;
@@ -257,24 +258,41 @@ export function brainRunFrom(source: {
 }) {
   const def = runCmdDef<"act", LlmOk<"act", BrainOutputs>>(source.requestOf);
   const logged = def.loggedCmd as LoggedCmd<LlmRunCmd<"act">>;
+  const calls: OwedCalls = {
+    refusal: (owed) =>
+      isModelCall(owed) && owed.id === undefined
+        ? unidentified(owed._tag)
+        : null,
+    // Only a reader of the log gets here with no id, as a wake refuses the
+    // call first. It is shown what the log holds.
+    awaited: (owed, state) =>
+      !isModelCall(owed) ||
+      owed.id === undefined ||
+      source.awaits(state, owed.id),
+  };
   const awaitedOnly: LoggedCmd<LlmRunCmd<"act">> = {
     keep: logged.keep,
     restore: (kept, state) => {
-      // Only a reader of the log gets here with no id, as a wake refuses the
-      // call first. It is shown what the log holds.
       if (kept.id === undefined) return kept;
-      return source.awaits(state, kept.id) ? logged.restore(kept, state) : null;
+      return calls.awaited(kept, state) ? logged.restore(kept, state) : null;
     },
   };
-  return refusingOwed(Object.assign(def, { loggedCmd: awaitedOnly }), (owed) =>
-    (owed as LlmRunCmd<"act">).id === undefined ? UNIDENTIFIED_CALL : null,
+  return carryingOwedCalls(
+    Object.assign(def, { loggedCmd: awaitedOnly }),
+    calls,
   );
 }
 
+/** Whether a Cmd is one of the agent's two model calls, by the names every log holds them under. */
+const isModelCall = (cmd: {
+  readonly _tag: string;
+}): cmd is { readonly _tag: string; readonly id?: string } =>
+  cmd._tag === MsgType.ResilientRun || cmd._tag === MsgType.CompactRun;
+
 // The State `logUpdates` computes is not evidence here: this version skips a logged answer that has
 // no id, so a run that had read two documents can show none. The Cmd holds its prompt whole.
-const UNIDENTIFIED_CALL =
-  'is a model call ("resilient_run") logged without a call id, by an earlier version of tea, ' +
+const unidentified = (call: string) =>
+  `is a model call ("${call}") logged without a call id, by an earlier version of tea, ` +
   "so whether the run still waits on it cannot be known. This wake did not send it, and it is " +
   "still owed. To reconcile it: keep this log unchanged; read the call, and the prompt it was " +
   "logged with, from `logLedger(await store.readLog()).surviving()`; check your own records and " +

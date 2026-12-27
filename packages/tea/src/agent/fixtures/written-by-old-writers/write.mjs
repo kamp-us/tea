@@ -1,8 +1,9 @@
 /**
  * Writes the logs in this directory with a released build of tea, so the format is that
  * build's own. Each is an agent run lost inside a model call, the third unless a number is
- * given; in `*-cancelled` a cancel was admitted behind that call and never applied. The model
- * and the tool are stubs.
+ * given. With `summary` that third call is the one that summarizes the two turns before it.
+ * In `*-cancelled` a cancel was admitted behind that call and never applied. The model and the
+ * tool are stubs.
  *
  * Run a copy of this file from a scratch directory that has the writers installed:
  *
@@ -12,6 +13,9 @@
  *   node write.mjs tea-0.40.1 <this directory>/0.40.1/later-call
  *   node write.mjs tea-0.42.0 <this directory>/0.42.0
  *   node write.mjs tea-0.44.0 <this directory>/0.44.0
+ *   node write.mjs tea-0.40.1 <this directory>/0.40.1/summary summary
+ *   node write.mjs tea-0.42.0 <this directory>/0.42.0/summary summary
+ *   node write.mjs tea-0.44.0 <this directory>/0.44.0/summary summary
  *
  * Message ids and times differ on each run; the tests read neither.
  */
@@ -19,7 +23,9 @@ import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 
-const [writer, out, lostIn = "3"] = process.argv.slice(2);
+const [writer, out, lost = "3"] = process.argv.slice(2);
+const summarizes = lost === "summary";
+const lostIn = summarizes ? 3 : Number(lost);
 const { agentCancelMsg, defineAgent, tool } = await import(`${writer}/agent`);
 const { fileJournal } = await import(`${writer}/node`);
 const { eventSourcedStore } = await import(`${writer}/persistence`);
@@ -41,16 +47,16 @@ const read = tool(
 async function write(dir, snapshotEvery, cancelled) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  let lost;
+  let enterLost;
   const inLostCall = new Promise((resolve) => {
-    lost = resolve;
+    enterLost = resolve;
   });
   let calls = 0;
   const wired = defineAgent({
     model: async () => {
       calls += 1;
-      if (calls === Number(lostIn)) {
-        lost();
+      if (calls === lostIn) {
+        enterLost();
         return new Promise(() => {});
       }
       const call = { callId: `c${calls}`, name: "read", args: { n: calls } };
@@ -58,6 +64,12 @@ async function write(dir, snapshotEvery, cancelled) {
     },
     tools: [read],
     instructions: "Read two documents, then answer.",
+    ...(summarizes
+      ? // 0.40.1 reads `afterTurns`, and later builds read `compactWhen`.
+        {
+          compaction: { afterTurns: 2, compactWhen: ({ turns }) => turns >= 2 },
+        }
+      : {}),
   }).machine("Summarize the documents");
   const store = eventSourcedStore(fileJournal(dir), {
     state: anything,

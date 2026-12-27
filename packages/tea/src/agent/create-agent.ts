@@ -1764,7 +1764,8 @@ export function createAgent<T extends AnyToolDef, D = never>(
       subs: [deadlinesSub(subs)],
       // The brain run Cmd is `Cmd.define`d: listing it is what makes the
       // engine mint `resilient_run_ok` / `resilient_run_err` from the brain
-      // handler's outcome. The router's defs ride beside it.
+      // handler's outcome. It also tells the engine which owed model calls, the
+      // summary included, a wake may make. The router's defs ride beside it.
       cmds: [brainRun, ...tools.defs],
     };
     // The machine carries no handlers (#278, #279): `interpret` and the

@@ -184,12 +184,13 @@ export interface Extension<S, M, C> {
   readonly answer?: (cmd: C, msg: M) => M;
   /**
    * What a logged run writes of an owed Cmd and what it hands the handler: the
-   * def's `loggedCmd`, or the Cmd as it is.
+   * def's `loggedCmd`, or the Cmd as it is. A plain Cmd an agent owns and no
+   * longer waits on is handed out as `null` too (`internal/owed-calls`).
    */
   readonly logged?: {
     readonly keep: (cmd: C) => C;
     readonly restore: (cmd: C, state: S) => C | null;
-    /** Why the def refuses to run this owed Cmd at all, or `null`. */
+    /** Why the machine refuses to run this owed Cmd at all, or `null`. */
     readonly refusal: (cmd: C) => string | null;
   };
   readonly update?: (next: Step<S, M, C>) => Step<S, M, C>;
@@ -1529,7 +1530,7 @@ export function startLoop<S, M extends { _tag: string }, C, Ctx>(
         await publishLogged(state, undefined, result.owed);
         return;
       }
-      // Before replay and before a waiting message is folded and written: a def that cannot
+      // Before replay and before a waiting message is folded and written: a machine that cannot
       // run a Cmd the log owes refuses the wake, and the log stays as it was.
       for (const { id, effect } of recovered.owed) {
         const reason = logged?.refusal(effect) ?? null;

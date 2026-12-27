@@ -1861,9 +1861,10 @@ interface LoggedCmd<C> {
   /**
    * The Cmd to run, from the one the log kept and the State the run holds when
    * it hands the Cmd out: right after the step that issued it, or on a wake.
-   * Returns `null` when that State no longer asks for the Cmd, and the engine
-   * then confirms the delivery without running it. A Cmd that was written whole
-   * comes back as it is.
+   * Returns `null` when that State no longer asks for the Cmd, and a wake then
+   * confirms the delivery without running it. That holds for a Cmd that was
+   * written whole too: it comes back as it is only while the State asks for it,
+   * where the def can tell.
    */
   readonly restore: (kept: C, state: unknown) => C | null;
 }
