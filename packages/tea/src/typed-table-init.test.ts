@@ -72,7 +72,7 @@ describe("a typed table and a plain init", () => {
 
   it("infers every type from the table", () => {
     expectTypeOf(doc).toEqualTypeOf<
-      Machine<Doc, DocMsg, Cmd<never>, Sub, unknown>
+      Machine<Doc, DocMsg, Cmd<never>, Sub<never>, unknown>
     >();
     const annotated = defineMachine({
       init: (): readonly [Doc, readonly Cmd<never>[]] => [
@@ -125,7 +125,7 @@ describe("a typed table and a plain init", () => {
       update: loading,
     });
     expectTypeOf(loader).toEqualTypeOf<
-      Machine<Doc, DocMsg, Load, Sub, unknown>
+      Machine<Doc, DocMsg, Load, Sub<never>, unknown>
     >();
     expect(replay(loader, { ctx: {}, msgs: [] }).cmds).toEqual([
       { _tag: "load", id: "doc-1", from: "cache" },
@@ -141,7 +141,7 @@ describe("a typed table and a plain init", () => {
       ],
     });
     expectTypeOf(restored).toEqualTypeOf<
-      Machine<Doc, DocMsg, Load, Sub, { readonly title: string }>
+      Machine<Doc, DocMsg, Load, Sub<never>, { readonly title: string }>
     >();
     const phases = [
       defineMachine({
@@ -238,14 +238,14 @@ describe("an init that returns the State alone", () => {
     expect(init).toHaveBeenCalledTimes(1);
   });
 
-  it("runs a tuple init with no Sub once its type says so", async () => {
+  it("runs a machine that starts a Cmd and lists no subs", async () => {
     const loads: Transitions<Doc, DocMsg, Load> = {
       viewing: {},
       editing: {},
       closed: {},
     };
-    const m: Machine<Doc, DocMsg, Load, Sub<never>, unknown> = defineMachine({
-      init: (_loaded) => [
+    const m = defineMachine({
+      init: () => [
         { _tag: "viewing", text: "Hello" },
         [{ _tag: "load", id: "D", from: "cache" }],
       ],
@@ -265,20 +265,6 @@ describe("an init that returns the State alone", () => {
     expect(fetched).toEqual(["D"]);
   });
 
-  // `init` may start a Cmd its table never emits, as it could before. Nothing in
-  // the types tells that apart from a mistyped Cmd, so `run` is what asks for it.
-  it("asks run for the handler of a Cmd only init starts", () => {
-    const m = defineMachine({
-      init: () => [{ _tag: "closed" }, [{ _tag: "load", id: "D" }]],
-      update: free,
-    });
-    const handled = () =>
-      run(m, { interpret: { load: async () => [] }, subscribe: {} });
-    // @ts-expect-error — `interpret` is missing.
-    const unhandled = () => run(m, { subscribe: {} });
-    void [handled, unhandled];
-  });
-
   it("takes every property of a phase whose tag is a union", () => {
     type Shared = { readonly _tag: "a" | "b"; readonly n: number; m?: 1 };
     const shared: Transitions<Shared, DocMsg> = { a: {}, b: {} };
@@ -287,28 +273,6 @@ describe("an init that returns the State alone", () => {
       update: shared,
     });
     expect(m.init(null, {})[0]).toEqual({ _tag: "a", n: 1, m: 1 });
-  });
-
-  // Inferring `Sub<never>` for every tuple init would refuse both of these, and
-  // both compiled before a table could be typed on its own.
-  it("keeps the wide Sub a tuple init has always inferred", () => {
-    const wide = defineMachine({
-      init: (): readonly [Doc, readonly Load[]] => [{ _tag: "closed" }, []],
-      update: loading,
-    });
-    const start = () =>
-      run(wide, {
-        interpret: { load: async () => [] },
-        subscribe: { tick: () => () => {} },
-      });
-    void start;
-    let slot = defineMachine({
-      init: () => [{ _tag: "closed" as const }, []],
-      update: loading,
-    });
-    const other: Machine<Doc, DocMsg, Load, Sub, unknown> = wide;
-    slot = other;
-    expect(slot).toBe(wide);
   });
 
   it("leaves the definition as its author wrote it", () => {
@@ -458,6 +422,123 @@ describe("an init that returns the State alone", () => {
       update: free,
     });
     for (const m of [annotated, later, pair]) expect(m.update).toBe(free);
+  });
+});
+
+// The three calls that compiled before `C` and `Sub` came from the definition
+// alone, each beside what replaces it.
+describe("a machine's type says what it uses", () => {
+  type Tick = Sub<"tick", { readonly ms: number }>;
+  type Wide = Machine<Doc, DocMsg, Load, Sub, unknown>;
+  const starts = (): readonly [Doc, readonly Load[]] => [
+    { _tag: "closed" },
+    [{ _tag: "load", id: "D", from: "cache" }],
+  ];
+  const free: Transitions<Doc, DocMsg> = {
+    viewing: {},
+    editing: {},
+    closed: {},
+  };
+  const interpret = { load: async () => [] };
+  const subscribe = { tick: () => () => {} };
+  const quiet = defineMachine({ init: starts, update: loading });
+  const ticking = defineMachine({
+    init: starts,
+    update: loading,
+    subs: [{ _tag: "tick", deps: () => ({ ms: 1 }) }],
+  });
+
+  it("takes no handler for a Sub no machine lists", () => {
+    const starters = [
+      () => run(quiet, { interpret }),
+      () => run(quiet, { interpret, subscribe: {} }),
+      // @ts-expect-error — no `subs`, so this handler could never run.
+      () => run(quiet, { interpret, subscribe }),
+    ];
+    expect(starters).toHaveLength(3);
+  });
+
+  it("takes from init only the Cmds its table names", () => {
+    const named = defineMachine({ init: starts, update: loading });
+    expectTypeOf(named).toEqualTypeOf<
+      Machine<Doc, DocMsg, Load, Sub<never>, unknown>
+    >();
+    const refused = [
+      // @ts-expect-error — the table names no Cmd.
+      () => defineMachine({ init: starts, update: free }),
+      () =>
+        defineMachine({
+          init: () => [
+            { _tag: "closed" as const },
+            // @ts-expect-error — nor does `as const` name one.
+            [{ _tag: "load" as const }],
+          ],
+          update: free,
+        }),
+    ];
+    expect(refused).toHaveLength(2);
+  });
+
+  it("needs a slot declared wide to hold a machine with subs", () => {
+    let slot = quiet;
+    // @ts-expect-error — `slot` holds a machine with no Sub.
+    slot = ticking;
+    const list = [quiet];
+    // @ts-expect-error — and so does `list`.
+    list.push(ticking);
+    // @ts-expect-error — and so does a copy that adds one.
+    const copy: typeof quiet = { ...quiet, subs: ticking.subs };
+    void [slot, copy];
+
+    let wide: Wide = quiet;
+    wide = ticking;
+    const wideList: Wide[] = [quiet];
+    wideList.push(ticking);
+    const wideCopy: Wide = { ...quiet, subs: ticking.subs };
+    for (const m of [wide, wideList[1], wideCopy])
+      expect(m?.subs).toBe(ticking.subs);
+    // Declared wide, it may hold a Sub, so `run` asks for `subscribe` again.
+    // @ts-expect-error — `subscribe` is missing.
+    const start = () => run(wide, { interpret });
+    void start;
+  });
+
+  it("keeps every Sub a definition does have", () => {
+    expectTypeOf(ticking).toEqualTypeOf<Wide>();
+    const reading = defineMachine({
+      init: (loaded) => loaded ?? { _tag: "closed" },
+      update: free,
+      subs: [
+        {
+          _tag: "tick",
+          deps: (s) => (s._tag === "viewing" ? { ms: s.text.length } : null),
+        },
+      ],
+    });
+    expectTypeOf(reading).toEqualTypeOf<
+      Machine<Doc, DocMsg, never, Sub, unknown>
+    >();
+    const declared: Machine<Doc, DocMsg, Load, Tick, unknown> = defineMachine({
+      init: (_loaded) => [{ _tag: "closed" }, []],
+      update: loading,
+    });
+    const spread = defineMachine({
+      ...declared,
+      init: starts,
+      update: loading,
+    });
+    expectTypeOf(spread).toEqualTypeOf(declared);
+    const unhandled = [
+      // @ts-expect-error — `subscribe` is missing.
+      () => run(ticking, { interpret }),
+      // @ts-expect-error — `subscribe` is missing.
+      () => run(reading, {}),
+      // @ts-expect-error — `subscribe` is missing.
+      () => run(spread, { interpret }),
+    ];
+    const handled = () => run(spread, { interpret, subscribe });
+    void handled;
+    expect(unhandled).toHaveLength(3);
   });
 });
 
@@ -661,6 +742,18 @@ describe("a wrong init is refused at the wrong value", () => {
     expect(first?.at.startsWith(at)).toBe(true);
   });
 
+  it.each([
+    ["Load", "() =>"],
+    ["Load", "(_loaded) =>"],
+    ["never", "() =>"],
+    ["never", "(_loaded) =>"],
+  ])("a Cmd that is not in Transitions<…, %s>, from %s", (cmds, head) => {
+    const [first] = refusals(`
+const table: Transitions<Doc, DocMsg, ${cmds}> = { viewing: {}, editing: {}, closed: {} };
+export const m = defineMachine({ init: ${head} [{ _tag: "closed" }, [{ _tag: "laod", id: 5 }]], update: table });`);
+    expect(first?.at).toMatch(/^(\{ )?_tag: "laod"/);
+  });
+
   it("an extra property of a State returned alone, at that property", () => {
     const [first] = refusals(
       call(`({ _tag: "viewing", text: "", txet: "x" })`),
@@ -831,7 +924,7 @@ describe("in an editor", () => {
   it("hovers as the machine, and narrows by phase", () => {
     const made = call(`[{ _tag: "closed" }, []]`);
     expect(hover(`${made}\n‸m;`)).toBe(
-      "const m: Machine<Doc, DocMsg, Load, Sub, unknown>",
+      "const m: Machine<Doc, DocMsg, Load, Sub<never>, unknown>",
     );
     expect(
       hover(

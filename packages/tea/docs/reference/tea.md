@@ -887,7 +887,7 @@ function defineMachine<
     readonly types?: undefined;
     update: Transitions<S, M, C>;
   } : never,
-): Machine<S, M, C, TableSub<I, Subs, U>, Ctx>
+): Machine<S, M, C, TableSub<Subs, U>, Ctx>
 function defineMachine<
   S,
   M extends { _tag: string },
@@ -919,7 +919,7 @@ function defineMachine<
   U extends Sub,
   Ctx,
 >(
-  m: Omit<Machine<S, M, C, U, Ctx>, "update"> & {
+  m: Omit<Machine<S, M, NoInfer<C>, U, Ctx>, "update"> & {
     update: [S] extends [{ _tag: string }] ? Transitions<S, M, C> : never;
   },
 ): Machine<S, M, C, U, Ctx>

@@ -143,9 +143,7 @@ const door = defineMachine({ init: () => ({ _tag: "open" }), update });
 
 For a transitions table, `defineMachine` returns a new object and leaves the one
 you passed in as it was. Use the machine it returns: calling `door.init` always
-gives `[state, cmds]`. A Cmd that only `init` starts is not checked against a
-table that emits none; `run` asks for its handler instead. Two starts need the
-longer form:
+gives `[state, cmds]`. Two starts need the longer form:
 
 - **A State that is itself an array.** Return `[state, []]`. An array is read as
   the pair, so the State alone does not compile.
@@ -158,19 +156,40 @@ const annotated: Machine<Door, DoorMsg, never, Sub<never>, unknown> =
   defineMachine({ init: (): Door => ({ _tag: "open" }), update });
 ```
 
-A machine whose `init` returns the State alone, with no `subs`, needs no
-`subscribe` when you run it. One whose `init` returns `[state, cmds]` still asks
-for `subscribe`, unless its type says it has no Sub. To say so, annotate it and
-name `init`'s parameter:
+The machine's type says what the definition uses, no more:
+
+- **Its Cmds are the table's.** Name every Cmd the machine starts in
+  `Transitions<State, Msg, Cmds>`, including one that only `init` starts. A Cmd
+  the table does not name is refused in `init`.
+- **Its Subs are the ones it lists.** With no `subs` it has none, so `run` takes no
+  `subscribe`, and refuses a handler that could never run. (Step 5 imports `run`.)
 
 ```ts
 type Ring = { readonly _tag: "ring"; readonly times: number };
-declare const ringing: Transitions<Door, DoorMsg, Ring>;
 
-const bell: Machine<Door, DoorMsg, Ring, Sub<never>, unknown> = defineMachine({
-  init: (_loaded) => [{ _tag: "open" }, [{ _tag: "ring", times: 1 }]],
+const ringing: Transitions<Door, DoorMsg, Ring> = { open: {}, shut: {} };
+
+const bell = defineMachine({
+  init: () => [{ _tag: "open" }, [{ _tag: "ring", times: 1 }]],
   update: ringing,
 });
+
+const start = () => run(bell, { interpret: { ring: async () => [] } });
+```
+
+A variable, an array or a copy that starts with such a machine cannot take one
+that has Subs. Declare it `Machine<State, Msg, Cmds, Sub, unknown>` when it has to
+hold both:
+
+```ts
+const withClock = defineMachine({
+  init: () => [{ _tag: "open" }, []],
+  update: ringing,
+  subs: [{ _tag: "clock", deps: () => ({ ms: 1000 }) }],
+});
+
+let current: Machine<Door, DoorMsg, Ring, Sub, unknown> = bell;
+current = withClock;
 ```
 
 Every row is required, so a new state you add later does not compile until you
