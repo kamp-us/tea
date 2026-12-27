@@ -307,8 +307,14 @@ What to know about `send`:
   line, not that it was handled. Msgs already on the line have not folded yet, so
   a Msg that only one of those makes acceptable answers `"no_cell"`.
 - **What happens after `"queued"` is the receiver's.** A failed save or a throw
-  reaches the receiver's `onError`, never the sender. A Msg whose cell is gone by
-  its turn is dropped without a word. Two sends from one sender fold in order.
+  reaches the receiver's `onError`, never the sender. Two sends from one sender
+  fold in order.
+- **A cell can be gone by the Msg's turn.** Send `close` and then a Msg only an
+  open run takes, and both answer `"queued"`. The late one never changes the
+  State. Without a logged store it is dropped without a word. With one, such as
+  `eventSourcedStore`, the log records the refusal and the receiver's `onError`
+  gets a `NoCellError` under `"follow-up"`. Pass an `onError` there: the default
+  sink rethrows it, which ends the process.
 - **A result is a Msg of its own.** `send` answers before the receiver starts,
   and the shop's `dispatch({ _tag: "place", orderId })` can settle while the
   order is still being packed. The machine that asked keeps the id in its State

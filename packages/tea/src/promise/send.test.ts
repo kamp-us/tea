@@ -17,8 +17,16 @@ import {
   ringChild,
   ringParent,
 } from "../__fixtures__/answering-machines";
-import { defineMachine, replay, type Store, type Transitions } from "../index";
-import { memoryStore } from "../mem";
+import {
+  defineMachine,
+  NoCellError,
+  type RuntimeErrorPhase,
+  replay,
+  type Store,
+  type Transitions,
+} from "../index";
+import { memoryJournal, memoryStore } from "../mem";
+import { eventSourcedStore } from "../persistence";
 import { RuntimeDiscardedError } from "../runtime-types";
 import { type Run, run, type TellAnswer } from "./index";
 
@@ -42,6 +50,11 @@ const within = async <A>(work: Promise<A>): Promise<A> => {
     clearTimeout(timer);
   }
 };
+
+/** A schema that takes any value as a `T`: these runs write only their own. */
+const anything = <T>() => ({
+  safeParse: (data: unknown) => ({ success: true as const, data: data as T }),
+});
 
 /** A macrotask later: past the default sink's `setTimeout(0)` rethrow. */
 const nextMacrotask = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -238,6 +251,60 @@ describe("send on the Promise engine", { timeout: 2 * LIMIT_MS }, () => {
     expect(runtime.getState()).toEqual({ _tag: "closed", folded: [] });
     expect(warned).not.toHaveBeenCalled();
     await runtime.stop();
+  });
+
+  it.each([
+    { store: "no logged store", logged: false },
+    { store: "a logged store", logged: true },
+  ])("a Msg whose cell is gone by its turn changes no State, and the receiver's `onError` hears of it only from a log: $store", async ({
+    logged,
+  }) => {
+    const store = eventSourcedStore(memoryJournal(), {
+      state: anything<LineState>(),
+      message: anything<LineMsg>(),
+      command: anything<LineCmd>(),
+    });
+    const heard: { error: unknown; phase: RuntimeErrorPhase }[] = [];
+    const runtime = await run(line, {
+      ...(logged ? { store } : {}),
+      interpret: { wait: async () => {} },
+      onError: (error, { phase }) => void heard.push({ error, phase }),
+    }).ready;
+    const applied: string[] = [];
+    runtime.observe((msg) => void applied.push(msg._tag));
+
+    expect(runtime.send({ _tag: "close" })).toBe("queued");
+    expect(runtime.send(ping("late"))).toBe("queued");
+    await runtime.idle();
+
+    expect(runtime.getState()).toEqual({ _tag: "closed", folded: [] });
+    expect(applied).toEqual(["close"]);
+    if (logged) {
+      expect(heard).toEqual([
+        { error: expect.any(NoCellError), phase: "follow-up" },
+      ]);
+      expect(heard[0]?.error).toMatchObject({
+        msgType: "ping",
+        stateName: "closed",
+      });
+      // The log keeps the Msg and its refusal, and no step applied from it.
+      const { records } = await store.readLog();
+      expect(records.map(({ record }) => record)).toEqual([
+        expect.objectContaining({ _tag: "birth" }),
+        expect.objectContaining({ _tag: "message", msg: { _tag: "close" } }),
+        expect.objectContaining({ _tag: "applied" }),
+        expect.objectContaining({ _tag: "message", msg: ping("late") }),
+        expect.objectContaining({
+          _tag: "receipt",
+          disposition: "rejected",
+          failure: expect.objectContaining({ kind: "no_cell" }),
+        }),
+      ]);
+    } else {
+      expect(heard).toEqual([]);
+    }
+    await runtime.stop();
+    expect(heard).toHaveLength(logged ? 1 : 0);
   });
 
   it("a failed save of the receiver reaches its `onError`, and the sender only ever heard `queued`", async () => {

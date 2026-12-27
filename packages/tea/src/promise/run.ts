@@ -219,9 +219,14 @@ export interface Run<
    *
    * What happens after `"queued"` is this run's. Two sends from one sender fold
    * in the order they were made. A failed save or a handler's throw goes to this
-   * run's `onError`, never back to the sender. A Msg whose cell is gone by its
-   * turn is dropped without a word, and a `stop()` that gives up drops what is
-   * still in line and counts it, per Msg type, in its `DrainTimeoutNotice`.
+   * run's `onError`, never back to the sender. A `stop()` that gives up drops
+   * what is still in line and counts it, per Msg type, in its
+   * `DrainTimeoutNotice`.
+   *
+   * A Msg whose cell is gone by its turn changes no State. Without a logged store
+   * it is dropped without a word. A logged store has it on record already, so it
+   * records the refusal too, and this run's `onError` gets the `NoCellError`
+   * under `"follow-up"`.
    *
    * `dispatch` waits for the step and its handlers. Two hand-written
    * `await runtime.dispatch(...)` calls into each other, one from each machine's
