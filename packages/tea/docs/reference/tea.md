@@ -3125,7 +3125,12 @@ type TimerSub<M> = Sub<"timer", TimerDeps<M>>
 ### `Transitions`
 
 ```ts
-type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
+type Transitions<
+  S extends { _tag: string },
+  M extends { _tag: string },
+  C extends Cmd,
+  Promised extends { [P in S["_tag"] as [InvalidPromise<S["_tag"], M["_tag"], Promised>] extends [never] ? never : P]: never } = never,
+> = { [P in S["_tag"]]: [KeyOfEach<Promised>] extends [never] ? Partial<ExhaustiveTransitions<S, M, C>[P]> : Flatten<Partial<ExhaustiveTransitions<S, M, C>[P]> & { [K in M["_tag"] & PromisedAt<Promised, P>]-?: ExhaustiveTransitions<S, M, C>[P][K] }> }
 ```
 
 <a id="Transport"></a>

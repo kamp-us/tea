@@ -116,6 +116,47 @@ const update: Transitions<State, Msg, Cmds> = {
 };
 ```
 
+## Requiring the cells you promised
+
+An optional cell can also be dropped by accident. If a button, an API or another
+machine relies on `done` accepting `collect`, name that cell in the fourth type
+argument:
+
+```ts
+const update = {
+  idle: { insert_coin: () => [{ _tag: "brewing", ms: 0 }, []] },
+  brewing: { tick: (s) => [{ _tag: "done", cups: 1 }, []] },
+  done: {}, // error TS2741: Property 'collect' is missing
+} satisfies Transitions<State, Msg, Cmds, { done: "collect" }>;
+```
+
+A `collect` cell in another row does not satisfy it. Every cell you do not name
+stays optional, including the others on `done`, and leaving one out is still a
+refusal.
+
+- `{ done: "collect" | "tick" }` requires both cells.
+- `Record<"done" | "failed", "collect">` requires `collect` in each of those states.
+- A union of these maps requires every cell that any member names.
+- `{}`, or a message filter that comes out as `never`, requires nothing.
+
+The fourth argument is for a finite set of literal state tags and the messages
+you pick for them. A plain `string` State tag can apply a required cell to every
+row. `any`, or a `string` or template-literal key or message, can weaken the
+check, even as one member of a union.
+
+Name required cells only once the state and message tags are concrete. A tag that
+is still a type parameter can fail with TS2344. Generic payloads are fine, and the
+three-argument form still takes generic tags.
+
+A state or message that does not exist is a compile error. The error can be
+indirect: a misspelled tag may be reported as missing properties named after your
+real states.
+
+The check covers only whether the cell is there. It does not check what the cell
+does, and it adds nothing at runtime: the machine still refuses a missing cell
+with `NoCellError`. The required cells belong to the table you check, so
+`defineMachine` neither asks for them nor keeps them.
+
 ## Getting the old floor back, per machine
 
 Some tables genuinely want the compiler to force a decision on every

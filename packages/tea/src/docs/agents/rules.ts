@@ -16,6 +16,14 @@ export const rules: readonly Rule[] = [
       "per-writer guards and states hidden as column combinations; write one transitions table and send every writer through it",
   },
   {
+    when: "A state must keep handling certain messages, and dropping one of those cells should not compile",
+    use: "Transitions",
+    from: "@kampus/tea",
+    page: "docs/explanation/pick-an-update-form.md#requiring-the-cells-you-promised",
+    instead:
+      'a test or comment that guards the cell; write satisfies Transitions<State, Msg, Cmds, { done: "collect" }>, and unnamed cells stay optional',
+  },
+  {
     when: "Replies arrive out of order and an older answer overwrites newer state; ignore late answers",
     use: "defineMachine, Identity",
     from: "@kampus/tea",

@@ -1503,7 +1503,8 @@ export type Reducer<S, M extends { _tag: string }, C extends Cmd> = {
 // the runtime dispatches via `update[state._tag]?.[msg._tag]`.
 //
 // Authors who want the old floor back take it per machine with
-// `ExhaustiveTransitions<S, M, C>` below; it is opt-in, never the default.
+// `ExhaustiveTransitions<S, M, C>` below; it is opt-in, never the default. The
+// fourth argument, `Promised`, is the step between: it requires the cells it names.
 //
 // Strengthens invariant 2 (table form has no fall-through default — an absent
 // cell refuses, it does not fall through), invariant 6 (runtime walks the table
@@ -1514,21 +1515,61 @@ export type Reducer<S, M extends { _tag: string }, C extends Cmd> = {
  * a cell inside a row is optional, and leaving one out DECLARES that the state
  * does not accept that message — the runtime refuses it with `NoCellError`
  * naming `acceptedTypes`. `ExhaustiveTransitions` requires every cell instead.
+ *
+ * `Promised` names the cells that must exist, message tags by state tag:
+ * `Transitions<State, Msg, Cmds, { done: "collect" }>` does not compile until
+ * `done` handles `collect`. Every other cell stays optional. A union of tags
+ * requires each one, and `Record<"done" | "failed", "collect">` covers a group
+ * of states. `never` requires nothing.
  */
 export type Transitions<
   S extends { _tag: string },
   M extends { _tag: string },
   C extends Cmd,
+  Promised extends {
+    [P in S["_tag"] as [
+      InvalidPromise<S["_tag"], M["_tag"], Promised>,
+    ] extends [never]
+      ? never
+      : P]: never;
+  } = never,
 > = {
-  [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]>;
+  // A plain `Partial` when nothing is promised, for tables generic in S or M.
+  // Keep `-?`: without it TypeScript compares two tables by `Promised` alone,
+  // and a table that promises less can pass for one that promises more.
+  [P in S["_tag"]]: [KeyOfEach<Promised>] extends [never]
+    ? Partial<ExhaustiveTransitions<S, M, C>[P]>
+    : Flatten<
+        Partial<ExhaustiveTransitions<S, M, C>[P]> & {
+          [K in M["_tag"] & PromisedAt<Promised, P>]-?: ExhaustiveTransitions<
+            S,
+            M,
+            C
+          >[P][K];
+        }
+      >;
 };
+
+// The members of a union of promises that name a wrong state or message. One is
+// enough for `Transitions` to ask for impossible keys, so that a valid member
+// beside it cannot hide it.
+type InvalidPromise<Phase, Tag, R> =
+  R extends Record<keyof R, Tag> ? (keyof R extends Phase ? never : R) : R;
+
+// Both distribute, so a union of promises keeps every member's cells.
+type KeyOfEach<R> = R extends unknown ? keyof R : never;
+type PromisedAt<R, P extends PropertyKey> =
+  R extends Record<P, infer K> ? K : never;
+
+// One object type per row, so a missing cell is reported at the row by name.
+type Flatten<T> = { [K in keyof T]: T[K] };
 
 // === ExhaustiveTransitions: the opt-in "every cell must exist" floor ===
 //
 // The same table with every cell REQUIRED — what `Transitions` was before
 // optional cells landed (#203). It is one definition, not a second copy:
-// `Transitions` is this type with each row made `Partial`, so the cell
-// signature can never drift between the two.
+// `Transitions` is this type with each row made `Partial` except the cells
+// `Promised` names, so the cell signature can never drift between the two.
 //
 // Reach for it when a machine genuinely wants the compiler to force a decision
 // per (state, message) pair — a protocol where every pair is meaningful, or a
