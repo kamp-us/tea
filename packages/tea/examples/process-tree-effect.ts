@@ -1,8 +1,8 @@
 import { Cmd, defineMachine } from "@kampus/tea";
-import { type EffectRun, run, spawn, stop, tell } from "@kampus/tea/effect";
+import { type EffectRun, run, spawn, stop } from "@kampus/tea/effect";
 import { Context, Effect, Layer, type Scope } from "effect";
 import { z } from "zod";
-import { type ParentMsg, type ParentState, parent } from "./parent-and-workers";
+import type { ParentMsg, ParentState } from "./parent-and-workers";
 
 /** Write one line to the process's terminal. */
 export const writeLine = Cmd.define("write_line", {
@@ -88,7 +88,7 @@ export const spawnProcess = <E>(
       }),
     enrol: (process) => Effect.sync(() => processes.set(id, process)),
     remove: Effect.sync(() => processes.delete(id)),
-    notify: tell(parent, parentRun, { _tag: "child_stopped", id }),
+    notify: parentRun.send({ _tag: "child_stopped", id }),
   });
 
 /** Stop one running process. Any other id is a no-op. */

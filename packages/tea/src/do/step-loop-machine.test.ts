@@ -7,6 +7,13 @@
 
 import { describe, expect, it, vi } from "vitest";
 import {
+  applyCell,
+  describeMachine,
+  foldMsgs,
+  NoCellError,
+  type Transitions,
+} from "../index";
+import {
   parseJSONL,
   type Recorder,
   recorder,
@@ -18,6 +25,7 @@ import {
   type DeferredStepResponse,
   type RunStepLoopConfig,
   runStepLoop,
+  type StepLoopCmd,
   type StepLoopMsg,
   type StepLoopState,
   type StepRequest,
@@ -28,6 +36,7 @@ type Input = { readonly arg: string };
 type Output = string;
 type State = StepLoopState<string, Input, Output>;
 type Msg = StepLoopMsg<string, Input, Output>;
+type Cmd = StepLoopCmd<string, Input>;
 
 const machine = stepLoopMachine<string, Input, Output>();
 
@@ -364,5 +373,120 @@ describe("runStepLoop as a machine", () => {
       index: index + 1,
       stateName: "finished",
     });
+  });
+});
+
+describe("the phases of the step loop machine", () => {
+  const start: Msg = {
+    _tag: "start",
+    deadlineMs: 1_000,
+    policy: {
+      baseMs: 10,
+      factor: 2,
+      capMs: 100,
+      maxAttempts: 3,
+      jitter: "none",
+    },
+  };
+  const clockRead: Msg = { _tag: "clock_read", at: 0 };
+  const postFailed: Msg = {
+    _tag: "post_failed",
+    error: new Error("down"),
+    retryable: true,
+  };
+  const working: Msg = {
+    _tag: "responded",
+    response: { done: false, working: true },
+  };
+
+  const messagesTo: Record<State["_tag"], readonly Msg[]> = {
+    idle: [],
+    asking: [start],
+    posting: [start, clockRead],
+    failing: [start, clockRead, postFailed],
+    backing_off: [start, clockRead, postFailed, clockRead],
+    polling: [start, clockRead, working],
+    waiting: [start, clockRead, working, clockRead],
+    running: [start, clockRead, { _tag: "responded", response: step }],
+    finished: [
+      start,
+      clockRead,
+      { _tag: "responded", response: { done: true, output: "ok" } },
+    ],
+  };
+  const oneOfEach: Record<Msg["_tag"], Msg> = {
+    start,
+    clock_read: clockRead,
+    responded: { _tag: "responded", response: step },
+    post_failed: postFailed,
+    slept: { _tag: "slept", ms: 5 },
+    step_ran: { _tag: "step_ran", callId: "c1", result: "alpha!" },
+    store_failed: { _tag: "store_failed", error: new Error("disk") },
+    deadline_passed: { _tag: "deadline_passed" },
+  };
+  const phases = Object.keys(messagesTo) as State["_tag"][];
+  const reach = (phase: State["_tag"]): State => {
+    const state = foldMsgs(machine, { _tag: "idle" }, messagesTo[phase]);
+    expect(state._tag).toBe(phase);
+    return state;
+  };
+
+  it("accepts 19 of the 72 phase and Msg pairs and refuses the other 53 with NoCellError", () => {
+    let accepted = 0;
+    let refused = 0;
+    for (const phase of phases) {
+      const state = reach(phase);
+      for (const msg of Object.values(oneOfEach)) {
+        try {
+          applyCell<State, Msg, Cmd>(machine, state, msg);
+          accepted += 1;
+        } catch (error) {
+          expect(error).toBeInstanceOf(NoCellError);
+          expect(error).toMatchObject({ stateName: phase, msgType: msg._tag });
+          refused += 1;
+        }
+      }
+    }
+    expect({ accepted, refused }).toEqual({ accepted: 19, refused: 53 });
+  });
+
+  it.each(
+    phases.filter((phase) => phase !== "finished"),
+  )("ends %s with deadline_exceeded and no Cmd when the deadline passes", (phase) => {
+    expect(
+      applyCell<State, Msg, Cmd>(machine, reach(phase), {
+        _tag: "deadline_passed",
+      }),
+    ).toEqual([
+      { _tag: "finished", outcome: { kind: "deadline_exceeded" } },
+      [],
+    ]);
+  });
+
+  it("fails the replay of an expiry in waiting when that cell does nothing, though it accepts the same Msgs", () => {
+    // The table's type asks that `waiting` decides, not that it decides right.
+    const update = machine.update as Transitions<State, Msg, Cmd>;
+    const ignoring: typeof machine = {
+      ...machine,
+      update: {
+        ...update,
+        waiting: { ...update.waiting, deadline_passed: (s) => [s, []] },
+      },
+    };
+    const trace: Trace<State, Msg> = {
+      loaded: { _tag: "idle" },
+      msgs: [...messagesTo.waiting, { _tag: "deadline_passed" }],
+      finalState: {
+        _tag: "finished",
+        outcome: { kind: "deadline_exceeded" },
+      },
+    };
+
+    expect(describeMachine(ignoring)).toEqual(describeMachine(machine));
+    expect(replayTrace(machine, trace).matches).toBe(true);
+    const ignored = replayTrace(ignoring, trace);
+    expect(ignored.matches).toBe(false);
+    expect(ignored.refusal).toBeUndefined();
+    expect(ignored.states.at(-1)?._tag).toBe("waiting");
   });
 });

@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyCell } from "../index";
+import { applyCell, foldMsgs } from "../index";
+import {
+  parseJSONL,
+  type Recorder,
+  recorder,
+  replayStoredTrace,
+  replayTrace,
+} from "../persistence";
+import { defaultRetryPolicy } from "../retry-backoff";
 import {
   type DeferredStepResponse,
   runStepLoop,
@@ -67,9 +75,10 @@ describe("runStepLoop's deadline", () => {
     vi.useRealTimers();
   });
 
-  it("ends a drive at its deadline while the transport hangs, after three steps ran, and aborts the transport's signal", async () => {
+  it("ends a drive at its deadline while the transport hangs, after three steps ran, aborts the transport's signal, and replays", async () => {
     const signals: AbortSignal[] = [];
     const ran: string[] = [];
+    let recording: Recorder<State, Msg> | undefined;
     let settled = false;
 
     const drive = runStepLoop<string, Input, Output>(
@@ -85,13 +94,19 @@ describe("runStepLoop's deadline", () => {
         ran.push(next.callId);
         return `${next.tool}!`;
       },
-      { deadlineMs: Date.now() + 1_000 },
+      {
+        deadlineMs: Date.now() + 1_000,
+        attach: (runtime) => {
+          recording = recorder(runtime, { captureSteps: true });
+        },
+      },
     ).finally(() => {
       settled = true;
     });
     await vi.advanceTimersByTimeAsync(999);
     expect(settled).toBe(false);
     expect(signals).toHaveLength(4);
+    expect(signals.at(-1)?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
 
     await expect(drive).resolves.toEqual({ kind: "deadline_exceeded" });
@@ -99,6 +114,18 @@ describe("runStepLoop's deadline", () => {
     expect(signals.at(-1)?.aborted).toBe(true);
     expect(vi.getTimerCount()).toBe(0);
     expect(warn).not.toHaveBeenCalled();
+
+    if (recording === undefined) throw new Error("attach was not called");
+    const trace = recording.dump();
+    expect(trace.msgs.at(-1)).toEqual({ _tag: "deadline_passed" });
+    expect(trace.steps?.at(-2)?.state._tag).toBe("posting");
+    expect(replayTrace(machine, trace).matches).toBe(true);
+    expect(
+      replayStoredTrace(
+        machine,
+        parseJSONL<unknown, { readonly _tag: string }>(recording.toJSONL()),
+      ).matches,
+    ).toBe(true);
   });
 
   it("ends a drive at its deadline while execute hangs, and aborts execute's signal", async () => {
@@ -368,10 +395,15 @@ describe("runStepLoop's deadline", () => {
   });
 
   it("keeps a finished State when the deadline falls due after it", () => {
-    const finished: State = {
+    const finished = foldMsgs(machine, { _tag: "idle" }, [
+      { _tag: "start", deadlineMs: 1_000, policy: defaultRetryPolicy },
+      { _tag: "clock_read", at: 0 },
+      { _tag: "responded", response: { done: true, output: "ok" } },
+    ]);
+    expect(finished).toEqual({
       _tag: "finished",
       outcome: { kind: "done", output: "ok" },
-    };
+    });
     const [next, cmds] = applyCell<State, Msg, never>(machine, finished, {
       _tag: "deadline_passed",
     });
