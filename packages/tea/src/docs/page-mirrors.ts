@@ -409,6 +409,18 @@ export const PAGE_MIRRORS: readonly PageRow[] = [
     shows: regions("examples/agent-tool-failure.ts", "lookup", "agent"),
   },
   {
+    page: "docs/how-to/import-once-with-a-saved-answer.md",
+    shows: regions(
+      "examples/import-once-with-a-saved-answer.ts",
+      "once",
+      "open",
+      "awaited",
+      "ids",
+      "migrate",
+    ),
+    only: true,
+  },
+  {
     page: "docs/how-to/keep-domain-state-in-the-model.md",
     shows: regions(
       "src/docs/how-to/keep-domain-state.test.ts",

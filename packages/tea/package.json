@@ -30,6 +30,7 @@
     "examples/live-search.ts",
     "examples/live-search-walk.ts",
     "AGENTS.md",
+    "examples/import-once-with-a-saved-answer.ts",
     "CLAUDE.md"
   ],
   "exports": {
