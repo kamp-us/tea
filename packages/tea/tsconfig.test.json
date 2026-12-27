@@ -22,6 +22,8 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    // An example a reader runs with Node names its sibling as `./x.ts`.
+    "allowImportingTsExtensions": true,
     // The test program's mirror of `vitest.config.ts`'s alias: a test may import
     // the PUBLISHED specifier (`src/export-map-alias.test.ts` does, because that
     // is the only way to exercise the alias at all), and tsc has no `dist/` to

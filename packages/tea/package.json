@@ -27,6 +27,8 @@
   "files": [
     "dist",
     "docs",
+    "examples/live-search.ts",
+    "examples/live-search-walk.ts",
     "AGENTS.md",
     "CLAUDE.md"
   ],
