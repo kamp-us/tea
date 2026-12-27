@@ -1,93 +1,611 @@
 /**
  * `examples/import-once-with-a-saved-answer.ts`, the program its guide shows
- * and the package ships. The program asserts its own cases when it is imported; this names the
- * ones a reader relies on. It lives under `src/effect/` because the program
- * imports `effect`.
+ * and the package ships. Importing it runs its own short check. This breaks the
+ * same host, cells and schemas in every other way, at both checkpoint cadences.
+ * It lives under `src/effect/` because the program imports `effect`.
  */
 
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  cpSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Effect, Result } from "effect";
+import { afterAll, describe, expect, it, vi } from "vitest";
+import {
+  activation,
+  askedIn,
+  type Command,
+  drafts,
+  edited,
+  idsOf,
+  importRequest,
+  type Msg,
+  machine,
+  Notebook,
+  notebookMachine,
+  olderLog,
+  opened,
+  openLog,
+  partOnly,
+  type State,
+  startFresh,
+  statusOf,
+  stubNotebook,
+  unsupportedId,
+} from "../../examples/import-once-with-a-saved-answer";
+import { logLedger, logState, logUpdates } from "../index";
+import { fileJournal } from "../node";
+import type { Journal } from "../persistence";
 
-describe("the import-once how-to", () => {
-  let report: typeof import("../../examples/import-once-with-a-saved-answer").report;
-  beforeAll(async () => {
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    vi.spyOn(console, "table").mockImplementation(() => {});
-    ({ report } = await import(
-      "../../examples/import-once-with-a-saved-answer"
-    ));
-    vi.restoreAllMocks();
+vi.hoisted(() => {
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "table").mockImplementation(() => {});
+});
+vi.restoreAllMocks();
+
+type Stub = ReturnType<typeof stubNotebook>;
+type Log = ReturnType<typeof openLog>;
+type Options = Parameters<typeof activation>[3];
+type Tag = Command["_tag"];
+
+const root = mkdtempSync(join(tmpdir(), "tea-import-once-test-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+const folder = () => mkdtempSync(join(root, "journal-"));
+
+const later: Msg = { _tag: "titled", title: "later" };
+const blank = { ...drafts, second: "" };
+const drafting = Array.from(
+  { length: 40 },
+  (_, i): Msg => ({ _tag: "titled", title: `draft ${i + 1}` }),
+);
+/** A checkpoint on every step, and a replay from a longer tail. */
+const cadences = [
+  { snapshotEvery: 1, before: [] as Msg[] },
+  { snapshotEvery: 1_000, before: drafting },
+];
+const tags: Tag[] = ["import_notes", "import_notes_once"];
+const original = [
+  { id: 7, text: "buy milk" },
+  { id: 8, text: "call Ada" },
+];
+
+const readRefused = {
+  _tag: "journal_io",
+  operation: "read",
+  message: "read refused",
+  uncertain: false,
+} as const;
+const refuseReads = (file: Journal): Journal => ({
+  ...file,
+  read: async () => readRefused,
+});
+/** Refuse the reads that follow the first write: the ones a cell makes. */
+const refuseLaterReads = (file: Journal): Journal => {
+  let written = false;
+  return {
+    ...file,
+    read: (stream, after) =>
+      written ? Promise.resolve(readRefused) : file.read(stream, after),
+    append: (stream, records) => {
+      written = true;
+      return file.append(stream, records);
+    },
+  };
+};
+
+async function onLog<A>(
+  directory: string,
+  use: (log: Log) => Promise<A>,
+  logOf = openLog,
+): Promise<A> {
+  const file = fileJournal(directory);
+  try {
+    return await use(logOf(file, 1_000));
+  } finally {
+    await file.close();
+  }
+}
+const history = (directory: string) => onLog(directory, (log) => log.readLog());
+const owed = async (directory: string) =>
+  logLedger(await history(directory)).surviving();
+const bytes = (directory: string) =>
+  readdirSync(directory).map((name) =>
+    readFileSync(join(directory, name), "utf8"),
+  );
+
+/** Lose the acknowledgement of the first import, and copy its journal. */
+async function interrupted(
+  stub: Stub,
+  options: Options,
+  sent: readonly Msg[],
+  behind: readonly Msg[],
+) {
+  const directory = folder();
+  const { liveReads } = await opened(directory, stub, sent, {
+    ...options,
+    loseAck: true,
   });
-
-  it.each([
-    "everyStep",
-    "longTail",
-  ] as const)("%s: a recovered import is made once and applied once", (cadence) => {
-    const { lost, lostOld, messageBehind } = report[cadence];
-    for (const row of [lost, lostOld, messageBehind])
-      expect(row).toMatchObject({ calls: 1, ids: "7,8", applied: 1 });
-    expect([lost.liveReads, messageBehind.liveReads]).toEqual([0, 0]);
-  });
-
-  it.each([
-    "everyStep",
-    "longTail",
-  ] as const)("%s: a refusal and its correction, both owed, import once", (cadence) => {
-    const { corrected, correctedOld, correctedOldTwice, brokenCorrected } =
-      report[cadence];
-    for (const row of [corrected, correctedOld, correctedOldTwice])
-      expect(row).toMatchObject({ calls: 2, ids: "7,8", applied: 1 });
-    expect(brokenCorrected.ids).toBe("7,8,9,10");
-  });
-
-  it("a refused read says which read it was, and imports nothing", () => {
-    expect(report.refusedOpening).toMatchObject({
-      failure: { _tag: "StoreFailed", operation: "load" },
-      calls: 1,
-      ids: "7,8",
-    });
-    expect(report.refusedLookup).toMatchObject({
-      failure: { _tag: "StateUnread" },
-      calls: 1,
-      ids: "7,8",
-    });
-  });
-
-  it("ids that are inherited property names import once, like any other", () => {
-    expect(report.inheritedNames).toHaveLength(4);
-    for (const {
-      lost,
-      lostOld,
-      corrected,
-      correctedOld,
-    } of report.inheritedNames) {
-      for (const row of [lost, lostOld])
-        expect(row).toMatchObject({ calls: 1, ids: "7,8", applied: 1 });
-      for (const row of [corrected, correctedOld])
-        expect(row).toMatchObject({ calls: 2, ids: "7,8", applied: 1 });
-    }
-  });
-
-  it("an unsupported id is refused before a call, and the run goes on", () => {
-    expect(report.unsupportedIds).toHaveLength(4);
-    for (const row of report.unsupportedIds)
-      expect(row).toMatchObject({ calls: 1, ids: "7,8" });
-  });
-
-  it("an older log that held the id moves to a fresh one without a repeat", () => {
-    expect(report.migratedLogs).toHaveLength(8);
-    // Only the audit finds these: a checkpoint has dropped the import.
-    expect(report.migratedLogs.some((row) => row.openedUnaudited)).toBe(true);
-    for (const row of report.migratedLogs) {
-      expect(row).toMatchObject({ calls: 2, ids: "7,8,9,10" });
-      expect(row.state.imports).toMatchObject({
-        other: { status: "imported" },
-        "import-1": { status: "imported" },
+  expect(stub.calls).toBe(1);
+  const copy = folder();
+  cpSync(directory, copy, { recursive: true });
+  // Admitted behind the first answer, by a host that then ends too.
+  await onLog(copy, async (log) => {
+    for (const [i, msg] of behind.entries())
+      await log.appendMessage({
+        _tag: "message",
+        id: `behind-${i}`,
+        at: Date.now(),
+        msg,
       });
-    }
+  });
+  expect(await owed(copy)).toHaveLength(1);
+  return { copy, liveReads };
+}
+
+/** What the notebook did and what State says, each counted in its own place. */
+async function measured(
+  directory: string,
+  stub: Stub,
+  importId: string,
+  { state }: Awaited<ReturnType<typeof opened>>,
+) {
+  const statuses = logUpdates(machine, await history(directory)).map((step) =>
+    statusOf(step.state, importId),
+  );
+  expect(await owed(directory)).toEqual([]);
+  // What a later process reads is what this one held.
+  const read = await onLog(directory, (log) => logState(machine, log));
+  expect(read).toEqual(state);
+  const found = state.imports[importId];
+  return {
+    calls: stub.calls,
+    ids: idsOf(stub),
+    applied: statuses.filter(
+      (status, i) => status === "imported" && statuses[i - 1] !== "imported",
+    ).length,
+    notes: found?.status === "imported" ? found.notes : found?.status,
+  };
+}
+
+const runs = cadences.flatMap((cadence) =>
+  // The last two are names every object inherits.
+  ["import-1", "constructor", "toString"].map((importId) => ({
+    ...cadence,
+    importId,
+  })),
+);
+
+describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
+  importId,
+  snapshotEvery,
+  before,
+}) => {
+  const requested = importRequest(importId);
+  const reordered = importRequest(importId, ["second", "first"]);
+  const sent = [...before, requested];
+  const once = { calls: 1, ids: "7,8", applied: 1, notes: original };
+
+  const recover = async (
+    tag: Tag,
+    behind: readonly Msg[],
+    [first, changed] = [drafts, edited],
+    cellsOf?: Options["cellsOf"],
+  ) => {
+    const stub = stubNotebook(first);
+    const options = { snapshotEvery, on: notebookMachine(tag) };
+    const { copy, liveReads } = await interrupted(stub, options, sent, behind);
+    // A first import reads no history.
+    if (tag === "import_notes_once") expect(liveReads).toBe(0);
+    stub.sources = changed;
+    const woken = await opened(copy, stub, [], { snapshotEvery, cellsOf });
+    return measured(copy, stub, importId, woken);
+  };
+
+  it.each(tags)("%s: a lost acknowledgement repeats nothing", async (tag) => {
+    expect(await recover(tag, [])).toEqual(once);
+    // One more message, and a checkpoint can drop the saved answer.
+    expect(await recover(tag, [later])).toEqual(once);
   });
 
-  it("a source with no text of its own is refused before an id is given", () => {
-    for (const row of report.unreadableSources)
-      expect(row).toMatchObject({ calls: 2, ids: "7,8" });
+  it.each(
+    tags,
+  )("%s: a refusal and its correction, both owed, import once", async (tag) => {
+    expect(await recover(tag, [reordered], [blank, drafts])).toEqual({
+      ...once,
+      calls: 2,
+      notes: [
+        { id: 7, text: "call Ada" },
+        { id: 8, text: "buy milk" },
+      ],
+    });
+  });
+
+  it("two equal older Cmds, both owed, import once", async () => {
+    const stub = stubNotebook(blank);
+    const old = { snapshotEvery, on: notebookMachine("import_notes") };
+    const { copy } = await interrupted(stub, old, sent, [requested]);
+    stub.sources = drafts;
+    // The older host applies the correction, and ends before it imports.
+    await activation(copy, stub, [], { ...old, journalOf: refuseLaterReads });
+    expect(await owed(copy)).toHaveLength(2);
+    const woken = await opened(copy, stub, [], { snapshotEvery });
+    expect(await measured(copy, stub, importId, woken)).toEqual({
+      ...once,
+      calls: 2,
+    });
+  });
+
+  it.each(
+    tags,
+  )("%s: a settled refusal waits for a new request", async (tag) => {
+    const stub = stubNotebook(blank);
+    const directory = folder();
+    const options = { snapshotEvery, on: notebookMachine(tag) };
+    await opened(directory, stub, sent, options);
+    stub.sources = drafts;
+    const woken = await opened(directory, stub, [], options);
+    expect(statusOf(woken.state, importId)).toBe("rejected");
+    expect(stub.calls).toBe(1);
+    const again = await opened(directory, stub, [requested], options);
+    expect(await measured(directory, stub, importId, again)).toEqual({
+      ...once,
+      calls: 2,
+    });
+  });
+
+  it("control: trusting part 1 alone imports again", async () => {
+    const twice = { ids: "7,8,9,10", applied: 1, notes: original };
+    const lost: [typeof drafts, typeof drafts] = [drafts, edited];
+    expect(await recover("import_notes", [], lost, partOnly)).toEqual({
+      ...twice,
+      calls: 2,
+    });
+    const corrected = await recover(
+      "import_notes_once",
+      [requested],
+      [blank, drafts],
+      partOnly,
+    );
+    expect(corrected).toEqual({ ...twice, calls: 3 });
+    // The part is gone only where a checkpoint has passed it.
+    const evicted = await recover("import_notes_once", [later], lost, partOnly);
+    expect(evicted.calls).toBe(snapshotEvery === 1 ? 2 : 1);
+  });
+});
+
+it.each([
+  {
+    journalOf: refuseReads,
+    failure: { _tag: "StoreFailed", operation: "load" },
+  },
+  { journalOf: refuseLaterReads, failure: { _tag: "StateUnread" } },
+])("a refused read fails with $failure._tag and loses nothing", async ({
+  journalOf,
+  failure,
+}) => {
+  const stub = stubNotebook(drafts);
+  const every = { snapshotEvery: 1 };
+  const sent = [importRequest("import-1")];
+  const { copy } = await interrupted(stub, every, sent, [later]);
+  stub.sources = edited;
+  const [work, was] = [await owed(copy), bytes(copy)];
+  const outcome = await activation(copy, stub, [], { ...every, journalOf });
+  if (!Result.isFailure(outcome)) throw new Error("the wake should fail");
+  expect(outcome.failure).toMatchObject(failure);
+  expect(stub.calls).toBe(1);
+  expect(await owed(copy)).toEqual(work);
+  if (journalOf === refuseReads) expect(bytes(copy)).toEqual(was);
+  const woken = await opened(copy, stub, [], every);
+  expect(await measured(copy, stub, "import-1", woken)).toMatchObject({
+    calls: 1,
+    ids: "7,8",
+    notes: original,
+  });
+});
+
+const everyTag = tags.flatMap((tag) =>
+  cadences.map(({ snapshotEvery }) => ({ tag, snapshotEvery })),
+);
+
+it.each(
+  everyTag,
+)("$tag every $snapshotEvery: an unsupported id is refused before a call, and the run goes on", async ({
+  tag,
+  snapshotEvery,
+}) => {
+  const stub = stubNotebook(drafts);
+  const directory = folder();
+  const options = { snapshotEvery, on: notebookMachine(tag) };
+  const asked = importRequest(unsupportedId);
+  await opened(directory, stub, [asked], options);
+  await opened(directory, stub, [asked], options);
+  expect(stub.calls).toBe(0);
+  const { records } = await history(directory);
+  expect(records.map(({ record }) => record._tag)).toEqual(["birth"]);
+  const msgs = [asked, importRequest("import-1")];
+  const { state } = await opened(directory, stub, msgs, options);
+  expect(stub.calls).toBe(1);
+  expect(state.imports).toEqual({
+    "import-1": { status: "imported", notes: original },
+  });
+});
+
+it.each([
+  ["second", { ...drafts, second: 8 }],
+  // Real text, but not one of the notebook's own sources.
+  ["ghost", Object.assign(Object.create({ ghost: "boo" }), drafts)],
+  ["missing", drafts],
+  [unsupportedId, drafts],
+  ["constructor", drafts],
+  ["toString", drafts],
+])("source %s has no text of its own: refused before an id is given", async (source, sources) => {
+  const stub = stubNotebook(sources);
+  const directory = folder();
+  const every = { snapshotEvery: 1 };
+  const asked = importRequest("import-1", ["first", source]);
+  const { state } = await opened(directory, stub, [asked], every);
+  expect(state.imports["import-1"]).toEqual({ status: "rejected", source });
+  expect(stub.notes).toEqual([]);
+  stub.sources = drafts;
+  await opened(directory, stub, [importRequest("import-1")], every);
+  expect([stub.calls, idsOf(stub)]).toEqual([2, "7,8"]);
+});
+
+/** The one-time audit, as an operator runs it over a stopped host's journal. */
+const audit = (directory: string, journalOf = (file: Journal) => file) =>
+  onLog(
+    directory,
+    (log) => Effect.runPromise(Effect.result(askedIn(log))),
+    (file, every) => olderLog(journalOf(file), every),
+  );
+
+const start = async (
+  directory: string,
+  stub: Stub,
+  asked: ReadonlySet<string>,
+  renamed: string,
+  checked: State,
+  journalOf = (file: Journal) => file,
+) => {
+  const errors: unknown[] = [];
+  const outcome = await onLog(
+    directory,
+    (log) =>
+      Effect.runPromise(
+        startFresh(log, (e) => errors.push(e), asked, renamed, checked).pipe(
+          Effect.provideService(Notebook, stub),
+          Effect.scoped,
+          Effect.result,
+        ),
+      ),
+    (file, every) => openLog(journalOf(file), every),
+  );
+  expect(errors).toEqual([]);
+  return outcome;
+};
+
+describe.each(
+  everyTag.flatMap((row) => [
+    { ...row, owing: false },
+    { ...row, owing: true },
+  ]),
+)("an older $tag log every $snapshotEvery, owing: $owing", ({
+  tag,
+  snapshotEvery,
+  owing,
+}) => {
+  /** A log an older host was asked for the unsupported id in. */
+  const damaged = async () => {
+    const stub = stubNotebook(drafts);
+    const old = folder();
+    const options = {
+      snapshotEvery,
+      on: notebookMachine(tag),
+      logOf: olderLog,
+    };
+    await opened(old, stub, [importRequest("other")], options);
+    expect(await audit(old)).toEqual(Result.succeed(new Set(["other"])));
+    const asked = [importRequest(unsupportedId)];
+    await opened(old, stub, asked, { ...options, loseAck: owing });
+    if (!owing) await opened(old, stub, [later], options);
+    return { stub, old };
+  };
+
+  it("needs the audit: unaudited, it is refused or has lost the import", async () => {
+    const { stub, old } = await damaged();
+    const [calls, was] = [stub.calls, bytes(old)];
+    const outcome = await activation(old, stub, [], { snapshotEvery });
+    expect(stub.calls).toBe(calls);
+    if (snapshotEvery === 1 && !owing) {
+      expect(Result.isSuccess(outcome)).toBe(true);
+      if (Result.isSuccess(outcome))
+        expect(Object.keys(outcome.success.state.imports)).toEqual(["other"]);
+      return;
+    }
+    if (!Result.isFailure(outcome)) throw new Error("it should be refused");
+    expect(outcome.failure).toMatchObject({
+      _tag: "StoreFailed",
+      operation: "load",
+    });
+    expect(bytes(old)).toEqual(was);
+  });
+
+  it("moves to a fresh log with what the notebook holds", async () => {
+    const { stub, old } = await damaged();
+    const [calls, was] = [stub.calls, bytes(old)];
+    const asked = new Set(["other", unsupportedId]);
+    expect(await audit(old)).toEqual(Result.succeed(asked));
+
+    const [other, made] = [stub.notes.slice(0, 2), stub.notes.slice(2)];
+    // This stub counts its calls, so one call is proof it was never asked for
+    // the second import. Finding no notes would not be.
+    if (made.length === 0) expect(calls).toBe(1);
+    const settled: State = {
+      title: "moved",
+      imports: {
+        other: { status: "imported", notes: other },
+        "import-1":
+          made.length === 0
+            ? { status: "rejected", source: "first" }
+            : { status: "imported", notes: made },
+      },
+    };
+    const fresh = folder();
+    const moved = await start(fresh, stub, asked, "import-1", settled);
+    expect(Result.isSuccess(moved)).toBe(true);
+    expect(stub.calls).toBe(calls);
+
+    // From here on it is an ordinary log.
+    const every = { snapshotEvery };
+    await opened(fresh, stub, [importRequest("import-1")], every);
+    const { state } = await opened(fresh, stub, [], every);
+    expect([stub.calls, idsOf(stub)]).toEqual([2, "7,8,9,10"]);
+    expect(state.imports).toEqual({
+      other: { status: "imported", notes: original },
+      "import-1": {
+        status: "imported",
+        notes: original.map(({ id, text }) => ({ id: id + 2, text })),
+      },
+    });
+    expect(bytes(old)).toEqual(was);
+  });
+});
+
+describe("startFresh writes nothing until everything is settled", () => {
+  const stub = stubNotebook(drafts);
+  const asked = new Set(["other", unsupportedId]);
+  const other = { status: "imported", notes: original } as const;
+  const rejected = { status: "rejected", source: "first" } as const;
+  const settled: State = {
+    title: "",
+    imports: { other, "import-1": rejected },
+  };
+  const damagedState: State = {
+    title: "",
+    imports: { ...settled.imports, [unsupportedId]: rejected },
+  };
+
+  it.each([
+    ["no outcome", "import-1", { other }, ["import-1"]],
+    [
+      "a pending import",
+      "import-1",
+      { other, "import-1": { status: "pending" } as const },
+      ["import-1"],
+    ],
+    ["nothing at all", "import-1", {}, ["other", "import-1"]],
+  ])("%s: Unsettled, naming each id", async (_, renamed, imports, ids) => {
+    const fresh = folder();
+    const checked: State = { title: "", imports };
+    const outcome = await start(fresh, stub, asked, renamed, checked);
+    expect(outcome).toMatchObject({ failure: { _tag: "Unsettled", ids } });
+    expect(bytes(fresh)).toEqual([]);
+  });
+
+  it.each([
+    ["an id the older log used", "other", settled],
+    ["the unsupported id", unsupportedId, settled],
+    ["a State that still holds it", "import-1", damagedState],
+  ])("%s: RenameConflict", async (_, renamed, checked) => {
+    const fresh = folder();
+    const outcome = await start(fresh, stub, asked, renamed, checked);
+    expect(outcome).toMatchObject({
+      failure: { _tag: "RenameConflict", renamed },
+    });
+    expect(bytes(fresh)).toEqual([]);
+  });
+
+  it("a journal that holds a log: TargetNotEmpty, and it is left alone", async () => {
+    const used = folder();
+    await opened(used, stubNotebook(drafts), [later], { snapshotEvery: 1 });
+    const was = bytes(used);
+    const outcome = await start(used, stub, asked, "import-1", settled);
+    expect(outcome).toMatchObject({ failure: { _tag: "TargetNotEmpty" } });
+    expect(bytes(used)).toEqual(was);
+  });
+
+  it("a refused read: StateUnread, with what the journal said", async () => {
+    const fresh = folder();
+    const outcome = await start(
+      fresh,
+      stub,
+      asked,
+      "import-1",
+      settled,
+      refuseReads,
+    );
+    expect(outcome).toMatchObject({
+      failure: { _tag: "StateUnread", cause: { cause: readRefused } },
+    });
+    expect(bytes(fresh)).toEqual([]);
+  });
+
+  afterAll(() => expect(stub.calls).toBe(0));
+});
+
+describe("the audit refuses a log it cannot read whole", () => {
+  const older = async () => {
+    const directory = folder();
+    const asked = [importRequest(unsupportedId)];
+    await opened(directory, stubNotebook(drafts), asked, {
+      snapshotEvery: 1,
+      logOf: olderLog,
+      loseAck: true,
+    });
+    return directory;
+  };
+
+  it("a refused read", async () => {
+    const directory = await older();
+    expect(await audit(directory, refuseReads)).toMatchObject({
+      failure: { _tag: "StateUnread", cause: { cause: readRefused } },
+    });
+  });
+
+  // Each edit changes one part of the journal's own bytes.
+  it.each([
+    [
+      "a message of another shape",
+      '\\"sources\\":[\\"first\\",\\"second\\"]}}',
+      '\\"sources\\":5}}',
+    ],
+    [
+      "a message with no import id",
+      '\\"importId\\":\\"__proto__\\",\\"sources\\"',
+      '\\"sources\\"',
+    ],
+    [
+      "a message nobody knows",
+      '\\"_tag\\":\\"import_requested\\"',
+      '\\"_tag\\":\\"import_everything\\"',
+    ],
+    [
+      "a Cmd nobody knows",
+      '\\"_tag\\":\\"import_notes_once\\"',
+      '\\"_tag\\":\\"import_later\\"',
+    ],
+    [
+      "a checkpoint of another shape",
+      '\\"state\\":{\\"title\\":\\"\\",\\"imports\\":{\\"__proto__\\"',
+      '\\"state\\":{\\"title\\":7,\\"imports\\":{\\"__proto__\\"',
+    ],
+    ["a cut record", '\\"seq\\":3', '\\"se'],
+  ])("%s", async (_, from, to) => {
+    const directory = await older();
+    const [name = ""] = readdirSync(directory);
+    const text = readFileSync(join(directory, name), "utf8");
+    expect(text).toContain(from);
+    writeFileSync(join(directory, name), text.replace(from, to));
+    const was = bytes(directory);
+    expect(await audit(directory)).toMatchObject({
+      failure: { _tag: "StateUnread" },
+    });
+    expect(bytes(directory)).toEqual(was);
   });
 });

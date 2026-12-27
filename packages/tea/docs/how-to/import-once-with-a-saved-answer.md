@@ -81,7 +81,7 @@ const open = (
 /** Send a Msg the log can hold. The store refuses any other and ends the run. */
 const send = (runtime: Effect.Success<ReturnType<typeof open>>, msg: Msg) =>
   Effect.gen(function* () {
-    const read = message.safeParse(msg);
+    const read = current.message.safeParse(msg);
     if (!read.success)
       return yield* Effect.fail({
         _tag: "UnsupportedMsg",
@@ -106,7 +106,7 @@ const awaited = (log: Log, { importId }: Command, ctx: unknown) =>
       const newest = owed.filter((o) => o.effect.importId === importId).at(-1);
       return newest?.id === deliveryIdOf(ctx);
     },
-    catch: (cause) => ({ _tag: "StateUnread", cause }) as const,
+    catch: unread,
   });
 ```
 
@@ -129,20 +129,50 @@ the notebook see it:
 ```ts
 /** The one key `z.record` drops from State without an error. */
 const unsupportedId = "__proto__";
-const importId = z.string().refine((id) => id !== unsupportedId, {
-  error: `an import cannot be named ${unsupportedId}`,
-});
-const state = z.object({
-  title: z.string(),
-  imports: z
-    .custom<object>(
-      (raw) =>
-        typeof raw === "object" &&
-        raw !== null &&
-        !Object.hasOwn(raw, unsupportedId),
-    )
-    .pipe(z.record(importId, importState)),
-});
+
+/** Everything a log holds, with each import id read by `importId`. */
+const schemas = (importId: z.ZodString) => {
+  const request = { importId, sources: z.array(z.string()) };
+  return {
+    state: z.object({
+      title: z.string(),
+      imports: z
+        .custom<object>(
+          (raw) =>
+            typeof raw === "object" &&
+            raw !== null &&
+            Object.keys(raw).every((id) => importId.safeParse(id).success),
+        )
+        .pipe(z.record(importId, importState)),
+    }),
+    message: z.discriminatedUnion("_tag", [
+      z.object({ _tag: z.literal("import_requested"), ...request }),
+      z.object({
+        _tag: z.literal("notes_imported"),
+        importId,
+        notes: z.array(note),
+      }),
+      z.object({
+        _tag: z.literal("import_rejected"),
+        importId,
+        source: z.string(),
+      }),
+      z.object({ _tag: z.literal("titled"), title: z.string() }),
+    ]),
+    command: z.discriminatedUnion("_tag", [
+      // Older logs can still owe this one. Nothing issues it any more.
+      z.object({ _tag: z.literal("import_notes"), ...request }),
+      z.object({ _tag: z.literal("import_notes_once"), ...request }),
+    ]),
+  };
+};
+const current = schemas(
+  z.string().refine((id) => id !== unsupportedId, {
+    error: `an import cannot be named ${unsupportedId}`,
+  }),
+);
+/** What an older host wrote: the same records, with any string as an id. */
+const older = schemas(z.string());
 ```
 
 Every other id keeps its exact name, including `constructor` and `toString`. Read
@@ -166,48 +196,62 @@ it for you: once a checkpoint has dropped `__proto__`, the log opens as if that 
 was never requested.
 
 1. Stop the older host, and keep its journal as it is.
-2. Call `askedIn(olderLog(journal, snapshotEvery))`. If the answer does not hold
-   `__proto__`, open the log as usual. You are done.
-3. If it does, never open that log with the new host. Look up every id it lists in the
-   notebook. The log can lack an import that was made, so the notebook decides.
-4. Write down a State with each import as `imported`, with the notes the notebook
-   holds, or `rejected` if it holds none. If it holds them twice, keep one set and
-   remove the other there. Give `__proto__` a new id.
-5. Call `startFresh` with an empty log and that State. It refuses while any import the
-   old log was asked for is missing or `pending`: if you cannot tell whether one was
-   made, stop there.
-6. Open the fresh log as usual from then on. Request a `rejected` import again there.
+2. Run `askedIn(olderLog(journal, snapshotEvery))`. It reads every record through the
+   same schemas, with any string as an id. A record or checkpoint it cannot read fails
+   it with `StateUnread`, whose `cause` is the original error: do not open that log.
+3. If the answer does not hold `__proto__`, open the log as usual. You are done. If it
+   does, never open that log with the new host.
+4. Look up every id it lists in the notebook, and write down a State that holds each
+   one. Use `imported` with the notes the notebook made, or `rejected` only if the
+   notebook shows that it refused the request or never got it. Give `__proto__` a new id.
+5. Call `startFresh` with that State and an empty log, then open the fresh log as usual.
+   Request a `rejected` import again there.
+
+**If you cannot tell how an import ended, stop at step 4.** Finding no notes does not
+show that it was refused: the request may still be on its way. If the notebook holds the
+notes twice, leave both there until their owner says which ones the import stands for.
+
+`startFresh` writes nothing when it fails:
+
+- `Unsettled`: `ids` names each import that is missing or `pending`. Settle those first.
+- `RenameConflict`: choose an id the older log never asked for.
+- `TargetNotEmpty`: name a journal that holds no log.
+- `StateUnread`: the new journal could not be read. `cause` says why.
 
 ```ts
-/** Reads a log an older host wrote, whatever ids it holds. */
+/** Reads a log an older host wrote, through the same schemas. */
 const olderLog = (journal: Journal, snapshotEvery: number): Log =>
   eventSourcedStore(journal, {
-    state: z.object({
-      title: z.string(),
-      imports: z.record(z.string(), importState),
-    }),
-    message: { safeParse: (data) => ({ success: true, data: data as Msg }) },
-    command: {
-      safeParse: (data) => ({ success: true, data: data as Command }),
+    ...older,
+    // A log store skips a checkpoint its schema refuses. A throw stops the read.
+    state: {
+      safeParse: (raw) => ({ success: true, data: older.state.parse(raw) }),
     },
     snapshotEvery,
   });
 
+/** The whole log, every record checked, or a `StateUnread` with the cause. */
+const historyOf = (log: Log) =>
+  Effect.tryPromise({ try: () => log.readLog(), catch: unread });
+
 /** Every import id the whole log was asked for. This only reads. */
-const askedIn = async (log: Log) => {
-  const { records } = await log.readLog();
-  return new Set(
-    records.flatMap(({ record }) =>
-      record._tag === "message" && record.msg._tag === "import_requested"
-        ? [record.msg.importId]
-        : [],
+const askedIn = (log: Log) =>
+  historyOf(log).pipe(
+    Effect.map(
+      ({ records }) =>
+        new Set(
+          records.flatMap(({ record }) =>
+            record._tag === "message" && record.msg._tag === "import_requested"
+              ? [record.msg.importId]
+              : [],
+          ),
+        ),
     ),
   );
-};
 
 /**
  * Start an empty log from the State you checked against the notebook, with the
- * unsupported id as `renamed`. It refuses while any import is unsettled.
+ * unsupported id as `renamed`. It writes nothing unless every import is settled.
  */
 const startFresh = (
   log: Log,
@@ -217,14 +261,34 @@ const startFresh = (
   checked: State,
 ) =>
   Effect.gen(function* () {
+    if (
+      renamed === unsupportedId ||
+      asked.has(renamed) ||
+      Object.hasOwn(checked.imports, unsupportedId)
+    )
+      return yield* Effect.fail({
+        _tag: "RenameConflict",
+        renamed,
+        message: `give ${unsupportedId} an id the older log never asked for`,
+      } as const);
     const ids = [...asked].map((id) => (id === unsupportedId ? renamed : id));
-    const unsettled = [...ids, ...Object.keys(checked.imports)].filter((id) => {
+    const unsettled = [
+      ...new Set([...ids, ...Object.keys(checked.imports)]),
+    ].filter((id) => {
       const status = statusOf(checked, id);
       return status !== "imported" && status !== "rejected";
     });
-    const { records } = yield* Effect.promise(() => log.readLog());
-    if (unsettled.length > 0 || asked.has(renamed) || records.length > 0)
-      return yield* Effect.fail({ _tag: "NotReady", unsettled } as const);
+    if (unsettled.length > 0)
+      return yield* Effect.fail({
+        _tag: "Unsettled",
+        ids: unsettled,
+        message: "find out how each of these imports ended, then start again",
+      } as const);
+    if ((yield* historyOf(log)).records.length > 0)
+      return yield* Effect.fail({
+        _tag: "TargetNotEmpty",
+        message: "this journal already holds a log: name one that holds none",
+      } as const);
     const first = notebookMachine("import_notes_once", checked);
     const runtime = yield* open(log, onError, first);
     yield* runtime.stop();
