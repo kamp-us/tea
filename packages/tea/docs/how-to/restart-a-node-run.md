@@ -17,8 +17,9 @@ confirmed. Both only read. `run` is the call that acts: it starts the
 - One process at a time may run a log. A plain `fileJournal(dir)` takes no lock,
   and two writers can corrupt the history. If a second one can start, pass
   `{ fenced: true }` to both `fileJournal` and `eventSourcedStore`, with an
-  `onError` for `run`. The stale process is then refused when it writes to the
-  log, but a request it already sent still lands.
+  `onError` for `run`. That protects only log writes: before its next one is refused,
+  a stale process can start a new outside action, and a request it already sent
+  still lands. Receivers must fence stale owners or deduplicate by key.
 - The log survives a killed process. It makes no promise about a power cut.
 
 ## Set up
