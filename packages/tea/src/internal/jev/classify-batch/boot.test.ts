@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { defineMachine } from "../../../index";
 import { memoryJournal, memoryStore } from "../../../mem";
 import { eventSourcedStore } from "../../../persistence/index";
-import { run, tell } from "../../../promise";
+import { run, type TellAnswer } from "../../../promise";
 import type { JevHttpReply } from "../ask";
 import {
   type ClassifyBatchCmd,
@@ -226,6 +226,7 @@ describe("a plain Store host that boots the classifier", () => {
         onError: () => {},
       } as never).ready as Promise<{
         dispatch: (msg: Msg) => Promise<void>;
+        send: (msg: Msg) => TellAnswer;
         getState: () => Model;
       }>;
 
@@ -234,15 +235,7 @@ describe("a plain Store host that boots the classifier", () => {
     for (const item of merchants(0, 9)) {
       await first.dispatch({ _tag: "add", item, at: 0 });
     }
-    tell(
-      machine,
-      first as never,
-      {
-        _tag: "add",
-        item: { merchant: "m9" },
-        at: 0,
-      } as never,
-    );
+    first.send({ _tag: "add", item: { merchant: "m9" }, at: 0 });
     await wait(100);
     expect(first.getState().classify.running).toHaveLength(1);
 
@@ -291,6 +284,7 @@ describe("a plain Store host that boots the classifier", () => {
         onError: () => {},
       } as never).ready as Promise<{
         dispatch: (msg: Msg) => Promise<void>;
+        send: (msg: Msg) => TellAnswer;
         getState: () => Model;
       }>;
 
@@ -298,15 +292,7 @@ describe("a plain Store host that boots the classifier", () => {
     for (const item of merchants(0, 9)) {
       await first.dispatch({ _tag: "add", item, at: 0 });
     }
-    tell(
-      machine,
-      first as never,
-      {
-        _tag: "add",
-        item: { merchant: "m9" },
-        at: 0,
-      } as never,
-    );
+    first.send({ _tag: "add", item: { merchant: "m9" }, at: 0 });
     await wait(100);
     expect(asked).toHaveLength(1);
 

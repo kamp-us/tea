@@ -5,64 +5,11 @@
  * tea still runs one machine per `run` and keeps no table of runs (#312). A
  * host that builds a tree of runs keeps its own table, ids and Msg names, and
  * hands the steps that race to these functions: `spawn` starts a child and
- * enrols it as one step, `stop` stops one child, and `tell` puts a Msg on a
- * run's line without waiting for it.
+ * enrols it as one step, and `stop` stops one child. A child reaches its parent
+ * through the parent run's own `send`.
  */
 
 import { Effect, Exit, Scope } from "effect";
-import type { TellAnswer } from "../internal/engine/loop";
-import { tellRun } from "../internal/engine/tell";
-import type { Cmd, Machine, Sub } from "../pure/core";
-import type { EffectRun } from "./handle";
-
-/**
- * Put `msg` on a run's line and answer at once. The answer means queued, not
- * handled: the receiver's step has not run yet, and any result comes back later
- * as its own Msg. So two machines can tell each other from their Cmd handlers
- * and neither stops. `machine` is the machine `runtime` runs.
- *
- * The answer is `"queued"`, `"stopped"` for a run that is stopping or has
- * stopped, or `"no_cell"` when its current State has no cell for the Msg. Msgs
- * already in line have not folded yet, so a Msg that only a queued one makes
- * acceptable answers `"no_cell"`.
- *
- * `runtime` is what `ready` succeeded with, or a spread of it. Those carry the
- * run's line, and the type asks for it, so an `EffectRuntime` built by hand is a
- * compile error. So is the handle `run` yielded, with a store or without one: wait
- * for `ready`.
- *
- * `tell` carries no failure in its type. A hand-built object cast past the type
- * has no line to put a Msg on, and `tell` dies with a defect there.
- *
- * What happens after `"queued"` is the receiver's. Two `tell`s from one sender
- * fold in the order they were sent. A failed save or a cell's failure goes to
- * the receiver's `onError`, never back to the sender. A Msg whose cell is gone
- * by its turn is dropped without a word, and a `stop()` that gives up drops
- * what is still in line and counts it, per Msg type, in its
- * `DrainTimeoutNotice`.
- *
- * Two hand-written waiting `runtime.dispatch(...)` calls into each other, one
- * from each machine's Cmd handler, still stop both machines: `dispatch` waits,
- * and tea has no lock-up detector. Use `tell` there.
- *
- * ```ts
- * const answer = yield* tell(parent, parentRun, { _tag: "child_stopped", id });
- * ```
- */
-export const tell = <
-  S,
-  M extends { _tag: string },
-  C extends Cmd,
-  U extends Sub,
-  Ctx,
-  E extends { _tag: string } = never,
-  Err = never,
->(
-  machine: Machine<S, M, C, U, Ctx>,
-  runtime: EffectRun<S, M, E, Err>,
-  msg: NoInfer<M>,
-): Effect.Effect<TellAnswer> =>
-  Effect.sync(() => tellRun<S, M>(machine, runtime, msg));
 
 /**
  * The host's own steps of a {@link spawn}. The host owns the table of
@@ -87,16 +34,15 @@ export interface SpawnSteps<A, E = never, R = never> {
    */
   readonly remove: Effect.Effect<unknown>;
   /**
-   * Say the child stopped, usually a {@link tell} to the parent. It runs
+   * Say the child stopped, usually the parent run's `send`. It runs
    * after `remove`, on a fiber of its own that the closing scope never waits
    * for, so even a step that does wait cannot hold the close.
    *
    * It cannot fail: nothing reads that fiber, so the step itself handles what
-   * its notice can fail with. A `tell` has nothing to handle. Its argument is the
-   * handle the parent's `ready` gave: a parent handle built by hand, or one straight
-   * from `run`, does not compile. A defect in this step, such as a `tell` on a
-   * hand-built object cast past that type, is not observed by `spawn` and ends the
-   * fiber unseen.
+   * its notice can fail with. A `send` has nothing to handle, and it checks the
+   * parent when this step runs, not when it is made. Only the handle the parent's
+   * `ready` gave has one. A defect in this step is not observed by `spawn` and ends
+   * the fiber unseen.
    */
   readonly notify: Effect.Effect<unknown>;
 }
@@ -128,10 +74,9 @@ export const spawnedScope = (scope: Scope.Scope): Scope.Closeable | undefined =>
  *   - `remove` runs after the child's run has stopped.
  *
  * Nothing reads the fiber `notify` runs on, so `spawn` reports no failure of
- * it and `notify` is typed to have none. A `tell` carries no failure, and a
+ * it and `notify` is typed to have none. A `send` carries no failure, and a
  * failed save of the parent reaches the parent's own `onError`. A defect in
- * `notify`, such as a `tell` on a handle cast past its type, ends that fiber
- * unseen.
+ * `notify` ends that fiber unseen.
  *
  * A child whose run fails stops the same way, with no host call: a Sub failure
  * the Sub did not map to a Msg, or a reducer throw under the default `stop`
@@ -147,7 +92,7 @@ export const spawnedScope = (scope: Scope.Scope): Scope.Closeable | undefined =>
  *     Effect.map(run(worker, {}), (run) => ({ run, scope })),
  *   enrol: (child) => Effect.sync(() => children.set(id, child)),
  *   remove: Effect.sync(() => children.delete(id)),
- *   notify: tell(parent, parentRun, { _tag: "child_stopped", id }),
+ *   notify: parentRun.send({ _tag: "child_stopped", id }),
  * });
  * ```
  */

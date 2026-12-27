@@ -1,12 +1,16 @@
 /** Serialized logged-store mutations owned by one engine activation. */
 import type { DeliveryId } from "../../pure/core";
-import type { LoggedStore, Store } from "../../runtime-types";
+import type { LoggedStore, LogMessage, Store } from "../../runtime-types";
 import { isLoggedStore, StoreRefusedError } from "../../runtime-types";
 import { viewOf } from "../persistence/durable-log/format";
 
 /** A failed durable mutation, carried to the engine edge with its original cause. */
 export class LogWriteFailure {
-  constructor(readonly cause: unknown) {}
+  constructor(
+    readonly cause: unknown,
+    /** The log already kept what was saved, so nothing was written and nothing was lost. */
+    readonly kept = false,
+  ) {}
 }
 
 /** Open the optional logged session without wrapping or altering snapshot stores. */
@@ -26,7 +30,45 @@ export function storeSession<S, M, C>(
       throw new StoreRefusedError(what, { cause });
     }
   };
+  const write = <T>(
+    use: (store: LoggedStore<S, M, C>) => Promise<T>,
+    keeps: () => boolean = () => false,
+  ): Promise<T> => {
+    const next = tail.then(async () => {
+      if (failed) throw failed;
+      if (!open()) throw new Error("Durable store session is closed");
+      const kept = keeps();
+      try {
+        return await use(logged);
+      } catch (cause) {
+        // Only a failed mutation poisons (ADR 0038). This session is the store's one writer,
+        // so what the log kept before the call is what the call found.
+        const failure = new LogWriteFailure(cause, kept);
+        if (!failure.kept) failed = failure;
+        throw failure;
+      }
+    });
+    tail = next.catch(() => {});
+    return next;
+  };
+  const { check } = view;
   return {
+    /**
+     * Ask a guarded store's guard about a repeated save, behind every write already queued.
+     * Its refusal has a save's shape but wrote nothing, so it does not poison (ADR 0038).
+     */
+    repeat:
+      check &&
+      (() =>
+        tail.then(async () => {
+          if (failed) throw failed;
+          if (!open()) throw new Error("Durable store session is closed");
+          try {
+            await check();
+          } catch (cause) {
+            throw new LogWriteFailure(cause, true);
+          }
+        })),
     owes: (id: DeliveryId) =>
       refusing(() => view.owes(id), "durable ledger could not be read"),
     recover: () =>
@@ -39,26 +81,13 @@ export function storeSession<S, M, C>(
         () => tail.then(() => view.admitted(inputId)),
         "durable log could not be read",
       ),
-    // Behind every write already queued, so a source folded just before is already settled.
-    pending: (inputId: string) =>
-      refusing(
-        () => tail.then(() => view.pending(inputId)),
-        "durable log could not be read",
+    write,
+    /** Admit a message. A refused repeat of one the log keeps wrote nothing, and fails alone. */
+    append: (message: LogMessage<M>) =>
+      write(
+        (store) => store.appendMessage(message),
+        () => view.keeps?.(message) ?? false,
       ),
-    write<T>(use: (store: LoggedStore<S, M, C>) => Promise<T>): Promise<T> {
-      const next = tail.then(async () => {
-        if (failed) throw failed;
-        if (!open()) throw new Error("Durable store session is closed");
-        try {
-          return await use(logged);
-        } catch (cause) {
-          failed = new LogWriteFailure(cause);
-          throw failed;
-        }
-      });
-      tail = next.catch(() => {});
-      return next;
-    },
     poisoned: () => failed,
   };
 }
