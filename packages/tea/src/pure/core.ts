@@ -985,7 +985,7 @@ export type UpdateForm = "reducer" | "transitions";
 export function detectUpdateForm(update: object): UpdateForm {
   // An enumerable entry decides when there is one; a table whose every entry is
   // hidden is read by its first hidden one.
-  const firstKey = Object.keys(update)[0] ?? entryKeysOf(update)[0];
+  const firstKey = Object.keys(update)[0] ?? rowKeysOf(update)[0];
   if (firstKey === undefined) return "reducer";
   const firstValue = (update as Record<string, unknown>)[firstKey];
   return typeof firstValue === "function" ? "reducer" : "transitions";
@@ -1007,7 +1007,7 @@ export function formOf(machine: {
   return machine.__form ?? detectUpdateForm(machine.update);
 }
 
-// === cellsFor / ownCell / entryKeysOf: THE decision of what a table declares ===
+// === cellsFor / ownCell / rowKeysOf: THE decision of what a table declares ===
 //
 // Dispatch, the refusal and every inspection helper read these, so they cannot
 // disagree about which cells exist. Only a table's OWN entries count: a name it
@@ -1028,14 +1028,13 @@ function ownRow(update: object, stateType: string): OwnCells | undefined {
     : undefined;
 }
 
-// An `update` record's entries, in declaration order: every enumerable key, and
-// each hidden one that holds a row or a cell. A function's own `length` and
-// `name` hold neither.
-function entryKeysOf(update: object): readonly string[] {
+// The names an `update` record holds an object or a function under: the rows of
+// a transitions table. In property order: integer-like names ascending, then the
+// rest as they were added. An entry holding anything else, such as `null`, is no
+// row to dispatch, so it is not listed as one either.
+function rowKeysOf(update: object): readonly string[] {
   return Object.getOwnPropertyNames(update).filter(
-    (key) =>
-      Object.prototype.propertyIsEnumerable.call(update, key) ||
-      ownRow(update, key) !== undefined,
+    (key) => ownRow(update, key) !== undefined,
   );
 }
 
@@ -1239,9 +1238,10 @@ function keepState<S>(state: S): readonly [S, readonly never[]] {
 // refusal: on a hit there is no set to state, and a field holding `[]` there
 // would read as "accepts nothing" to anyone who looked (#14).
 //
-// Pure and allocation-light: one small record per lookup, never a closure. The
-// keys array is allocated on the miss arm only, so the dispatch hot path is
-// unchanged.
+// Pure and allocation-light: a hit allocates two small records, `cellsFor`'s and
+// this one, and never a closure. The keys arrays are built on the miss arm only.
+// (A machine with no `__form` stamp also lists its table's keys on each lookup,
+// to detect the form.)
 export type CellLookup<S, M, C extends Cmd> =
   | {
       readonly cell: (state: S, msg: M) => readonly [S, readonly C[]];
@@ -1379,9 +1379,10 @@ export function applyCellChecked<S, M extends { _tag: string }, C extends Cmd>(
 
 // === msgKeysOf: recover the Msg._tag set from either update form ===
 //
-// A Reducer's own keys ARE the Msg._tag set. A Transitions table's keys are
-// state._tag; its INNER keys are the Msg._tag set, so the UNION of every row's
-// inner keys is read — first-seen order, deduped. An empty update (`M` is
+// A Reducer's own cells ARE the Msg._tag set. A Transitions table's rows are
+// keyed by state._tag and hold the cells, so the UNION of every row's cells is
+// read, deduped: rows in `rowKeysOf` order, then each row's cells in property
+// order, a name keeping its first place. An empty update (`M` is
 // `never`) yields `[]`. Keyed on `formOf` — the withX wrappers and the PBT
 // `msgTypeKeys` all read through this one helper (#275).
 //
@@ -1410,7 +1411,7 @@ export function msgKeysOf(machine: {
 }): readonly string[] {
   if (formOf(machine) === "reducer") return cellKeysOf(machine.update);
   const union = new Set<string>();
-  for (const stateType of entryKeysOf(machine.update)) {
+  for (const stateType of rowKeysOf(machine.update)) {
     for (const msgType of cellKeysOf(ownRow(machine.update, stateType))) {
       union.add(msgType);
     }
@@ -1477,7 +1478,7 @@ export function describeMachine(machine: {
 }): MachineShape {
   const msgs = msgKeysOf(machine);
   if (formOf(machine) === "reducer") return { form: "reducer", msgs };
-  const states = entryKeysOf(machine.update);
+  const states = rowKeysOf(machine.update);
   // `fromEntries` defines each key, so no state name can reach a prototype.
   const accepts = Object.fromEntries(
     states.map((name) => [name, cellKeysOf(ownRow(machine.update, name))]),

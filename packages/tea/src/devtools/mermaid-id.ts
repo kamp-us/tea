@@ -6,7 +6,7 @@
 // `human:cp-approval` breaks the diagram on both counts.
 //
 // So it lives here, in a module with NO imports, rather than inside
-// `machine-viz.ts`, which imports `formOf` from tea's core: a future drawing
+// `machine-viz.ts`, which imports `describeMachine` from tea's core: a future drawing
 // must not acquire that dependency merely to sanitize a string.
 // ═══════════════════════════════════════════════════════════════════════════
 

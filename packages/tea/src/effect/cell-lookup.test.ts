@@ -10,6 +10,7 @@ import {
   acceptedTypes,
   acceptsOf,
   applyCell,
+  type BootingRuntime,
   type Cmd,
   defineMachine,
   describeMachine,
@@ -25,7 +26,7 @@ import {
   tryApplyCell,
   tryFoldMsgs,
 } from "../index";
-import { replayTrace, type Trace } from "../persistence";
+import { recorder, replayTrace, type Trace } from "../persistence";
 import { run as runPromise } from "../promise";
 import { run as runEffect } from "./index";
 
@@ -261,6 +262,90 @@ describe("why the screen did or did not change", () => {
     expect(
       replay(docMachine, { loaded: state, msgs: [msg], ctx: undefined }),
     ).toMatchObject({ state: after, cmds });
+  });
+
+  // A recording holds what ran. So a replay shows the noop and the declined edit,
+  // and the stale reply and the refused edit only by their absence.
+  const SESSION: readonly DocMsg[] = [
+    { _tag: "refresh" },
+    { _tag: "saved", answers: 1 },
+    { _tag: "edit", request: 1, text: "new" },
+    { _tag: "edit", request: 2, text: "new" },
+    { _tag: "close" },
+    { _tag: "edit", request: 2, text: "newer" },
+  ];
+  const RAN = SESSION.filter((_, at) => at !== 1 && at !== 5);
+
+  async function record(engine: "promise" | "effect") {
+    const reports: unknown[] = [];
+    const refusals: NoCellError[] = [];
+    const onError: OnError = (error) => {
+      reports.push(error);
+    };
+    const keep = (error: unknown) => {
+      if (!(error instanceof NoCellError)) throw error;
+      refusals.push(error);
+    };
+    if (engine === "promise") {
+      const booting = runPromise(docMachine, {
+        interpret: { save: async () => {} },
+        onError,
+      });
+      const recording = recorder(booting, { captureSteps: true });
+      const runtime = await booting.ready;
+      for (const msg of SESSION) await runtime.dispatch(msg).catch(keep);
+      await runtime.stop();
+      return { trace: recording.dump(), reports, refusals };
+    }
+    return settle(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const booting = yield* runEffect(docMachine, {
+            interpret: { save: () => Effect.void },
+            onError,
+          });
+          // The recorder reads only the observers both engines' handles share.
+          const recording = recorder(
+            booting as unknown as BootingRuntime<Doc, DocMsg>,
+            { captureSteps: true },
+          );
+          const runtime = yield* booting.ready;
+          for (const msg of SESSION)
+            yield* Effect.promise(() =>
+              settle(runtime.dispatch(msg)).catch(keep),
+            );
+          return { trace: recording.dump(), reports, refusals };
+        }),
+      ),
+    );
+  }
+
+  it.each([
+    "promise",
+    "effect",
+  ] as const)("a session recorded on the %s engine replays to the same account", async (engine) => {
+    const { trace, reports, refusals } = await record(engine);
+    expect(reports).toEqual([expect.any(IdentityDropNotice)]);
+    expect(refusals.map((e) => e.message)).toEqual([EDIT_WHEN_CLOSED]);
+    expect(trace.msgs).toEqual(RAN);
+
+    const replayed = replayTrace(docMachine, trace);
+    expect(replayed.matches).toBe(true);
+    expect(replayed.states).toEqual(trace.steps?.map((step) => step.state));
+    expect(replayed.cmds).toEqual([
+      [],
+      [],
+      [{ _tag: "save", text: "new" }],
+      [],
+    ]);
+
+    // Folded whole, the session drops the stale reply and stops at the refusal
+    // the live run gave, with the same message.
+    const folded = tryFoldMsgs<Doc, DocMsg, Save>(docMachine, OPEN, SESSION);
+    expect(folded._tag === "Err" && folded.error.index).toBe(5);
+    expect(folded._tag === "Err" && folded.error.error.message).toBe(
+      refusals[0]?.message,
+    );
   });
 
   it("a reply that is stale and has no cell is still dropped, not refused", () => {

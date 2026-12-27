@@ -5,6 +5,7 @@ import {
   describeMachine,
   type Reducer,
   type Transitions,
+  tryApplyCell,
 } from "./index";
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -109,6 +110,25 @@ describe("describeMachine — a hidden row", () => {
       states: ["late"],
       accepts: { late: ["toString"] },
     });
+  });
+});
+
+describe("describeMachine — an entry that is no row", () => {
+  it("is not a state, as dispatch says it has no row", () => {
+    const update = { open: {}, closed: null, count: 1 };
+    const machine = { update, __form: "transitions" as const };
+    expect(describeMachine(machine)).toEqual({
+      form: "transitions",
+      msgs: [],
+      states: ["open"],
+      accepts: { open: [] },
+    });
+    const why = (tag: string) => {
+      const r = tryApplyCell(machine, { _tag: tag }, { _tag: "go" });
+      return r._tag === "Err" ? r.error.message : "ran";
+    };
+    expect(why("closed")).toContain('table has no "closed" row.');
+    expect(why("open")).toContain('Check the "open" row');
   });
 });
 
