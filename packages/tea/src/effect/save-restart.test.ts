@@ -19,6 +19,7 @@ import {
   deliveryIdOf,
   logLedger,
   logUpdates,
+  type OnError,
 } from "@kampus/tea";
 import { memoryJournal } from "@kampus/tea/mem";
 import type { Journal } from "@kampus/tea/persistence";
@@ -45,14 +46,15 @@ type Live = {
   getState(): NotebookState;
   stop(): Promise<void>;
 };
-type Open = (store: Store, handle: Handler) => Promise<Live>;
+type Open = (store: Store, handle: Handler, onError?: OnError) => Promise<Live>;
 
 const requested = (requestId: string, text: string) =>
   ({ _tag: "user_requested_save", requestId, text }) as const;
 
-const openPromise: Open = async (store, handle) => {
+const openPromise: Open = async (store, handle, onError) => {
   const rt = await runPromise(notebook, {
     store,
+    ...(onError && { onError }),
     interpret: {
       save: async (cmd, ctx) => {
         const note = await handle(cmd, deliveryIdOf(ctx));
@@ -69,11 +71,12 @@ const openPromise: Open = async (store, handle) => {
   };
 };
 
-const openEffect: Open = async (store, handle) => {
+const openEffect: Open = async (store, handle, onError) => {
   const scope = Scope.makeUnsafe();
   const booting = await Effect.runPromise(
     runEffect(notebook, {
       store,
+      ...(onError && { onError }),
       interpret: {
         save: (cmd, ctx) =>
           Effect.promise(() => handle(cmd, deliveryIdOf(ctx))).pipe(
@@ -620,6 +623,52 @@ describe.each(engines)("$engine, an answer without a note", ({ open }) => {
     expect(remote.save("milk-1")).toBe(7); // The same key finds the write.
     expect(remote.notes.size).toBe(1);
     expect(remote.save("milk-2")).toBe(8); // A fresh id writes a second note.
+  });
+
+  it("leaves a save owed when the handler throws after the write, and a reopen recovers it", async () => {
+    const journal = memoryJournal();
+    const remote = receiver();
+    const calls: unknown[] = [];
+    const errors: unknown[] = [];
+    const first = await open(
+      notebookStore(journal),
+      async (cmd, id) => {
+        calls.push([id, cmd.requestId]);
+        remote.save(cmd.requestId);
+        throw new Error("the reply could not be parsed");
+      },
+      (error, ctx) => errors.push([String(error), ctx.phase]),
+    );
+    await first.request("milk-1", "milk");
+    expect(errors).toEqual([
+      ["Error: the reply could not be parsed", "interpret"],
+    ]);
+    expect(first.getState().requests).toEqual({ "request:milk-1": saving() });
+    await first.stop();
+    expect(await readLog(journal)).toEqual({
+      admitted: [],
+      applied: [],
+      pending: [],
+      confirmed: [],
+      surviving: [[1, "milk-1"]],
+    });
+    expect([...remote.notes]).toEqual([["milk-1", 7]]);
+
+    const woken = await wake(open, journal, remote, 100);
+    expect(await woken.settle()).toEqual({
+      calls: [[1, "milk-1"]],
+      notes: [["milk-1", 7]],
+      applied: [["milk-1", 7]],
+      confirmed: [1],
+      surviving: [],
+    });
+    expect(woken.live.getState().requests).toEqual({
+      "request:milk-1": saved(7),
+    });
+    expect([...calls, ...woken.calls]).toEqual([
+      [1, "milk-1"],
+      [1, "milk-1"],
+    ]);
   });
 });
 

@@ -625,12 +625,20 @@ the write may be repeated, so make the repeat safe at the receiver:
   cannot be looked up either, do not repeat the write automatically: leave it for someone to
   reconcile.
 
-**Even a failed reply can hide a write.** If the service stores the note and its reply cannot
-be read, the Cmd settles with `malformed_result`, and the State says `needs_reconciling`.
-`rejected` is different: return it only when the receiver definitely refused the write. Both are
-answers, so a wake retires them and does not call the handler again. Before you retry a
-`needs_reconciling` save, ask the receiver about the same `requestId`. Do not send a fresh id
-instead: the receiver takes it for a new request and can write the note twice.
+**Even a failed reply can hide a write.** The service may store the note before the handler
+fails, and how the handler ends decides what the wake does:
+
+| The handler | The State says | On the wake |
+| --- | --- | --- |
+| returns `ok(value)`, and `value` fails the `ok` schema | `needs_reconciling`, from `malformed_result` | retired, not called again |
+| throws, for example while parsing the reply | `saving`: the error goes to `onError`, there is no answer, and the delivery stays owed | called again with the same delivery id and `requestId` |
+| returns `err({ _tag: "rejected" })` | `rejected` | retired, not called again |
+
+Return `rejected` only when the receiver definitely refused the write. After a throw, the
+repeat is safe only because the receiver answers the same `requestId` with the note it already
+made. Before you retry a `needs_reconciling` save, ask the receiver about the same `requestId`.
+Do not send a fresh id instead: the receiver takes it for a new request and can write the note
+twice.
 
 An idempotent receiver also hides a wrong `restore`: the note count stays right while the
 handler runs once too often. When you test a wake, count the handler calls as well as the
