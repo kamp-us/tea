@@ -6,16 +6,15 @@ import { z } from "zod";
 // One entry per request, kept after its answer: this is what a wake reads to
 // tell a completed save from an uncertain one.
 const request = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("saving"), text: z.string() }),
+  z.object({
+    // "needs_reconciling": a reply came, but it does not say if the note exists.
+    status: z.enum(["saving", "rejected", "needs_reconciling"]),
+    text: z.string(),
+  }),
   z.object({
     status: z.literal("saved"),
     text: z.string(),
     note: z.number(),
-  }),
-  z.object({
-    status: z.literal("failed"),
-    text: z.string(),
-    reason: z.string(),
   }),
 ]);
 const notebookState = z.object({ requests: z.record(z.string(), request) });
@@ -23,6 +22,13 @@ export type NotebookState = z.infer<typeof notebookState>;
 // Prefixed, so an id such as "toString" or "__proto__" never names a property
 // every object already has.
 const keyOf = (requestId: string) => `request:${requestId}`;
+const record = (
+  s: NotebookState,
+  requestId: string,
+  entry: z.infer<typeof request>,
+): NotebookState => ({
+  requests: { ...s.requests, [keyOf(requestId)]: entry },
+});
 
 const saveInput = z.object({ requestId: z.string(), text: z.string() });
 export const save = Cmd.define("save", {
@@ -34,55 +40,44 @@ export const save = Cmd.define("save", {
     restore: (cmd, state) => {
       const { requests } = state as NotebookState;
       const status = requests[keyOf(cmd.requestId)]?.status;
-      // Retire only this request's completed work. With no answer in the
+      // Retire only this request's answered work. With no answer in the
       // State, the write may or may not have happened: hand the Cmd out again.
-      return status === "saved" || status === "failed" ? null : cmd;
+      return status === undefined || status === "saving" ? cmd : null;
     },
   },
 });
 export type SaveCmd = ReturnType<typeof save>;
 
-const saveRequested = z.object({
-  _tag: z.literal("save_requested"),
+const userRequestedSave = z.object({
+  _tag: z.literal("user_requested_save"),
   ...saveInput.shape,
 });
 
 export const notebook = defineMachine({
   types: {
     model: {} as NotebookState,
-    msg: {} as z.infer<typeof saveRequested>,
+    msg: {} as z.infer<typeof userRequestedSave>,
   },
   cmds: [save],
   init: (loaded) => [loaded ?? { requests: {} }, []],
   update: {
-    save_requested: (s, { requestId, text }) =>
+    user_requested_save: (s, { requestId, text }) =>
       s.requests[keyOf(requestId)] === undefined
         ? [
-            {
-              requests: {
-                ...s.requests,
-                [keyOf(requestId)]: { status: "saving", text },
-              },
-            },
+            record(s, requestId, { status: "saving", text }),
             [save({ requestId, text })],
           ]
         : [s, []], // A repeated request reads the entry it already has.
     save_ok: (s, { cmd: { requestId, text }, value }) => [
-      {
-        requests: {
-          ...s.requests,
-          [keyOf(requestId)]: { status: "saved", text, note: value.note },
-        },
-      },
+      record(s, requestId, { status: "saved", text, note: value.note }),
       [],
     ],
     save_err: (s, { cmd: { requestId, text }, error }) => [
-      {
-        requests: {
-          ...s.requests,
-          [keyOf(requestId)]: { status: "failed", text, reason: error._tag },
-        },
-      },
+      record(s, requestId, {
+        // Only a declared rejection says that nothing was written.
+        status: error._tag === "rejected" ? "rejected" : "needs_reconciling",
+        text,
+      }),
       [],
     ],
   },
@@ -90,7 +85,7 @@ export const notebook = defineMachine({
 
 const saveCommand = z.object({ _tag: z.literal("save"), ...saveInput.shape });
 const notebookMessage = z.discriminatedUnion("_tag", [
-  saveRequested,
+  userRequestedSave,
   z.object({
     _tag: z.literal("save_ok"),
     cmd: saveCommand,

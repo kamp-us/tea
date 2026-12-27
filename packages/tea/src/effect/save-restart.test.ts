@@ -12,7 +12,7 @@
  *     or not the receiver already did the write. The log cannot tell the two apart.
  *
  * The receiver is idempotent, so an extra invocation leaves the notes right. The handler
- * calls are therefore compared on their own; the last describe proves that they catch it.
+ * calls are therefore compared on their own; the negative control proves that they catch it.
  */
 import {
   type DeliveryId,
@@ -36,7 +36,10 @@ import {
 import { run as runEffect } from "./index";
 
 type Store = ReturnType<typeof notebookStore>;
-type Handler = (cmd: SaveCmd, id: DeliveryId | undefined) => Promise<number>;
+type Handler = (
+  cmd: SaveCmd,
+  id: DeliveryId | undefined,
+) => Promise<number | "rejected">;
 type Live = {
   request(requestId: string, text: string): Promise<void>;
   getState(): NotebookState;
@@ -45,14 +48,18 @@ type Live = {
 type Open = (store: Store, handle: Handler) => Promise<Live>;
 
 const requested = (requestId: string, text: string) =>
-  ({ _tag: "save_requested", requestId, text }) as const;
+  ({ _tag: "user_requested_save", requestId, text }) as const;
 
 const openPromise: Open = async (store, handle) => {
   const rt = await runPromise(notebook, {
     store,
     interpret: {
-      save: async (cmd, ctx) =>
-        ctx.ok({ note: await handle(cmd, deliveryIdOf(ctx)) }),
+      save: async (cmd, ctx) => {
+        const note = await handle(cmd, deliveryIdOf(ctx));
+        return note === "rejected"
+          ? ctx.err({ _tag: "rejected" })
+          : ctx.ok({ note });
+      },
     },
   }).ready;
   return {
@@ -70,7 +77,11 @@ const openEffect: Open = async (store, handle) => {
       interpret: {
         save: (cmd, ctx) =>
           Effect.promise(() => handle(cmd, deliveryIdOf(ctx))).pipe(
-            Effect.map((note) => ({ note })),
+            Effect.flatMap((note) =>
+              note === "rejected"
+                ? Effect.fail({ _tag: "rejected" as const })
+                : Effect.succeed({ note }),
+            ),
           ),
       },
     }).pipe(Scope.provide(scope)),
@@ -156,7 +167,7 @@ async function readLog(journal: Journal) {
       record._tag === "message" &&
       !records.some((r) => r._tag === "applied" && r.sourceId === record.id)
         ? [
-            record.msg._tag === "save_requested"
+            record.msg._tag === "user_requested_save"
               ? `request ${record.msg.requestId}`
               : `answer ${record.msg.cmd.requestId}`,
           ]
@@ -549,6 +560,69 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
   });
 });
 
+describe.each(engines)("$engine, an answer without a note", ({ open }) => {
+  it.each([
+    {
+      reply: "unreadable, after the write",
+      status: "needs_reconciling",
+      notes: [["milk-1", 7]],
+      answer: (remote: ReturnType<typeof receiver>, id: string) =>
+        String(remote.save(id)) as unknown as number, // "7", not 7
+    },
+    {
+      reply: "a definite rejection",
+      status: "rejected",
+      notes: [],
+      answer: () => "rejected" as const,
+    },
+  ])("reads as $status across a reopen when the reply is $reply", async ({
+    status,
+    notes,
+    answer,
+  }) => {
+    const { journal: live, batches } = recordingJournal();
+    const remote = receiver();
+    let liveCalls = 0;
+    const first = await open(notebookStore(live), async (cmd) => {
+      liveCalls += 1;
+      return answer(remote, cmd.requestId);
+    });
+    await first.request("milk-1", "milk");
+    await vi.waitFor(async () =>
+      expect(await readLog(live)).toMatchObject({
+        pending: [],
+        confirmed: [1],
+      }),
+    );
+    const requests = { "request:milk-1": { status, text: "milk" } };
+    expect(first.getState()).toEqual({ requests });
+    await first.stop();
+
+    const woken = await wake(
+      open,
+      await cutWhere(batches, (log) => log.confirmed.length === 0),
+      remote,
+      100,
+    );
+    expect(woken.live.getState()).toEqual({ requests });
+    await woken.live.request("milk-1", "milk");
+    expect(woken.live.getState()).toEqual({ requests });
+    expect(await woken.settle()).toEqual({
+      calls: [],
+      notes,
+      applied: [],
+      confirmed: [1],
+      surviving: [],
+    });
+    expect(liveCalls).toBe(1);
+
+    if (status !== "needs_reconciling") return;
+    expect(remote.save("milk-1")).toBe(7); // The same key finds the write.
+    expect(remote.notes.size).toBe(1);
+    expect(remote.save("milk-2")).toBe(8); // A fresh id writes a second note.
+  });
+});
+
 it.each([
   "milk-1",
   // Names every plain object already answers to.
@@ -558,7 +632,9 @@ it.each([
 ])("examples/save-note.ts saves %s once across a reopen, as the page shows", async (id) => {
   const journal = memoryJournal();
   const remote = receiver();
-  const saveOnce = vi.fn(async (requestId: string) => remote.save(requestId));
+  const saveOnce = vi.fn(async (requestId: string, _text: string) =>
+    remote.save(requestId),
+  );
   const first = await openNotebook(journal, saveOnce);
   await first.dispatch(requested(id, "milk"));
   await first.stop();
@@ -567,10 +643,11 @@ it.each([
   await again.dispatch(requested(id, "milk"));
   await again.dispatch(requested("milk-2", "milk"));
   await again.stop();
-  expect(saveOnce.mock.calls).toEqual([
+  const calls = [
     [id, "milk"],
     ["milk-2", "milk"],
-  ]);
+  ];
+  expect(saveOnce.mock.calls).toEqual(calls);
   const stored = [
     [`request:${id}`, saved(7)],
     ["request:milk-2", saved(8)],
@@ -578,12 +655,12 @@ it.each([
   expect(Object.entries(again.getState().requests)).toEqual(stored);
 
   // A checkpoint writes the State through its schema, and the next wake reads it back.
-  const checkpointing = await openPromise(
-    notebookStore(journal, 1),
-    async (cmd) => remote.save(cmd.requestId),
+  const checkpointing = await openPromise(notebookStore(journal, 1), (cmd) =>
+    saveOnce(cmd.requestId, cmd.text),
   );
   await checkpointing.request(id, "milk");
   await checkpointing.stop();
+  expect(saveOnce.mock.calls).toEqual(calls);
   expect(await checkpointed(journal)).toEqual({
     requests: Object.fromEntries(stored),
   });
@@ -591,5 +668,5 @@ it.each([
   await last.dispatch(requested(id, "milk"));
   await last.stop();
   expect(Object.entries(last.getState().requests)).toEqual(stored);
-  expect(saveOnce).toHaveBeenCalledTimes(2);
+  expect(saveOnce.mock.calls).toEqual(calls);
 });
