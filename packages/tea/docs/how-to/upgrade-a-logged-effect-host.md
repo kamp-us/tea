@@ -323,6 +323,11 @@ export const handOver = <In, Out, Err>(
   { runId, journal, outside, ...snapshot }: HostOptions,
 ) =>
   Effect.gen(function* () {
+    // Evidence is often read from a file, where no type holds.
+    if (evidence.complete !== true)
+      return yield* refuse(
+        "the evidence does not say it is complete, so a charge may be missing from it",
+      );
     const request: Request = {
       runId,
       program: program.name,
@@ -428,8 +433,11 @@ It checks before it writes, and stops when anything is left to guess:
 
 Then stop too. Keep the log and the copy as they are, and settle that run by hand
 with whoever runs the receiver. Do not start it again under a new run id: that
-sends new keys. `complete: true` is your word, and code cannot check it. If you
-cannot give it, stop.
+sends new keys.
+
+Evidence that does not say `complete: true` is refused before the log is read.
+That is all the code can do: it cannot tell a false `true` from a real one, and
+on a false one it charges again. If you cannot say it, stop.
 
 If it passes, each call with a record gets the recorded outcome and is not sent.
 A later call goes out under your new key. The log stays marked, so the host goes

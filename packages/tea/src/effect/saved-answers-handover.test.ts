@@ -15,20 +15,160 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Cause, Effect, Exit } from "effect";
+import { isDeepStrictEqual } from "node:util";
+import { Cause, Effect, Exit as End } from "effect";
 import { afterEach, describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   buy,
+  type Call,
+  canonical,
+  contracts,
+  type Exit,
+  type HostOptions,
   type Outside,
+  openLog,
   type Program,
+  type Request,
+  refuse,
+  replyOf,
   runProgram,
+  schemas,
+  type Tool,
 } from "../../examples/saved-answers-effect";
 import { fileJournal } from "../node";
-import {
-  type Evidence,
-  handOver,
-  type Recorded,
-} from "./saved-answers-handover.fixture";
+import { eventSourcedStore } from "../persistence";
+
+// The one-time recipe the page prints. It lives here, and not in a module of its
+// own, so that only the test program, which reads tea from source, imports the
+// example.
+// #region handover
+/** One action, as the receiver's own records tell it. */
+export interface Recorded {
+  readonly tool: Tool;
+  readonly input: unknown;
+  readonly exit: Exit;
+}
+
+/** What the receiver says about one run. Never fill it from today's program. */
+export interface Evidence {
+  /** Every action that may be this run's, whatever key it came under, or none. */
+  readonly records: readonly Recorded[];
+  /** The old host is stopped, nothing it sent is on its way, no record is left out. */
+  readonly complete: true;
+}
+
+type Fields = Record<string, unknown>;
+
+/** Finish one 0.40.1 run on what the receiver already did for it. */
+export const handOver = <In, Out, Err>(
+  program: Program<In, Out, Err>,
+  input: In,
+  evidence: Evidence,
+  { runId, journal, outside, ...snapshot }: HostOptions,
+) =>
+  Effect.gen(function* () {
+    // Evidence is often read from a file, where no type holds.
+    if (evidence.complete !== true)
+      return yield* refuse(
+        "the evidence does not say it is complete, so a charge may be missing from it",
+      );
+    const request: Request = {
+      runId,
+      program: program.name,
+      input: canonical(program.input, input),
+      // Not the host's own form, so the host goes on refusing this log.
+      keys: "handed over",
+    };
+
+    // 1. Run the program on the records alone. It stops at the first call they
+    // do not answer with exactly one record.
+    const left = evidence.records.map(({ tool, input, exit }) => ({
+      tool,
+      input,
+      exit,
+    }));
+    const used: Recorded[] = [];
+    const replay: Call = (tool, raw) =>
+      Effect.suspend(() => {
+        const asked = canonical(contracts[tool].input, raw);
+        const fits = left.filter(
+          (r) => r.tool === tool && isDeepStrictEqual(r.input, asked),
+        );
+        const [record] = fits;
+        if (record === undefined || fits.length > 1) return Effect.interrupt;
+        left.splice(left.indexOf(record), 1);
+        used.push(record);
+        return replyOf(tool, record.exit);
+      });
+    const replayed = yield* Effect.exit(
+      program.steps(program.input.parse(input), replay),
+    );
+    if (End.hasDies(replayed)) return yield* replayed;
+    if (left.length > 0)
+      return yield* refuse(
+        `these records are not one for each call of "${program.name}": ${JSON.stringify(left)}`,
+      );
+
+    // 2. Read the old shape, and hold it against those records. A field the log
+    // has is kept as it is; a field it lacks comes from the evidence.
+    const answered = (a: Fields) => ({
+      input: used[Number(a.part) - 1]?.input ?? null,
+      ...a,
+    });
+    const asked = (held: unknown) => ({
+      ...request,
+      ...(held as Partial<Request>),
+      keys: request.keys,
+    });
+    const store = eventSourcedStore(journal, {
+      ...schemas,
+      ...snapshot,
+      state: z.preprocess((raw) => {
+        const s = raw as Fields & { answers?: Fields[] };
+        if (s._tag === "idle") return s;
+        const answers = s.answers?.map(answered);
+        return { ...s, request: asked(s.request), answers };
+      }, schemas.state),
+      message: z.preprocess((raw) => {
+        const m = raw as Fields;
+        if (m._tag === "answered") return answered(m);
+        // This writer kept the program and input beside `_tag`.
+        return m._tag === "start"
+          ? { ...m, request: asked(m.request ?? m) }
+          : m;
+      }, schemas.message),
+    });
+    const log = yield* Effect.promise(() => store.readLog());
+    const msgs = log.records.flatMap(({ record }) =>
+      record._tag === "message" ? [record.msg] : [],
+    );
+    const starts = msgs.filter((m) => m._tag === "start");
+    if (starts.length !== 1 || !isDeepStrictEqual(starts[0]?.request, request))
+      return yield* refuse(`the log does not hold one start of "${runId}"`);
+    const saved = msgs.filter((m) => m._tag === "answered");
+    for (const [i, { _tag, part, ...answer }] of saved.entries())
+      if (part !== i + 1 || !isDeepStrictEqual(answer, used[i]))
+        return yield* refuse(
+          `the log and the receiver differ on part ${part}: ${JSON.stringify(answer)}, ${JSON.stringify(used[i])}`,
+        );
+
+    // 3. Nothing is written until here. A call with a record gets that reply and
+    // is not sent. The rest go out under the new keys.
+    const known = new Map(used.map((r, i) => [`${runId}/1/${i + 1}`, r]));
+    const send =
+      <T extends Tool>(tool: T) =>
+      (input: Parameters<Outside[T]>[0], key: string) => {
+        const record = known.get(key);
+        return record ? replyOf(tool, record.exit) : outside[tool](input, key);
+      };
+    const { result } = yield* openLog(program, request, store, {
+      reserve: send("reserve"),
+      charge: send("charge"),
+    });
+    return yield* result;
+  }).pipe(Effect.scoped);
+// #endregion handover
 
 const written = fileURLToPath(
   new URL("./fixtures/written-by-0.40.1/", import.meta.url),
@@ -55,7 +195,7 @@ const cases = names.flatMap((name) =>
 );
 
 const asked = { sku: "tea", cents: 900 };
-const paid = Exit.succeed({ hold: "tea#1", receipt: "r1:900" });
+const paid = End.succeed({ hold: "tea#1", receipt: "r1:900" });
 
 const copies: string[] = [];
 afterEach(() => {
@@ -108,8 +248,8 @@ function opened(name: string) {
 
 const exitOf = <A, E>(effect: Effect.Effect<A, E>) =>
   Effect.runPromise(Effect.exit(effect));
-const said = <A, E>(exit: Exit.Exit<A, E>) =>
-  Exit.isFailure(exit) ? String(Cause.squash(exit.cause)) : "no failure";
+const said = <A, E>(exit: End.Exit<A, E>) =>
+  End.isFailure(exit) ? String(Cause.squash(exit.cause)) : "no failure";
 const all = (records: readonly Recorded[]): Evidence => ({
   records,
   complete: true,
@@ -176,7 +316,7 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
         : r,
     );
     expect(await exitOf(handOver(buy, asked, all(declined), options))).toEqual(
-      Exit.fail({ _tag: "declined" }),
+      End.fail({ _tag: "declined" }),
     );
     expect(sent).toEqual([]);
   });
@@ -216,6 +356,40 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
       expect(bytes(), what).toEqual(before);
     }
     expect(sent).toEqual([]);
+  });
+
+  it.each([
+    { says: "false", complete: { complete: false } },
+    { says: "nothing", complete: {} },
+    { says: '"true"', complete: { complete: "true" } },
+  ])("stops on evidence whose `complete` says $says, before it does anything", async ({
+    complete,
+  }) => {
+    const { options, records, sent, bytes, charges } = open();
+    const before = bytes();
+    let read = 0;
+    const journal = {
+      ...options.journal,
+      read: ((stream, from) => {
+        read += 1;
+        return options.journal.read(stream, from);
+      }) as typeof options.journal.read,
+    };
+    const [reserve] = records;
+    for (const held of [[reserve], records]) {
+      // As it comes from a file: parsed, and never checked against the type.
+      const evidence = JSON.parse(
+        JSON.stringify({ ...complete, records: held }),
+      );
+      const refused = await exitOf(
+        handOver(buy, asked, evidence, { ...options, journal }),
+      );
+      expect(said(refused)).toContain("does not say it is complete");
+    }
+    expect(read).toBe(0);
+    expect(sent).toEqual([]);
+    expect(charges()).toBe(1);
+    expect(bytes()).toEqual(before);
   });
 
   it("stops when two records fit one call, and writes nothing", async () => {
@@ -274,7 +448,7 @@ describe.each(cases)("a 0.40.1 log, $name, over $over", ({
     const killed = await exitOf(
       handOver(buy, asked, all(records), { ...options, journal }),
     );
-    expect(Exit.isFailure(killed)).toBe(true);
+    expect(End.isFailure(killed)).toBe(true);
     // Its checkpoints carry the mark, so a new-shape State opens no door.
     expect(said(await exitOf(runProgram(buy, asked, options)))).toContain(
       "refused",

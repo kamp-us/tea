@@ -764,7 +764,7 @@ describe("the copy a reader makes", { timeout: 60_000 }, () => {
     const path = join(PKG_ROOT, "docs/how-to/upgrade-a-logged-effect-host.md");
     await expectPageMirrors(path, [
       await regionMirror(
-        join(PKG_ROOT, "src/effect/saved-answers-handover.fixture.ts"),
+        join(PKG_ROOT, "src/effect/saved-answers-handover.test.ts"),
         "handover",
         "within",
       ),
