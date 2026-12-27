@@ -11,13 +11,16 @@ tags: [tea, persistence, agent, recovery]
 **What this decides:** On a store that keeps a log, every `interpret` cell says what a restart
 may do with a Cmd whose reply never came back: `repeat`, `receipt`, `query` or `hold`. The
 declaration rides on the cell itself, put there by `recover(handler, choice)`. A run with a cell
-that declares nothing is refused before anything is loaded or sent. This amends three
+that declares nothing is refused before anything is loaded or sent. This amends four
 decisions. [0038](./0038-engine-owned-durable-log.md), in two points: an owed delivery is no longer
 always handed to its handler again, and a receiver's answer the message schema refuses, before anything
 is written, no longer ends the activation. [0040](./0040-running-agents-resume-on-wake.md): no resume path of
 tea's dispatches `agent_boot` over a log that still owes work.
 [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md): a restored Cmd goes to its
-handler on a wake only as declared. A run on any other store is unchanged.
+handler on a wake only as declared.
+[0046](./0046-a-log-store-wakes-from-its-latest-checkpoint-and-holds-only-the-tail.md), in decision 3
+alone: the live store may keep the answers of work still owed past a checkpoint
+([below](#what-the-live-store-keeps)). A run on any other store is unchanged.
 
 ## Context
 
@@ -77,6 +80,23 @@ it names a place on this run's log, and the receiver has never heard of it.
   ([0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md#amendments)). A router used
   without an agent is not asked.
 - **No format change.** The declaration is code. The log's records are as they were.
+
+## What the live store keeps
+
+Decision 3 of [0046](./0046-a-log-store-wakes-from-its-latest-checkpoint-and-holds-only-the-tail.md) trims
+everything below an acknowledged checkpoint except the admissions its anchor carried and the settled-ID
+window. That still holds for the store's rows, indexes and stored forms. Beside them the live store may now keep:
+
+- **Answers of work still owed.** The progress and answer messages of a delivery it follows stay in memory
+  across checkpoints. It follows a delivery issued since the last checkpoint and still owed at the next one, and
+  one whose answers it looked for behind a checkpoint.
+- **Links between checkpoints.** For each checkpoint a lookup passed: its position, the one before it, the last
+  delivery issued by then and where answers to work still owed were settled. Later lookups share them.
+
+Cleanup happens when a checkpoint is acknowledged, not when a delivery is confirmed. It drops the answers of
+work no longer owed, and all the links if no delivery is followed then. The checkpoint cadence sets no limit on
+this data. It is not written to the log, and a wake starts without it. The rest of 0046 stands: what a
+checkpoint holds, the tail a wake replays and the full read that each `readLog()` makes.
 
 ## What was refused
 

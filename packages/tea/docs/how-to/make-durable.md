@@ -294,10 +294,14 @@ the count does not. Set `snapshotEveryBytes` to `Number.MAX_SAFE_INTEGER` to tur
 Every frame says where
 the newest checkpoint is, so a wake reads the newest record, then the checkpoint and the
 records after it, and runs the messages applied since the checkpoint through `update`,
-with no Cmd and no Sub. While a run goes on, the store holds only those records plus
-pending admissions. `readLog()` reads the whole journal on every call, O(history). A
-log whose frames name no usable checkpoint is read whole; its next checkpoint bounds
-every wake after it.
+with no Cmd and no Sub. While a run goes on, the store holds those records plus pending
+admissions. It can also hold two things from before the newest checkpoint: progress and
+answers saved for work still owed, and, once it has looked for such an answer, short notes
+on the checkpoints it passed. `snapshotEvery` and `snapshotEveryBytes` do not limit this
+extra data. When a checkpoint is written, the store drops the answers of work no longer
+owed, and drops the notes if it then follows no owed work. Separately, `readLog()` reads
+the whole journal on every call, O(history). A log whose frames name no usable
+checkpoint is read whole; its next checkpoint bounds every wake after it.
 
 A step also writes each Cmd it owes, so a Cmd that carries what the State already holds
 writes it again on every step
