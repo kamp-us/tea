@@ -34,27 +34,35 @@ const TSC = [
 // A how-to page is held to what its program does, not to all it prints, so a
 // page can gain a log line (ADR 0007). These run after the page's own steps. A
 // reference example is held to its `// Prints:` lines exactly.
-const PAGE_CHECKS = {
+export const PAGE_CHECKS = {
   "docs/how-to/turn-a-lifecycle-into-a-machine.md": `
 check.deepEqual(decided._tag === "Err" && decided.error.acceptedTypes, []);`,
   // Its commands run in processes of their own, in verifyRestart below.
   "docs/how-to/restart-a-node-run.md": `
 check.equal(existsSync(dir), false, "the program acted with no command");`,
   "docs/how-to/find-a-lost-draft.md": `
-check.equal(whole.finalState._tag, "closed");
-check.deepEqual(editor.actual, { ...whole.steps?.[0]?.state, decision: "keep_draft" });
-check.equal(viewer.matches, true);`,
+const lost = /editing\\.removed_remotely lost "Dear all"/;
+check.match(firstLoss(recorded, whole), lost);
+check.match(firstLoss(recorded, windowed), lost);
+check.doesNotMatch(firstLoss(recorded, guessed), lost);
+check.equal(draftOf(editor.actual), "Dear all");
+check.equal(viewer.actual._tag, "closed");`,
   "docs/how-to/preview-an-edit.md": `
+check.deepEqual(acceptedTypes(doc, opened), acceptsOf(doc, "viewing"));
 check.equal(decide(opened, edit).allowed, true);
+check.equal(current._tag, "closed");
 check.equal(decide(current, edit).allowed, false);
-check.deepEqual(again.state, kept);`,
+check.match(outcomeOf(kept, edit), /^refused/);
+check.match(outcomeOf(kept, removal), /^unchanged/);
+check.match(outcomeOf(kept, stale), /^dropped/);
+check.equal(again.state._tag === "editing" && again.state.draft, "Dear all");`,
   "docs/how-to/ignore-a-late-answer.md": `
 check.deepEqual([broken, fixed, manual].map((s) => s.results[0]), ["result 1", "result 3", "result 3"]);
 check.equal(matchesIdentity(definedSearch.identity, latestState, oldReply), false);
 check.equal(matchesIdentity(definedSearch.identity, latestState, newReply), true);`,
 };
-const CHECKED = "every page check passed";
-const withCheck = (code, check) =>
+export const CHECKED = "every page check passed";
+export const withCheck = (code, check) =>
   `import check from "node:assert/strict";\n${code}\n${check}\nconsole.log("${CHECKED}");\n`;
 
 // make-durable.md, steps 1 to 4, is the restart a reader can follow in Node.
@@ -159,14 +167,15 @@ function verifyRestart(project, page, { exec, tsc, write, env }) {
   assertExperimental(project, "restart.ts", program, "fileJournal");
 }
 
-/** What a page says its program prints: its `text` blocks, compiler errors aside. */
-export const printedOn = (page) =>
-  [...page.matchAll(/^```text\n([\s\S]*?)^```/gm)]
-    .map((block) => block[1])
-    .filter((text) => !/ error TS\d+: /.test(text))
-    .join("");
+/** The outcomes a page shows, compiler errors aside, that `stdout` lacks. It may hold more. */
+export function unprinted(page, stdout) {
+  const printed = new Set(stdout.split("\n"));
+  return [...page.matchAll(/^```text\n([\s\S]*?)^```/gm)]
+    .flatMap((block) => block[1].trimEnd().split("\n"))
+    .filter((line) => !/ error TS\d+: /.test(line) && !printed.has(line));
+}
 
-/** Follow the two guides about one shared document: their own commands and output. */
+/** Follow the two shared-document guides' own commands (shape only, ADR 0007). */
 function verifySharedDocument(project, read, { env, tsc, write }) {
   const sh = (line) =>
     spawnSync("sh", ["-c", line], { cwd: project, encoding: "utf8", env });
@@ -183,10 +192,10 @@ function verifySharedDocument(project, read, { env, tsc, write }) {
     assert.ok(commands, `${name} shows no command that checks its program`);
     const ran = sh(`set -e\n${commands}`);
     assert.equal(ran.status, 0, ran.stdout + ran.stderr);
-    assert.equal(ran.stdout, printedOn(page), `${name} prints something else`);
+    assert.deepEqual(unprinted(page, ran.stdout), [], name);
   }
 
-  // The mistake the guide shows, the error it prints, and the editor's answers.
+  // The mistake the guide shows, its correction, and the editor's answers.
   const page = read("docs/how-to/preview-an-edit.md");
   const program = pageProgram(page, 4);
   const [, removed, added] = page.match(/^```diff\n-(.+)\n\+(.+)\n```/m);
@@ -194,7 +203,14 @@ function verifySharedDocument(project, read, { env, tsc, write }) {
   write("preview.ts", program.replace(removed, added));
   const refused = tsc("preview.ts");
   assert.notEqual(refused.status, 0);
-  assert.ok(page.includes(refused.stdout.trim()), refused.stdout);
+  for (const text of [refused.stdout, page])
+    assert.match(text, /error TS2345: .*call acceptsOf\(machine, stateType\)/);
+  write(
+    "preview.ts",
+    program.replace(removed, added.replace("acceptedTypes", "acceptsOf")),
+  );
+  const corrected = tsc("preview.ts");
+  assert.equal(corrected.status, 0, corrected.stdout);
   for (const [call, answers] of [
     ["acceptedTypes(doc", /state: Doc\)/],
     ["acceptsOf(doc", /stateType: string\)/],

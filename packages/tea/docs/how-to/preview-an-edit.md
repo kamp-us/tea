@@ -22,8 +22,9 @@ node --experimental-strip-types preview.ts
 
 ## 1. Keep every decision in one table
 
-This is the document from [Find a lost draft](./find-a-lost-draft.md),
-with its corrected `editing` row:
+This builds on the corrected `editing` decision in
+[Find a lost draft](./find-a-lost-draft.md). It adds an `identity`, and a branch for a
+repeated removal so that step 4 can show an unchanged result:
 
 ```ts
 import { defineMachine, type Transitions } from "@kampus/tea";
