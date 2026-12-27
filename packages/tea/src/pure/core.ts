@@ -492,8 +492,8 @@ export interface CmdDef<
  *
  * Both are pure. `restore` must be the inverse of `keep` over the State the Cmd
  * was issued from: `restore(keep(cmd), state)` equals `cmd` there. A log written
- * before the def had this hook holds whole Cmds, and `restore` hands them back
- * as they are.
+ * before the def had this hook holds whole Cmds, and `restore` is given them as
+ * they were written.
  *
  * @experimental A durable log (`eventSourcedStore`) is the only reader of it.
  */
@@ -505,10 +505,12 @@ export interface LoggedCmd<C> {
   readonly keep: (cmd: C) => C;
   /**
    * The Cmd to run, from the one the log kept and the State the run holds when
-   * it hands the Cmd out: right after the step that issued it, or on a wake.
-   * Returns `null` when that State no longer asks for the Cmd, and the engine
-   * then confirms the delivery without running it. A Cmd that was written whole
-   * comes back as it is.
+   * it hands the Cmd out: right after the step that issued it, on a wake, or on a
+   * repeat of an input whose Cmd a refused read kept from starting.
+   * Returns `null` when that State no longer asks for the Cmd, and a wake or such a
+   * repeat then confirms the delivery without running it. That holds for a Cmd that was
+   * written whole too: it comes back as it is only while the State asks for it,
+   * where the def can tell.
    */
   readonly restore: (kept: C, state: unknown) => C | null;
 }
@@ -2047,8 +2049,14 @@ export interface Identity<S, M> {
   readonly ofMsg: (msg: M) => unknown;
 }
 
-/** An answer that requires an identity but carries none. */
-export const missingAnswerIdentity = Symbol("tea.missingAnswerIdentity");
+/**
+ * An answer that requires an identity but carries none. `Symbol.for`, never `Symbol`: an agent
+ * built by one installed copy of tea answers with it, and another copy's engine or log reader
+ * must know it.
+ */
+export const missingAnswerIdentity = Symbol.for(
+  "~kampus/tea/missingAnswerIdentity",
+);
 
 function identityDrop<S, M>(
   identity: Identity<S, M> | undefined,
