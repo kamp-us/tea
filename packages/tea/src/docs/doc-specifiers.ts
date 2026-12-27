@@ -21,9 +21,10 @@ const GENERATED_DIR = join(DOCS_DIR, "reference");
 
 /**
  * Every `@kampus/tea` specifier a markdown source names, bare package included
- * (as `.`, the export map's own spelling for the root entry).
+ * (as `.`, the export map's own spelling for the root entry). A path under
+ * `node_modules/` names a file on disk, not an import, so it is not one.
  */
-const SPECIFIER = /@kampus\/tea(\/[A-Za-z0-9._/-]+)?/g;
+const SPECIFIER = /(?<!node_modules\/)@kampus\/tea(\/[A-Za-z0-9._/-]+)?/g;
 
 /** One prose line naming a specifier the export map does not carry. */
 export interface SpecifierHit {

@@ -611,9 +611,18 @@ export interface DefinedAgent<T extends AnyToolDef, D = never> {
    * failed run rejects with `DriveFailedError` carrying the failed Model.
    *
    * With a `store`, the same call is also the resume: a Model the Store hands
-   * back mid-run is booted (`agent_boot`) at its one outstanding effect —
-   * same `runId`, no tool re-run — and one already `done` resolves as it is.
-   * A fresh start needs an empty Store.
+   * back mid-run is booted (`agent_boot`) at its one outstanding effect, with
+   * the same `runId`, and one already `done` resolves as it is. A tool whose
+   * answer was saved is not run again; one lost before that is. A resumed run
+   * keeps the request it was started with, not `input`. A fresh start needs an
+   * empty Store: give each distinct run its own.
+   *
+   * None of that is certain for a log 0.44 or older wrote. A wake can read
+   * `input`, answer another request, or repeat a call and drop its answer, and
+   * mostly nothing refuses it. Check such a log first, against your own record of
+   * the request (see "Make a machine durable"). If the run rejects with
+   * `StoreRefusedError` for a call with no id, reconcile that call before you try
+   * again, in a new run too.
    *
    * It resolves with {@link DefinedAgentResolvedState} — the Model whose `run`
    * slice is narrowed to the ENDED phases, so `(await agent.run(i)).run.runId`

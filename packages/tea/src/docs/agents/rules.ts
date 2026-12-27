@@ -70,12 +70,11 @@ export const rules: readonly Rule[] = [
       "awaiting the whole job; durably hand off, return owed(), then dispatch(msg, { answerTo }) on a later call (logged store required)",
   },
   {
-    when: "List what is still waiting for an answer",
-    use: "logLedger",
+    when: "List work still owed",
+    use: "logOwed",
     from: "@kampus/tea",
-    page: "docs/how-to/make-durable.md#6-hand-long-work-to-an-external-owner",
-    instead:
-      "a second pending-work list; read logLedger(await store.readLog()).surviving()",
+    page: "docs/how-to/make-durable.md#list-what-a-run-still-owes",
+    instead: "a full ledger read; call logOwed(store)",
   },
   {
     when: "Read a stored run's current State without waking it",

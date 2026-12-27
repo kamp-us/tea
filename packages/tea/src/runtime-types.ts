@@ -137,7 +137,7 @@ export function __resetPortRegistry(): void {
  * throw-isolated so one bad consumer never strands its siblings, and the
  * isolated throw routes to the `OnError` sink rather than a bare `console.error`.
  *
- * - `"follow-up"` — a Msg sent with `tell`, by a Sub, or by a Cmd rejected with
+ * - `"follow-up"` — a Msg sent with `send`, by a Sub, or by a Cmd rejected with
  *   no caller to receive the rejection. A reducer's thrown object is already
  *   reported under `"reduce"`, and a Sub runner's throw as it starts under
  *   `"sub"`; neither is reported again here. Primitive throws
@@ -495,7 +495,7 @@ export class DisposeTimeoutNotice extends RuntimeDiscardNotice {
  *
  * `droppedMsgs` is how a host learns what it lost. It counts the Msgs queued
  * behind the stuck work when `stop()` gave up, per Msg type: Msgs handed to
- * `dispatch` or `tell`, and those a handler or a Sub sent. It carries types and
+ * `dispatch` or `send`, and those a handler or a Sub sent. It carries types and
  * counts only, never a payload, so a sink can log it. It is read once and does
  * not change. A Msg it counts is not reported again: if the handler returns
  * late, a `dispatch` caller's promise rejects with a `DispatchDiscardedError`,
@@ -683,7 +683,9 @@ export function refuse(reason: string): Refusal {
  * unchanged.
  *
  * A host that wants a "couldn't restore" view catches it and starts its own run
- * with no store; tea has no placeholder mode.
+ * with no store; tea has no placeholder mode. Do not do the refused run's work
+ * again that way: when `reason` names a call logged without an id, the call may
+ * have been answered, so reconcile it before a new attempt.
  */
 export class StoreRefusedError extends Error {
   override readonly name = "StoreRefusedError";
@@ -828,7 +830,17 @@ export interface LogRead<S, M, C> {
 /** The canonical admission and whether it was newly appended. */
 export interface LogAppend<M> {
   readonly version: number;
+  /**
+   * `false` when the log already had this message, so nothing was written. The engine then
+   * tells from `entry.seq` alone whether it still has to apply the message.
+   */
   readonly appended: boolean;
+  /**
+   * The admission as the log holds it. For a message the log keeps, pending or applied,
+   * `seq` is the exact position of its first admission, the one `readLog()` gives it. It is
+   * `0` only for a repeat whose message is settled and dropped from the store, never for a
+   * pending one: the engine takes `0` as settled, and this run would not apply the message.
+   */
   readonly entry: PersistedLogRecord<LogMessage<M>>;
 }
 /** An atomic birth or source transition request. */

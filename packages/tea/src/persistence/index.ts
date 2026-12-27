@@ -21,7 +21,10 @@
  * which may break in a minor provided the changelog for that minor says so.
  */
 
-export { eventSourcedStore } from "../internal/persistence/log-store";
+export {
+  eventSourcedStore,
+  type LogGuard,
+} from "../internal/persistence/log-store";
 export * from "../internal/persistence/recorder";
 export {
   type RowPort,

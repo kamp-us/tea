@@ -3,7 +3,7 @@
  *
  * Supervision reports the throw under `"reduce"` and rethrows it, so the step
  * rejects. A Msg with a caller hands that rejection to the caller. A Msg with
- * none (a `tell`, or a Msg a Cmd sends back) used to hand it to the sink a
+ * none (a `send`, or a Msg a Cmd sends back) used to hand it to the sink a
  * second time, under `"follow-up"`.
  */
 
@@ -15,7 +15,9 @@ import {
   type RuntimeErrorPhase,
   type Sub,
 } from "./index";
-import { run, tell } from "./promise";
+import type { Postable } from "./internal/engine/loop";
+import { tellRun } from "./internal/engine/tell";
+import { run } from "./promise";
 
 type State = { readonly n: number };
 type Msg =
@@ -58,9 +60,9 @@ const open = async () => {
 };
 
 describe("a reducer throw reaches the sink once", () => {
-  it("through `tell`", async () => {
+  it("through `send`", async () => {
     const { runtime, phases } = await open();
-    expect(tell(machine, runtime, { _tag: "boom" })).toBe("queued");
+    expect(runtime.send({ _tag: "boom" })).toBe("queued");
     await runtime.idle();
     expect(phases).toEqual(["reduce"]);
   });
@@ -82,8 +84,8 @@ describe("a reducer throw reaches the sink once", () => {
 
   it("and the run folds on after it", async () => {
     const { runtime } = await open();
-    tell(machine, runtime, { _tag: "boom" });
-    tell(machine, runtime, { _tag: "inc" });
+    runtime.send({ _tag: "boom" });
+    runtime.send({ _tag: "inc" });
     await runtime.idle();
     expect(runtime.getState()).toEqual({ n: 1 });
   });
@@ -93,7 +95,7 @@ describe("failed boot refusals stay visible", () => {
   it.each([
     false,
     true,
-  ])("reports each later tell when boot's error was already reported: %s", async (alreadyReported) => {
+  ])("reports each later post when boot's error was already reported: %s", async (alreadyReported) => {
     const failure = new Error("boot handler failed");
     const reports: {
       readonly error: unknown;
@@ -113,6 +115,7 @@ describe("failed boot refusals stay visible", () => {
       onError: (error, context) =>
         reports.push({ error, phase: context.phase }),
     });
+    const line = booting as unknown as Postable<{ n: number }, Msg>;
     if (alreadyReported) {
       booting.onBoot(() => {
         throw failure;
@@ -124,8 +127,9 @@ describe("failed boot refusals stay visible", () => {
     expect(reports).toEqual(expected);
 
     for (const _ of ["first", "second", "third"]) {
-      // @ts-expect-error failed boot exposes no ready handle; exercise a caller bypassing the type.
-      expect(tell(bootMachine, booting, { _tag: "inc" })).toBe("queued");
+      // A failed boot gives no ready run, so there is no `send`: post to the
+      // line itself, as a Sub can.
+      expect(tellRun(bootMachine, line, { _tag: "inc" })).toBe("queued");
       await expect(booting.dispatch({ _tag: "inc" })).rejects.toBe(failure);
       expected.push({ error: failure, phase: "follow-up" });
       expect(reports).toEqual(expected);
@@ -135,7 +139,7 @@ describe("failed boot refusals stay visible", () => {
 });
 
 describe("known limit: primitive reducer throws are reported twice", () => {
-  it.each(["tell", "Cmd reply"] as const)("through %s", async (source) => {
+  it.each(["send", "Cmd reply"] as const)("through %s", async (source) => {
     const primitiveMachine = defineMachine({
       ...machine,
       update: {
@@ -157,8 +161,8 @@ describe("known limit: primitive reducer throws are reported twice", () => {
         reports.push({ error, phase: context.phase }),
     }).ready;
 
-    if (source === "tell") {
-      expect(tell(primitiveMachine, runtime, { _tag: "boom" })).toBe("queued");
+    if (source === "send") {
+      expect(runtime.send({ _tag: "boom" })).toBe("queued");
     } else {
       await runtime.dispatch({ _tag: "kick" });
     }
@@ -190,7 +194,7 @@ const watcher = defineMachine({
 describe("a Sub that throws as it starts reaches the sink once", () => {
   // The step that started it rejects with the same throw (`reconcileSubs`), as
   // a reducer throw does, so a Msg with no caller must not report it again.
-  it("through `tell`", async () => {
+  it("through `send`", async () => {
     const thrown = new Error("sub failed");
     const reports: { error: unknown; phase: RuntimeErrorPhase }[] = [];
     const runtime = await run(watcher, {
@@ -203,7 +207,7 @@ describe("a Sub that throws as it starts reaches the sink once", () => {
       onError: (error, { phase }) => reports.push({ error, phase }),
     }).ready;
 
-    expect(tell(watcher, runtime, { _tag: "watch" })).toBe("queued");
+    expect(runtime.send({ _tag: "watch" })).toBe("queued");
     await runtime.done().catch(() => {});
     expect(reports).toEqual([{ error: thrown, phase: "sub" }]);
   });

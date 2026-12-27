@@ -13,6 +13,11 @@
  * stop if an exception is thrown from the journal. [...] it isn't valid to resume a behavior on a
  * journal failure as it is not known if the event was persisted." The journal decides; nothing
  * else may.
+ *
+ * A host's `guard` runs on the same path, so it goes through the same cells: one that only checks
+ * changes nothing, and one that runs its operation again after a failure recovers its own refused
+ * or lost append, and never adopts a head B moved. B may move it with A's own bytes: a wake that
+ * folds A's pending message commits exactly what A was about to.
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,8 +29,9 @@ import { doJournal } from "../../do/do-journal";
 import { defineMachine } from "../../index";
 import { memoryJournal } from "../../mem";
 import { fileJournal } from "../../node";
-import { eventSourcedStore } from "../../persistence";
+import { eventSourcedStore, type LogGuard } from "../../persistence";
 import { run } from "../../promise";
+import { StoreConflictError } from "../../runtime-types";
 import type { FencedJournal, Journal } from "../journal";
 import { durableView, messageId } from "./durable-log/format";
 import { projectLog } from "./durable-log/projection";
@@ -94,9 +100,22 @@ const points: Record<Point, { warm: number; skip: number }> = {
   "plain commit": { warm: EVERY, skip: 1 },
   "checkpoint commit": { warm: EVERY - 1, skip: 1 },
 };
+/** No guard, a guard that only passes its operation on, and one that retries a failed one once. */
+const guards = {
+  none: undefined,
+  "one call": (operation) => operation(),
+  retry: (operation) => operation().catch(operation),
+} satisfies Record<string, LogGuard | undefined>;
+type Guarding = keyof typeof guards;
 /** What of A's message survives: A applied it, or B recovered it from its admission. */
-function surviving(point: Point, outcome: Outcome, takeover: Takeover): number {
+function surviving(
+  point: Point,
+  outcome: Outcome,
+  takeover: Takeover,
+  guarding: Guarding,
+): number {
   if (takeover === "before") return 0;
+  if (takeover === "after" && guarding === "retry") return 1;
   if (point !== "admission") return 1;
   if (takeover === "during") return 0;
   return outcome === "refused" ? 0 : 1;
@@ -105,6 +124,7 @@ function surviving(point: Point, outcome: Outcome, takeover: Takeover): number {
 /** A fenced journal that records every append, and fails or races the next log append on demand. */
 function writer(inner: FencedJournal) {
   const appended: string[] = [];
+  const batches: (readonly string[])[] = [];
   let armed:
     | { outcome: Outcome; first: () => Promise<void>; skip: number }
     | undefined;
@@ -113,6 +133,7 @@ function writer(inner: FencedJournal) {
     fenced: true,
     async appendFenced(stream, records, expected) {
       appended.push(stream);
+      batches.push(records);
       const fault = stream === logKey ? armed : undefined;
       if (fault !== undefined && fault.skip > 0) {
         fault.skip -= 1;
@@ -143,6 +164,7 @@ function writer(inner: FencedJournal) {
   return {
     journal,
     appended,
+    batches,
     /** Fault the log append after `skip` others; `first` runs just before it (B's turn, in a race). */
     arm(
       outcome: Outcome,
@@ -163,9 +185,9 @@ const rejects = async (use: () => Promise<unknown>): Promise<boolean> => {
   }
 };
 
-const open = (w: { journal: FencedJournal }) =>
+const open = (w: { journal: FencedJournal }, guard?: LogGuard) =>
   run(machine(), {
-    store: eventSourcedStore(w.journal, { ...options, fenced: true }),
+    store: eventSourcedStore(w.journal, { ...options, fenced: true, guard }),
     onError: () => {},
   }).ready;
 
@@ -209,10 +231,14 @@ async function checkpointsRideTheirFrames(journal: Journal) {
   }
 }
 
-describe.each(["memory", "file", "do"] as const)(
-  "%s journal, fenced: writer-interleaving matrix",
+describe.each(
+  (["memory", "file", "do"] as const).flatMap((kind) =>
+    (Object.keys(guards) as Guarding[]).map((guarding) => ({ kind, guarding })),
+  ),
+)(
+  "$kind journal, fenced, guard $guarding: writer-interleaving matrix",
   { timeout: 120_000 },
-  (kind) => {
+  ({ kind, guarding }) => {
     describe.each(
       Object.keys(points) as Point[],
     )("A is cut short at its %s", (point) => {
@@ -229,13 +255,13 @@ describe.each(["memory", "file", "do"] as const)(
           const disk = storage(kind);
           const a = writer(disk.handle());
           const b = writer(disk.handle());
-          const live = await open(a);
+          const live = await open(a, guards[guarding]);
           for (let i = 0; i < points[point].warm; i++)
             await live.dispatch({ _tag: "tick", by: "a" });
           const warmed = live.getState().a;
           let rival: Awaited<ReturnType<typeof open>> | undefined;
           const takeOver = async () => {
-            rival = await open(b);
+            rival = await open(b, guards[guarding]);
             for (let i = 0; i < 3; i++)
               await rival.dispatch({ _tag: "tick", by: "b" });
           };
@@ -251,8 +277,11 @@ describe.each(["memory", "file", "do"] as const)(
           if (takeover === "after") await takeOver();
           if (rival === undefined) throw new Error("B never took over");
 
-          // A is refused: at the failing call, unless B had not advanced and the append held ...
-          expect(failed).toBe(!(outcome === "ok" && takeover === "after"));
+          // A is refused: at the failing call, unless B had not advanced and the append held,
+          // or A's own guard retried it ...
+          expect(failed).toBe(
+            takeover !== "after" || (outcome !== "ok" && guarding !== "retry"),
+          );
           // ... and at its next call, always: B advanced the log.
           expect(
             await rejects(() => live.dispatch({ _tag: "tick", by: "a" })),
@@ -261,7 +290,7 @@ describe.each(["memory", "file", "do"] as const)(
           await rival.dispatch({ _tag: "tick", by: "b" });
           const whole = await settled(disk.cold());
           expect(whole.state).toEqual({
-            a: warmed + surviving(point, outcome, takeover),
+            a: warmed + surviving(point, outcome, takeover, guarding),
             b: 4,
           });
           // The log is the only stream either writer appended to.
@@ -270,6 +299,59 @@ describe.each(["memory", "file", "do"] as const)(
           );
           await checkpointsRideTheirFrames(disk.cold());
         });
+
+        // Before A's admission there is nothing of A's for a wake to fold.
+        if (point !== "admission")
+          it("B only wakes during it, and commits A's pending message with the same bytes", async () => {
+            const disk = storage(kind);
+            const a = writer(disk.handle());
+            const b = writer(disk.handle());
+            let owner = "a";
+            // Same bytes and a lost reply look alike to the log, so only the lease tells them apart.
+            const leased: LogGuard = async (operation) => {
+              const attempt = () => {
+                if (owner !== "a") throw new Error("the lease moved");
+                return operation();
+              };
+              return attempt().catch(attempt);
+            };
+            const live = await open(
+              a,
+              guarding === "retry" && outcome === "lost_ack"
+                ? leased
+                : guards[guarding],
+            );
+            for (let i = 0; i < points[point].warm; i++)
+              await live.dispatch({ _tag: "tick", by: "a" });
+            const warmed = live.getState().a;
+            let rival: Awaited<ReturnType<typeof open>> | undefined;
+            a.arm(outcome, points[point].skip, async () => {
+              owner = "b";
+              rival = await open(b, guards[guarding]);
+            });
+            const error = await live.dispatch({ _tag: "tick", by: "a" }).then(
+              () => undefined,
+              (e) => e,
+            );
+            if (rival === undefined) throw new Error("B never woke");
+            expect(b.batches).toEqual([a.batches.at(-1)]);
+            expect(error).toBeDefined();
+            if (outcome === "ok")
+              expect(error.cause).toBeInstanceOf(StoreConflictError);
+
+            const attempts = a.batches.length;
+            expect(
+              await rejects(() => live.dispatch({ _tag: "tick", by: "a" })),
+            ).toBe(true);
+            expect(a.batches).toHaveLength(attempts);
+            for (let i = 0; i < 3; i++)
+              await rival.dispatch({ _tag: "tick", by: "b" });
+            expect((await settled(disk.cold())).state).toEqual({
+              a: warmed + 1,
+              b: 3,
+            });
+            await checkpointsRideTheirFrames(disk.cold());
+          });
       });
     });
   },

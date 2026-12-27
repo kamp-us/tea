@@ -8,6 +8,8 @@
   // Same mapping as `tsconfig.test.json`.
   "extends": "../tsconfig.json",
   "compilerOptions": {
+    // An example a reader runs with Node names its sibling as `./x.ts`.
+    "allowImportingTsExtensions": true,
     "paths": {
       "@kampus/tea": ["../src/index.ts"],
       "@kampus/tea/*": ["../src/*/index.ts", "../src/*"]
