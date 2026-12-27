@@ -258,12 +258,12 @@ describe("pages typecheck from their own text", { timeout: 120_000 }, () => {
   it.each([
     {
       loses: "`Exit`",
-      imports: "import { Effect, Scope }",
+      imports: "import { Deferred, Effect, Scope }",
       error: "Cannot find name 'Exit'",
     },
     {
       loses: "`Scope` as a value",
-      imports: "import { Effect, Exit, type Scope }",
+      imports: "import { Deferred, Effect, Exit, type Scope }",
       error: "'Scope' cannot be used as a value",
     },
   ])("fails run-many-machines.md when step 3's import loses $loses", async ({
@@ -272,7 +272,7 @@ describe("pages typecheck from their own text", { timeout: 120_000 }, () => {
   }) => {
     const page = pageOf("docs/how-to/run-many-machines.md");
     const markdown = await read(page);
-    const current = "import { Effect, Exit, Scope }";
+    const current = "import { Deferred, Effect, Exit, Scope }";
     expect(markdown).toContain(current);
 
     const diagnostics = diagnosticsOf(page, markdown.replace(current, imports));
