@@ -276,6 +276,38 @@ const askedIn = (log: Log) =>
   );
 
 /**
+ * The older log's own State to carry over, without the unsupported id. It only
+ * reads, and fails while a logged Msg was never applied, until its id is in
+ * `decided`: you have chosen what that Msg does to the State.
+ */
+const carriedFrom = (log: Log, decided: ReadonlySet<string> = new Set()) =>
+  Effect.gen(function* () {
+    const { records } = yield* historyOf(log);
+    const done = new Set(decided);
+    for (const { record } of records)
+      if (record._tag === "applied" || record._tag === "receipt")
+        done.add(record.sourceId);
+    const waiting = records.flatMap(({ record }) =>
+      record._tag === "message" && !done.has(record.id)
+        ? [{ id: record.id, msg: record.msg }]
+        : [],
+    );
+    if (waiting.length > 0)
+      return yield* Effect.fail({
+        _tag: "Unapplied",
+        waiting,
+        message: "decide what each of these messages does to the State",
+      } as const);
+    const held = yield* Effect.tryPromise({
+      try: () => logState(machine, log),
+      catch: unread,
+    });
+    const { imports, ...rest } = held ?? { title: "", imports: {} };
+    const kept = Object.entries(imports).filter(([id]) => id !== unsupportedId);
+    return { ...rest, imports: Object.fromEntries(kept) } satisfies State;
+  });
+
+/**
  * Start an empty log from the State you checked against the notebook, with the
  * unsupported id as `renamed`. Its own refusals write nothing. A `StoreFailed`
  * leaves open whether the log was created: inspect it before anything else.
@@ -521,6 +553,7 @@ try {
 export {
   activation,
   askedIn,
+  carriedFrom,
   type Command,
   drafts,
   edited,

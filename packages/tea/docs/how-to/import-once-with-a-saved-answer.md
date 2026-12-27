@@ -208,13 +208,21 @@ was never requested.
    it with `StateUnread`, whose `cause` is the original error: do not open that log.
 3. If the answer does not hold `__proto__`, open the log as usual. You are done. If it
    does, never open that log with the new host.
-4. Look up every id it lists in the notebook, and write down a State that holds each
-   one. Use `imported` with the notes the notebook made, or `rejected` only if the
-   notebook shows that it refused the request or never got it. Give `__proto__` a new id.
-5. Call `startFresh` with that State and an empty log, then open the fresh log as usual.
+4. Run `carriedFrom` on the same old log. It returns that log's own State, with its title
+   and its settled imports, and without `__proto__`. Keep every field as it is, and
+   change only `imports`.
+5. Look up `__proto__`, and each id that is `pending` or missing there, in the notebook.
+   Use `imported` with the notes the notebook made, or `rejected` only if the notebook
+   shows that it refused the request or never got it. Give `__proto__` a new id.
+6. Call `startFresh` with that State and an empty log, then open the fresh log as usual.
    Request a `rejected` import again there.
 
-**If you cannot tell how an import ended, stop at step 4.** Finding no notes does not
+**If `carriedFrom` fails with `Unapplied`,** the older host logged messages it never
+applied, such as a late title change. `waiting` lists each one with its `id`. Decide what
+each does, call `carriedFrom` again with those ids, and make your changes to the State it
+returns. It never applies or drops one for you.
+
+**If you cannot tell how an import ended, stop at step 5.** Finding no notes does not
 show that it was refused: the request may still be on its way. If the notebook holds the
 notes twice, leave both there until their owner says which ones the import stands for.
 
@@ -265,6 +273,38 @@ const askedIn = (log: Log) =>
         ),
     ),
   );
+
+/**
+ * The older log's own State to carry over, without the unsupported id. It only
+ * reads, and fails while a logged Msg was never applied, until its id is in
+ * `decided`: you have chosen what that Msg does to the State.
+ */
+const carriedFrom = (log: Log, decided: ReadonlySet<string> = new Set()) =>
+  Effect.gen(function* () {
+    const { records } = yield* historyOf(log);
+    const done = new Set(decided);
+    for (const { record } of records)
+      if (record._tag === "applied" || record._tag === "receipt")
+        done.add(record.sourceId);
+    const waiting = records.flatMap(({ record }) =>
+      record._tag === "message" && !done.has(record.id)
+        ? [{ id: record.id, msg: record.msg }]
+        : [],
+    );
+    if (waiting.length > 0)
+      return yield* Effect.fail({
+        _tag: "Unapplied",
+        waiting,
+        message: "decide what each of these messages does to the State",
+      } as const);
+    const held = yield* Effect.tryPromise({
+      try: () => logState(machine, log),
+      catch: unread,
+    });
+    const { imports, ...rest } = held ?? { title: "", imports: {} };
+    const kept = Object.entries(imports).filter(([id]) => id !== unsupportedId);
+    return { ...rest, imports: Object.fromEntries(kept) } satisfies State;
+  });
 
 /**
  * Start an empty log from the State you checked against the notebook, with the

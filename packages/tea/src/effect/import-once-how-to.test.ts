@@ -21,6 +21,7 @@ import {
   activation,
   askedIn,
   type Command,
+  carriedFrom,
   drafts,
   edited,
   idsOf,
@@ -440,6 +441,19 @@ const audit = (directory: string, journalOf = (file: Journal) => file) =>
     (file, every) => olderLog(journalOf(file), every),
   );
 
+/** The older log's own State, as an operator reads it before the move. */
+const carry = (directory: string, decided?: ReadonlySet<string>) =>
+  onLog(
+    directory,
+    (log) => Effect.runPromise(Effect.result(carriedFrom(log, decided))),
+    olderLog,
+  );
+type Held = Effect.Error<ReturnType<typeof carriedFrom>>;
+const waitingIn = (failure: Held) => {
+  if (failure._tag !== "Unapplied") throw failure;
+  return failure.waiting;
+};
+
 const start = async (
   directory: string,
   stub: Stub,
@@ -484,7 +498,11 @@ describe.each(
       on: notebookMachine(tag),
       logOf: olderLog,
     };
-    await opened(old, stub, [importRequest("other")], options);
+    const first: Msg[] = [
+      { _tag: "titled", title: "groceries" },
+      importRequest("other"),
+    ];
+    await opened(old, stub, first, options);
     expect(await audit(old)).toEqual(Result.succeed(new Set(["other"])));
     const asked = [importRequest(unsupportedId)];
     await opened(old, stub, asked, { ...options, loseAck: owing });
@@ -521,10 +539,22 @@ describe.each(
     // This stub counts its calls, so one call is proof it was never asked for
     // the second import. Finding no notes would not be.
     if (made.length === 0) expect(calls).toBe(1);
+    expect(other).toEqual(original);
+    const held = await carry(old);
+    // A lost acknowledgement leaves an answer the older host never applied.
+    const waiting = Result.isFailure(held) ? waitingIn(held.failure) : [];
+    if (!owing) expect(waiting).toEqual([]);
+    const carried = await carry(old, new Set(waiting.map(({ id }) => id)));
+    if (Result.isFailure(carried)) throw carried.failure;
+    const title = owing ? "groceries" : "later";
+    expect(carried.success).toEqual({
+      title,
+      imports: { other: { status: "imported", notes: original } },
+    });
     const settled: State = {
-      title: "moved",
+      ...carried.success,
       imports: {
-        other: { status: "imported", notes: other },
+        ...carried.success.imports,
         "import-1":
           made.length === 0
             ? { status: "rejected", source: "first" }
@@ -541,13 +571,44 @@ describe.each(
     await opened(fresh, stub, [importRequest("import-1")], every);
     const { state } = await opened(fresh, stub, [], every);
     expect([stub.calls, idsOf(stub)]).toEqual([2, "7,8,9,10"]);
-    expect(state.imports).toEqual({
-      other: { status: "imported", notes: original },
-      "import-1": {
-        status: "imported",
-        notes: original.map(({ id, text }) => ({ id: id + 2, text })),
+    expect(state).toEqual({
+      title,
+      imports: {
+        other: { status: "imported", notes: original },
+        "import-1": {
+          status: "imported",
+          notes: original.map(({ id, text }) => ({ id: id + 2, text })),
+        },
       },
     });
+    expect(bytes(old)).toEqual(was);
+  });
+
+  it("holds for an edit the older host logged and never applied", async () => {
+    const { stub, old } = await damaged();
+    const msg: Msg = { _tag: "titled", title: "weekly shop" };
+    const append = (log: Log) =>
+      log.appendMessage({ _tag: "message", id: "edit", at: Date.now(), msg });
+    await onLog(old, append, olderLog);
+    const [calls, was] = [stub.calls, bytes(old)];
+
+    const held = await carry(old);
+    if (!Result.isFailure(held)) throw new Error("it should hold");
+    const waiting = waitingIn(held.failure);
+    expect(waiting).toContainEqual({ id: "edit", msg });
+    // Every message has to be named, not only some of them.
+    const others = waiting.filter(({ id }) => id !== "edit");
+    const some = await carry(old, new Set(others.map(({ id }) => id)));
+    expect(some).toMatchObject({
+      failure: { _tag: "Unapplied", waiting: [{ id: "edit", msg }] },
+    });
+
+    // Named, it is the reader's to apply: the State is still without it.
+    const carried = await carry(old, new Set(waiting.map(({ id }) => id)));
+    expect(carried).toMatchObject({
+      success: { title: owing ? "groceries" : "later" },
+    });
+    expect(stub.calls).toBe(calls);
     expect(bytes(old)).toEqual(was);
   });
 });
