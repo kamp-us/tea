@@ -15,7 +15,7 @@ The words these pages use (Model, Msg, Cmd, Sub, Store and the rest) are each de
 ## Find the import for a task
 
 The tier is the symbol's own, which can differ from its import's: see [what each tier promises](./explanation/export-tiers.md).
-**run** marks a complete program: copy it whole. Where steps are named, join the `ts` blocks of those steps in order. **(partial)** marks fragments, steps or a declaration, where you supply the rest.
+**run** marks a complete program: copy it whole. Where steps are named, join the page's `ts` blocks from its top through those steps. **(partial)** marks fragments, steps or a declaration, where you supply the rest.
 
 | Task | Import | Tier | Answer |
 | --- | --- | --- | --- |

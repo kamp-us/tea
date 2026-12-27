@@ -486,7 +486,11 @@ interface State {
   readonly jev: JevSlice<typeof questions>;
 }
 type Msg =
-  | { readonly _tag: "classify"; readonly memo: string; readonly at: number }
+  | {
+      readonly _tag: "user_added_expense";
+      readonly memo: string;
+      readonly at: number;
+    }
   | JevTimerMsg;
 
 const expense = defineMachine({
@@ -494,7 +498,7 @@ const expense = defineMachine({
   cmds: [ask.run],
   init: (loaded) => [loaded ?? { jev: ask.init() }, []],
   update: {
-    classify: (s, m) => {
+    user_added_expense: (s, m) => {
       const [jev, cmds] = ask.attempt(s.jev, "tx-1", m.memo, m.at);
       return [{ jev }, cmds];
     },
@@ -542,7 +546,11 @@ const rt = await run(expense, {
     },
   },
 }).ready;
-await rt.dispatch({ _tag: "classify", memo: "PIZZA NAPOLI 24.10", at: 0 });
+await rt.dispatch({
+  _tag: "user_added_expense",
+  memo: "PIZZA NAPOLI 24.10",
+  at: 0,
+});
 await rt.stop();
 
 const call = rt.getState().jev.calls["tx-1"];

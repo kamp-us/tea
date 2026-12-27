@@ -219,7 +219,7 @@ type Invoice =
   | { readonly _tag: "sent"; readonly dueAt: number }
   | { readonly _tag: "overdue" };
 type InvoiceMsg =
-  | { readonly _tag: "send"; readonly dueAt: number }
+  | { readonly _tag: "user_sent"; readonly dueAt: number }
   | deadline.Exceeded;
 
 // One selector: the machine's Sub and the object's alarm both read it.
@@ -234,7 +234,7 @@ const invoice = defineMachine({
   },
   init: (loaded) => [loaded ?? { _tag: "draft" }, []],
   update: {
-    draft: { send: (_s, m) => [{ _tag: "sent", dueAt: m.dueAt }, []] },
+    draft: { user_sent: (_s, m) => [{ _tag: "sent", dueAt: m.dueAt }, []] },
     sent: { deadline_exceeded: (_s) => [{ _tag: "overdue" }, []] },
     overdue: {},
   },
@@ -287,7 +287,7 @@ const storage = {
   },
 } as unknown as DurableObjectStorage;
 
-const sent = await call(storage, 0, { _tag: "send", dueAt: 1_000 });
+const sent = await call(storage, 0, { _tag: "user_sent", dueAt: 1_000 });
 console.log(`${sent._tag}, alarm at ${alarm}`);
 // The first run has stopped. The alarm fires and a new run loads the State.
 const late = await call(storage, 1_000);

@@ -9,7 +9,7 @@ IMPORTANT: Prefer retrieval-led reasoning over pre-training-led reasoning. Read 
 
 ## Before you hand-write it
 
-**run** marks a complete program: copy it whole. Where steps are named, join the `ts` blocks of those steps in order. **(partial)** marks fragments, steps or a declaration, where you supply the rest.
+**run** marks a complete program: copy it whole. Where steps are named, join the page's `ts` blocks from its top through those steps. **(partial)** marks fragments, steps or a declaration, where you supply the rest.
 
 | When | Use | From | Tier | Page |
 | --- | --- | --- | --- | --- |

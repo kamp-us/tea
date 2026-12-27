@@ -9,9 +9,9 @@ type Draft =
   | { readonly _tag: "editing"; readonly text: string }
   | { readonly _tag: "published" };
 type DraftMsg =
-  | { readonly _tag: "type"; readonly text: string }
-  | { readonly _tag: "publish" }
-  | { readonly _tag: "retract" };
+  | { readonly _tag: "user_typed"; readonly text: string }
+  | { readonly _tag: "user_published" }
+  | { readonly _tag: "user_retracted" };
 
 // Every cell throws, so a question that ran one would fail here.
 const ran = (_s: Draft): never => {
@@ -21,8 +21,8 @@ const draft = defineMachine({
   types: { model: {} as Draft, msg: {} as DraftMsg },
   init: (loaded) => [loaded ?? { _tag: "editing", text: "" }, []],
   update: {
-    editing: { type: ran, publish: ran },
-    published: { retract: ran },
+    editing: { user_typed: ran, user_published: ran },
+    published: { user_retracted: ran },
   },
 });
 
@@ -37,6 +37,6 @@ console.log("a phase:", acceptsOf(draft, "published").join(", "));
 console.log("the machine:", msgKeysOf(draft).join(", "));
 
 // Prints:
-// this State: type, publish
-// a phase: retract
-// the machine: type, publish, retract
+// this State: user_typed, user_published
+// a phase: user_retracted
+// the machine: user_typed, user_published, user_retracted

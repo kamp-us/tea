@@ -7,13 +7,13 @@ import { run } from "@kampus/tea/promise";
 type Ticket =
   | { readonly _tag: "open" }
   | { readonly _tag: "claimed"; readonly by: string };
-type TicketMsg = { readonly _tag: "claim"; readonly by: string };
+type TicketMsg = { readonly _tag: "worker_claimed"; readonly by: string };
 
 const ticket = defineMachine({
   types: { model: {} as Ticket, msg: {} as TicketMsg },
   init: (loaded) => [loaded ?? { _tag: "open" }, []],
   update: {
-    open: { claim: (_s, m) => [{ _tag: "claimed", by: m.by }, []] },
+    open: { worker_claimed: (_s, m) => [{ _tag: "claimed", by: m.by }, []] },
     claimed: {},
   },
 });
@@ -75,7 +75,7 @@ async function claim(by: string): Promise<void> {
   const onError = (error: unknown) => void failures.push(error);
   const rt = await run(ticket, { store, boot: "restored", onError }).ready;
   try {
-    await rt.dispatch({ _tag: "claim", by });
+    await rt.dispatch({ _tag: "worker_claimed", by });
   } finally {
     await rt.stop();
   }

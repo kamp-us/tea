@@ -24,19 +24,41 @@ const TSC = [
   "--skipLibCheck",
 ];
 
-// A how-to page states its results in prose or comments, so each page's check
-// is written here. A reference example ends in its own `// Prints:` lines.
+// A how-to page is held to what its program does, not to all it prints, so a
+// page can gain a log line (ADR 0007). These run after the page's own steps. A
+// reference example is held to its `// Prints:` lines exactly.
 const PAGE_CHECKS = {
-  "docs/how-to/turn-a-lifecycle-into-a-machine.md": [
-    "console.log(decided._tag, JSON.stringify(decided._tag === 'Err' && decided.error.acceptedTypes));",
-    "Err []\n",
-  ],
-  "docs/how-to/ignore-a-late-answer.md": [
-    `console.log(JSON.stringify([broken, fixed, manual].map((s) => s.results[0])));
-console.log([oldReply, newReply].map((m) => matchesIdentity(definedSearch.identity, latestState, m)).join());`,
-    '["result 1","result 3","result 3"]\nfalse,true\n',
-  ],
+  "docs/how-to/turn-a-lifecycle-into-a-machine.md": `
+check.deepEqual(decided._tag === "Err" && decided.error.acceptedTypes, []);`,
+  "docs/how-to/ignore-a-late-answer.md": `
+check.deepEqual([broken, fixed, manual].map((s) => s.results[0]), ["result 1", "result 3", "result 3"]);
+check.equal(matchesIdentity(definedSearch.identity, latestState, oldReply), false);
+check.equal(matchesIdentity(definedSearch.identity, latestState, newReply), true);`,
 };
+const CHECKED = "every page check passed";
+const withCheck = (code, check) =>
+  `import check from "node:assert/strict";\n${code}\n${check}\nconsole.log("${CHECKED}");\n`;
+
+// make-durable.md, steps 1 to 4, is the restart a reader can follow in Node.
+// One process runs them and is killed mid-download; the next loads its file.
+const RESTART_PAGE = "docs/how-to/make-durable.md";
+const BEFORE_KILL = `
+check.equal(resumed._tag === "downloading" && resumed.received, 1);
+check.equal(takenOver, true);
+await second.dispatch({ _tag: "start", total: 3 });
+await second.dispatch({ _tag: "chunk", size: 1 });
+process.kill(process.pid, "SIGKILL");`;
+const AFTER_RESTART = `
+import { fileStore } from "@kampus/tea/node";
+import { run } from "@kampus/tea/promise";
+const again = await run(downloader, {
+  store: fileStore(process.env.DOWNLOAD_FILE ?? "", parse, { fenced: true }),
+  onError: (error) => { throw error; },
+}).ready;
+check.deepEqual(again.getState(), { _tag: "downloading", received: 1, total: 3 });
+await again.dispatch({ _tag: "chunk", size: 2 });
+check.equal(again.getState()._tag, "done");
+await again.stop();`;
 
 const slug = (heading) =>
   heading
@@ -56,26 +78,33 @@ function sectionAt(text, anchor) {
 }
 
 /**
- * The program a how-to page shows in its numbered sections 1 to `steps`: their
- * `ts` blocks, in order. A step the page has lost is an error.
+ * The program a how-to page shows from its top through numbered step `steps`:
+ * those sections' `ts` blocks, in order. A step the page has lost is an error.
  */
 export function pageProgram(text, steps) {
-  const sections = text.split(/^(?=## )/m);
-  return Array.from({ length: steps }, (_, i) => {
+  const [top, ...sections] = text.split(/^(?=## )/m);
+  const named = Array.from({ length: steps }, (_, i) => {
     const section = sections.find((s) => s.startsWith(`## ${i + 1}. `));
     assert.ok(section, `the page has no step ${i + 1}`);
-    return [...section.matchAll(/^```ts\n([\s\S]*?)^```/gm)]
-      .map((block) => block[1])
-      .join("\n");
-  }).join("\n");
+    return section;
+  });
+  return [top, ...named]
+    .flatMap((s) => [...s.matchAll(/^```ts\n([\s\S]*?)^```/gm)])
+    .map((block) => block[1])
+    .join("\n");
 }
 
 export function verifyDiscovery(project) {
   const installed = join(project, "node_modules/@kampus/tea");
   const read = (path) => readFileSync(join(installed, path), "utf8");
   const write = (name, text) => writeFileSync(join(project, name), text);
+  const env = {
+    ...process.env,
+    DOWNLOAD_FILE: join(project, "restart-download.json"),
+  };
   const exec = (...args) =>
-    spawnSync(process.execPath, args, { cwd: project, encoding: "utf8" });
+    spawnSync(process.execPath, args, { cwd: project, encoding: "utf8", env });
+  const runTs = (name) => exec("--experimental-strip-types", name);
   const tsc = (...files) =>
     exec("node_modules/typescript/bin/tsc", ...TSC, ...files);
 
@@ -114,14 +143,11 @@ export function verifyDiscovery(project) {
         assert.ok(printed, `${id}: the example documents no result`);
         programs.set(anchor, [code, printed.replace(/^\/\/ /gm, "")]);
       } else {
-        const [probe, printed] = PAGE_CHECKS[page] ?? [];
+        const probe = PAGE_CHECKS[page];
         assert.ok(probe, `${id}: ${page} has no check in PAGE_CHECKS`);
         assert.ok(steps, `${id}: ${page} runs, but the index names no steps`);
         const code = pageProgram(read(page), Number(steps));
-        programs.set(target.replace(/\W+/g, "-"), [
-          `${code}\n${probe}\n`,
-          printed,
-        ]);
+        programs.set(target.replace(/\W+/g, "-"), [withCheck(code, probe)]);
       }
     }
   }
@@ -134,16 +160,27 @@ export function verifyDiscovery(project) {
   for (const [name, [code]] of programs)
     assert.doesNotMatch(code, /@ts-(expect-error|ignore|nocheck)/, name);
   for (const [name, [code]] of programs) write(`run-${name}.ts`, code);
+  const restart = read(RESTART_PAGE);
+  write("restart-1.ts", withCheck(pageProgram(restart, 4), BEFORE_KILL));
+  write("restart-2.ts", withCheck(pageProgram(restart, 1), AFTER_RESTART));
   const checked = tsc(
+    "restart-1.ts",
+    "restart-2.ts",
     ...rows.map((_, i) => `import-${i}.ts`),
     ...[...programs.keys()].map((name) => `run-${name}.ts`),
   );
   assert.equal(checked.status, 0, checked.stdout);
   for (const [name, [, printed]] of programs) {
-    const ran = exec("--experimental-strip-types", `run-${name}.ts`);
+    const ran = runTs(`run-${name}.ts`);
     assert.equal(ran.status, 0, `${name}: ${ran.stderr}`);
-    assert.equal(ran.stdout, printed, `${name} printed something else`);
+    if (printed === undefined) assert.ok(ran.stdout.includes(CHECKED), name);
+    else assert.equal(ran.stdout, printed, `${name} printed something else`);
   }
+  const killed = runTs("restart-1.ts");
+  assert.equal(killed.signal, "SIGKILL", killed.stderr);
+  const restarted = runTs("restart-2.ts");
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.ok(restarted.stdout.includes(CHECKED), "the restart did not finish");
 
   // The mistake the rowStore example warns about, and an editor's view of it.
   const [rowStore] = programs.get("rowStore");
@@ -160,7 +197,7 @@ export function verifyDiscovery(project) {
     );
 
   console.log(
-    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs print what they document, rowStore reads experimental in the editor`,
+    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file, rowStore reads experimental in the editor`,
   );
 }
 

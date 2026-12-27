@@ -80,7 +80,7 @@ function answerCell(
 }
 
 const LEGEND = [
-  "**run** marks a complete program: copy it whole. Where steps are named, join the `ts` blocks of those steps in order.",
+  "**run** marks a complete program: copy it whole. Where steps are named, join the page's `ts` blocks from its top through those steps.",
   "**(partial)** marks fragments, steps or a declaration, where you supply the rest.",
 ].join(" ");
 

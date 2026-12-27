@@ -261,9 +261,9 @@ type Draft =
   | { readonly _tag: "editing"; readonly text: string }
   | { readonly _tag: "published" };
 type DraftMsg =
-  | { readonly _tag: "type"; readonly text: string }
-  | { readonly _tag: "publish" }
-  | { readonly _tag: "retract" };
+  | { readonly _tag: "user_typed"; readonly text: string }
+  | { readonly _tag: "user_published" }
+  | { readonly _tag: "user_retracted" };
 
 // Every cell throws, so a question that ran one would fail here.
 const ran = (_s: Draft): never => {
@@ -273,8 +273,8 @@ const draft = defineMachine({
   types: { model: {} as Draft, msg: {} as DraftMsg },
   init: (loaded) => [loaded ?? { _tag: "editing", text: "" }, []],
   update: {
-    editing: { type: ran, publish: ran },
-    published: { retract: ran },
+    editing: { user_typed: ran, user_published: ran },
+    published: { user_retracted: ran },
   },
 });
 
@@ -289,9 +289,9 @@ console.log("a phase:", acceptsOf(draft, "published").join(", "));
 console.log("the machine:", msgKeysOf(draft).join(", "));
 
 // Prints:
-// this State: type, publish
-// a phase: retract
-// the machine: type, publish, retract
+// this State: user_typed, user_published
+// a phase: user_retracted
+// the machine: user_typed, user_published, user_retracted
 ```
 
 <a id="acceptsOf"></a>
@@ -3344,34 +3344,42 @@ import {
 type Door =
   | { readonly _tag: "closed"; readonly opened: number }
   | { readonly _tag: "open"; readonly opened: number };
-type DoorMsg = { readonly _tag: "open" } | { readonly _tag: "close" };
+type DoorMsg =
+  | { readonly _tag: "user_opened" }
+  | { readonly _tag: "user_closed" };
 
 const door = defineMachine({
   types: { model: {} as Door, msg: {} as DoorMsg },
   init: (loaded) => [loaded ?? { _tag: "closed", opened: 0 }, []],
   update: {
-    closed: { open: (s) => [{ _tag: "open", opened: s.opened + 1 }, []] },
-    open: { close: (s) => [{ _tag: "closed", opened: s.opened }, []] },
+    closed: {
+      user_opened: (s) => [{ _tag: "open", opened: s.opened + 1 }, []],
+    },
+    open: { user_closed: (s) => [{ _tag: "closed", opened: s.opened }, []] },
   },
 });
 const closed: Door = { _tag: "closed", opened: 0 };
 
 // A refusal is a value: read it, no try/catch.
-const refused = tryApplyCell(door, closed, { _tag: "close" });
+const refused = tryApplyCell(door, closed, { _tag: "user_closed" });
 if (refused._tag === "Err")
   console.log("refused; closed accepts:", refused.error.acceptedTypes.join());
 
 // One step, with development checks that the cell is pure. A refusal throws.
-const [next] = applyCellChecked(door, closed, { _tag: "open" });
+const [next] = applyCellChecked(door, closed, { _tag: "user_opened" });
 console.log("one step:", JSON.stringify(next));
 
 // A whole sequence, from `init`.
-const msgs: DoorMsg[] = [{ _tag: "open" }, { _tag: "close" }, { _tag: "open" }];
+const msgs: DoorMsg[] = [
+  { _tag: "user_opened" },
+  { _tag: "user_closed" },
+  { _tag: "user_opened" },
+];
 const { state } = replay(door, { msgs, ctx: undefined });
 console.log("sequence:", JSON.stringify(state));
 
 // Prints:
-// refused; closed accepts: open
+// refused; closed accepts: user_opened
 // one step: {"_tag":"open","opened":1}
 // sequence: {"_tag":"open","opened":2}
 ```
