@@ -246,6 +246,9 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     tail = next.catch(() => {});
     return next;
   };
+  /** A read that never touches the writer's view: guarded in its slot, and free without a guard. */
+  const inspect = <T>(use: () => Promise<T>): Promise<T> =>
+    guard === undefined ? use() : serial(use);
   let loaded = false;
 
   const requireValue = <T>(result: Result<T>): T => {
@@ -742,13 +745,12 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     ),
     // Inspect in a fresh anchored view without invalidating the writer's fence.
     // The guard runs once, here, and in the writer's slot, so it never overlaps itself.
-    recoverCurrent: () => {
-      const fresh = () =>
+    recoverCurrent: () =>
+      inspect(() =>
         createLogStore(journal, { ...options, guard: undefined }).store[
           durableView
-        ].recover();
-      return guard === undefined ? fresh() : serial(fresh);
-    },
+        ].recover(),
+      ),
     ...(guard === undefined
       ? {}
       : {
@@ -780,7 +782,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     ViewCapable<S, M, C> &
     WindowCapable<S, M, C> = {
     [durableView]: view,
-    [durableWindow]: logWindowOf(journal, key, options),
+    [durableWindow]: logWindowOf(journal, key, options, inspect),
     logged: true,
     async load() {
       throw new Error(notHeld);

@@ -64,6 +64,9 @@ on `./persistence`, `memoryJournal` on `./mem`, and `journalConformance`, `Journ
 carry `@experimental` independently of the containing
 subpath's stamp, following `fileJournal`'s existing exception.
 
+`logOwed`, `logSteps` with its row type `StoredLogUpdate`, `logBirth` and `logStepCount` on `.` carry
+`@experimental` too, on that stable subpath.
+
 `doJournal` on `./do`, and `convertDoLog` with `ConvertDoLogStorage`, `ConvertDoLogOptions`,
 `DoLogConversion` and `DoLogRewrite`, carry it the same way. `convertDoLog` is also temporary: it
 moves a Durable Object's run from the log `doEventSourcedStore` kept into `doJournal`, once, and a

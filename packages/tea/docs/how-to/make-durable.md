@@ -386,10 +386,44 @@ the UTF-8 bytes the journal holds for the step's message and for the step (its m
 commit that applied it). `logStepCount(store)` says how many steps the log has applied, from
 the newest checkpoint on, and `logBirth(store)` gives the State the log was born with, the
 provenance its birth recorded and the bytes its frame holds, from the first frame alone. A store
-that is not `eventSourcedStore` refuses `logSteps` and `logBirth`. `logOwed(store)` gives what the
-log still owes, the same deliveries `logLedger(await store.readLog()).surviving()` gives and a
-wake hands back, from the newest checkpoint and the frames after it, so asking whether a run owes
-anything costs what a wake costs and not the log's length.
+that is not `eventSourcedStore` refuses `logSteps` and `logBirth`.
+
+A store with a [`guard`](./guard-a-logged-store.md) asks it before any of these reads the
+journal, once for the whole read. `logSteps` asks before every step it gives, one already in
+memory included, and holds nothing while you use a step, so the store's other operations go on.
+
+### List what a run still owes
+
+`logOwed(store)` gives the deliveries the log still owes, and starts no handler:
+
+```ts
+import { type LoggedStore, logOwed } from "@kampus/tea";
+
+type ExportJob = { readonly _tag: "export_report"; readonly report: string };
+
+/** The reports the log holds no answer for, oldest first. It starts no handler. */
+async function openReports<S, M extends { _tag: string }>(
+  store: LoggedStore<S, M, ExportJob>,
+) {
+  const waiting = await logOwed(store); // readonly OwedEffect<ExportJob>[]
+  return waiting.map(({ id, effect }) => ({ id, report: effect.report }));
+}
+```
+
+Each entry holds the delivery's `id` and its Cmd under `effect`. Pass the store, not its log:
+`logOwed(await store.readLog())` does not compile, and a log you already hold goes to
+`logLedger(log).surviving()`, which gives the same entries in the same order. In 0.44 and
+earlier, which have no `logOwed`, use `logLedger(await store.readLog()).surviving()`; it reads
+the whole log.
+
+`logOwed` reads the newest checkpoint and the frames after it. It reads the whole log when no
+checkpoint is usable, as before a run's first one, and for a store you wrote yourself.
+
+`effect` is the Cmd as the log stores it, so one whose def has a `loggedCmd` lacks what `keep`
+left out; a wake hands its handler the whole one. An entry says only that the log holds no
+confirmation. The outside work may have finished and its answer been lost, and the stored Cmd
+does not say what the other side received. Do not send it again on this evidence: ask the
+external owner about its `id`.
 
 ## 6. Hand long work to an external owner
 
@@ -399,9 +433,7 @@ Use the [executable handler recipe](https://github.com/kamp-us/tea/blob/main/pac
 1. Read `deliveryIdOf(ctx)` in the handler. Send that id and the Cmd to the
    external queue, await its bounded durable acknowledgement, and return `owed()`.
 2. Await dispatch and `stop()`, then read
-   `logLedger(await store.readLog()).surviving()` for the still-owed Cmds and ids.
-   `readLog()` reads the whole journal, O(history), so a host that calls it on every
-   request pays that on every request; a bounded accessor for owed work is planned.
+   [`logOwed(store)`](#list-what-a-run-still-owes) for the still-owed Cmds and ids.
    Close the journal; this invocation has ended without producing a result Msg.
 3. On a later activation, the handler receives each surviving Cmd with the same
    id. The external receiver uses that id to ignore an already accepted handoff.

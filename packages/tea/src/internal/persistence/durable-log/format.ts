@@ -356,6 +356,9 @@ export type StoredLogUpdate<S, M, C> = {
  * State it is folding and a page of frames, whatever the log's length. A store that is not
  * `eventSourcedStore` refuses.
  *
+ * A guarded store asks its guard before every step it gives, one already in memory included,
+ * and holds nothing between steps: other operations of the store run while a step is in use.
+ *
  * @experimental
  */
 export async function* logSteps<S, M extends { _tag: string }, C>(
@@ -379,17 +382,25 @@ export async function* logSteps<S, M extends { _tag: string }, C>(
     (admission) => (held?.through === admission ? held.state : undefined),
     window,
   );
-  for await (const row of window.rows) {
-    held = row.checkpoint;
-    const step = fold.read(row.seq, row.record);
-    if (step === null || step.seq < from) continue;
-    yield {
-      ...step,
-      messageBytes: row.messageBytes,
-      bytes: row.messageBytes + row.bytes,
-    };
-    if (step.seq >= to) return;
+  // The guard's answer is for one `next()`: it may refuse a step already in memory.
+  let asked = true;
+  for await (const page of window.pages) {
+    asked = true;
+    for (const row of page) {
+      held = row.checkpoint;
+      const step = fold.read(row.seq, row.record);
+      if (step === null || step.seq < from) continue;
+      if (!asked) await window.check();
+      yield {
+        ...step,
+        messageBytes: row.messageBytes,
+        bytes: row.messageBytes + row.bytes,
+      };
+      asked = false;
+      if (step.seq >= to) return;
+    }
   }
+  if (!asked) await window.check();
 }
 
 /**
@@ -427,10 +438,14 @@ export async function logStepCount<S, M extends { _tag: string }, C>(
 }
 
 /**
- * The deliveries the store's log still owes: what a wake hands back to their handlers, and what
+ * The deliveries the store's log still owes, oldest first: what
  * `logLedger(await store.readLog()).surviving()` gives, read from the newest checkpoint and the
- * frames after it instead of from the whole log. A store that is not `eventSourcedStore` reads
- * its whole log. A log nothing has written to owes nothing.
+ * frames after it instead of from the whole log. It starts no handler. A log with no usable
+ * checkpoint, and a store that is not `eventSourcedStore`, are read whole. A log nothing has
+ * written to owes nothing.
+ *
+ * Each `effect` is the Cmd as the log stores it: a wake gives a handler what `loggedCmd` left
+ * out. An entry says the log holds no confirmation, not that the work failed or may be sent again.
  *
  * @experimental
  */

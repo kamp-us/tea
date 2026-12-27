@@ -71,11 +71,11 @@ export const rules: readonly Rule[] = [
   },
   {
     when: "List what is still waiting for an answer",
-    use: "logLedger",
+    use: "logOwed",
     from: "@kampus/tea",
-    page: "docs/how-to/make-durable.md#6-hand-long-work-to-an-external-owner",
+    page: "docs/how-to/make-durable.md#list-what-a-run-still-owes",
     instead:
-      "a second pending-work list; read logLedger(await store.readLog()).surviving()",
+      "a second pending-work list, and logLedger(await store.readLog()).surviving(), which reads the whole log; read logOwed(store)",
   },
   {
     when: "Read a stored run's current State without waking it",

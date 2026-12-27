@@ -41,7 +41,10 @@ export type StepWindow<S, M, C> = {
     readonly seq: number;
     readonly record: LogMessage<M>;
   }[];
-  readonly rows: AsyncGenerator<WindowRow<S, M, C>>;
+  /** One store operation per page. Its rows are in memory, so using them holds nothing. */
+  readonly pages: AsyncGenerator<Iterable<WindowRow<S, M, C>>>;
+  /** Run the store's guard over nothing, before a step that needs no new page is given. */
+  readonly check: () => Promise<void>;
 };
 
 /** The step counter a checkpoint frame's anchor holds: steps applied before that frame. */
@@ -63,10 +66,12 @@ export type LogWindow<S, M, C> = {
   } | null>;
 };
 
+/** `operate` runs one read as one operation of the store: in its slot, inside its guard. */
 export function logWindowOf<S, M, C>(
   journal: Journal,
   key: string,
   options: EventSourcedOptions<S, M, C>,
+  operate: <T>(use: () => Promise<T>) => Promise<T>,
 ): LogWindow<S, M, C> {
   const readOf = async (after: number, limit: number): Promise<JournalRead> => {
     const result = await journal.read(key, after, limit);
@@ -117,64 +122,75 @@ export function logWindowOf<S, M, C>(
     }
     return null;
   };
-  async function* rowsFrom(
+  function* rowsOf(
+    entries: JournalRead["entries"],
+    admitted: Map<string, number>,
+  ): Generator<WindowRow<S, M, C>> {
+    for (const entry of entries) {
+      const frame = decodeFrame(entry.record, options);
+      if (frame._tag !== "ok")
+        throw new Error(
+          `The log's frame ${entry.seq} cannot be read: ${refusalMessage(frame)}`,
+        );
+      if (frame.value.row.seq !== entry.seq)
+        throw new Error(`The log's frame ${entry.seq} is out of order`);
+      const record = frame.value.row.record;
+      const bytes = utf8.encode(entry.record).byteLength;
+      let messageBytes = 0;
+      if (record._tag === "message") {
+        admitted.set(record.id, bytes);
+        messageBytes = bytes;
+      } else if (record._tag === "applied" || record._tag === "receipt") {
+        messageBytes = admitted.get(record.sourceId) ?? 0;
+        admitted.delete(record.sourceId);
+      }
+      const snapshot =
+        frame.value.snapshot._tag === "ok" ? frame.value.snapshot.value : null;
+      const held =
+        snapshot === null
+          ? null
+          : checkpointState(snapshot.rawState, options.state);
+      if (held !== null && held._tag !== "decoded")
+        throw new Error(
+          `The log's checkpoint at frame ${entry.seq} cannot be read`,
+        );
+      yield {
+        seq: entry.seq,
+        record,
+        bytes,
+        messageBytes,
+        checkpoint:
+          snapshot === null || held === null || held._tag !== "decoded"
+            ? null
+            : { through: snapshot.through, state: held.state },
+      };
+    }
+  }
+  async function* pagesFrom(
     after: number,
     admitted: Map<string, number>,
-  ): AsyncGenerator<WindowRow<S, M, C>> {
+  ): AsyncGenerator<Iterable<WindowRow<S, M, C>>> {
     for (;;) {
-      const page = await readOf(after, PAGE);
-      for (const entry of page.entries) {
-        const frame = decodeFrame(entry.record, options);
-        if (frame._tag !== "ok")
-          throw new Error(
-            `The log's frame ${entry.seq} cannot be read: ${refusalMessage(frame)}`,
-          );
-        if (frame.value.row.seq !== entry.seq)
-          throw new Error(`The log's frame ${entry.seq} is out of order`);
-        const record = frame.value.row.record;
-        const bytes = utf8.encode(entry.record).byteLength;
-        let messageBytes = 0;
-        if (record._tag === "message") {
-          admitted.set(record.id, bytes);
-          messageBytes = bytes;
-        } else if (record._tag === "applied" || record._tag === "receipt") {
-          messageBytes = admitted.get(record.sourceId) ?? 0;
-          admitted.delete(record.sourceId);
-        }
-        const snapshot =
-          frame.value.snapshot._tag === "ok"
-            ? frame.value.snapshot.value
-            : null;
-        const held =
-          snapshot === null
-            ? null
-            : checkpointState(snapshot.rawState, options.state);
-        if (held !== null && held._tag !== "decoded")
-          throw new Error(
-            `The log's checkpoint at frame ${entry.seq} cannot be read`,
-          );
-        yield {
-          seq: entry.seq,
-          record,
-          bytes,
-          messageBytes,
-          checkpoint:
-            snapshot === null || held === null || held._tag !== "decoded"
-              ? null
-              : { through: snapshot.through, state: held.state },
-        };
-      }
+      const from = after;
+      const page = await operate(() => readOf(from, PAGE));
+      yield rowsOf(page.entries, admitted);
       after = page.entries.at(-1)?.seq ?? after;
       if (page.entries.length === 0 || after >= page.head) return;
     }
   }
+  const check = () => operate(async () => {});
   const steps = async (fromStep: number) => {
     const head = (await readOf(Number.MAX_SAFE_INTEGER, 1)).head;
     if (head === 0) return null;
     const start = fromStep <= 1 ? null : await checkpointBefore(head, fromStep);
     const admitted = new Map<string, number>();
     if (start === null)
-      return { applied: 0, pending: [], rows: rowsFrom(0, admitted) };
+      return {
+        applied: 0,
+        pending: [],
+        pages: pagesFrom(0, admitted),
+        check,
+      };
     for (const { seq, record } of start.anchor.pending) {
       const frame = await frameAt(seq);
       admitted.set(
@@ -185,7 +201,8 @@ export function logWindowOf<S, M, C>(
     return {
       applied: start.anchor.applied,
       pending: start.anchor.pending,
-      rows: rowsFrom(start.seq - 1, admitted),
+      pages: pagesFrom(start.seq - 1, admitted),
+      check,
     };
   };
   const birth = async () => {
@@ -205,5 +222,8 @@ export function logWindowOf<S, M, C>(
         }
       : null;
   };
-  return { steps, birth };
+  return {
+    steps: (fromStep) => operate(() => steps(fromStep)),
+    birth: () => operate(birth),
+  };
 }
