@@ -238,6 +238,169 @@ describe("an init that returns the State alone", () => {
     expect(init).toHaveBeenCalledTimes(1);
   });
 
+  it("runs a tuple init with no Sub once its type says so", async () => {
+    const loads: Transitions<Doc, DocMsg, Load> = {
+      viewing: {},
+      editing: {},
+      closed: {},
+    };
+    const m: Machine<Doc, DocMsg, Load, Sub<never>, unknown> = defineMachine({
+      init: (_loaded) => [
+        { _tag: "viewing", text: "Hello" },
+        [{ _tag: "load", id: "D", from: "cache" }],
+      ],
+      update: loads,
+    });
+    const fetched: string[] = [];
+    const running = await run(m, {
+      interpret: {
+        load: async (cmd) => {
+          fetched.push(cmd.id);
+          return [];
+        },
+      },
+    }).ready;
+    await vi.waitFor(() => expect(fetched).toEqual(["D"]));
+    await running.stop();
+    expect(fetched).toEqual(["D"]);
+  });
+
+  // `init` may start a Cmd its table never emits, as it could before. Nothing in
+  // the types tells that apart from a mistyped Cmd, so `run` is what asks for it.
+  it("asks run for the handler of a Cmd only init starts", () => {
+    const m = defineMachine({
+      init: () => [{ _tag: "closed" }, [{ _tag: "load", id: "D" }]],
+      update: free,
+    });
+    const handled = () =>
+      run(m, { interpret: { load: async () => [] }, subscribe: {} });
+    // @ts-expect-error — `interpret` is missing.
+    const unhandled = () => run(m, { subscribe: {} });
+    void [handled, unhandled];
+  });
+
+  it("takes every property of a phase whose tag is a union", () => {
+    type Shared = { readonly _tag: "a" | "b"; readonly n: number; m?: 1 };
+    const shared: Transitions<Shared, DocMsg> = { a: {}, b: {} };
+    const m = defineMachine({
+      init: () => ({ _tag: "a", n: 1, m: 1 }),
+      update: shared,
+    });
+    expect(m.init(null, {})[0]).toEqual({ _tag: "a", n: 1, m: 1 });
+  });
+
+  // Inferring `Sub<never>` for every tuple init would refuse both of these, and
+  // both compiled before a table could be typed on its own.
+  it("keeps the wide Sub a tuple init has always inferred", () => {
+    const wide = defineMachine({
+      init: (): readonly [Doc, readonly Load[]] => [{ _tag: "closed" }, []],
+      update: loading,
+    });
+    const start = () =>
+      run(wide, {
+        interpret: { load: async () => [] },
+        subscribe: { tick: () => () => {} },
+      });
+    void start;
+    let slot = defineMachine({
+      init: () => [{ _tag: "closed" as const }, []],
+      update: loading,
+    });
+    const other: Machine<Doc, DocMsg, Load, Sub, unknown> = wide;
+    slot = other;
+    expect(slot).toBe(wide);
+  });
+
+  it("leaves the definition as its author wrote it", () => {
+    const spec = { init: (): Doc => ({ _tag: "closed" }), update: free };
+    const { init } = spec;
+    const first = defineMachine(spec);
+    const second = defineMachine(spec);
+    // What `spec` says its `init` returns is still what it returns.
+    const phase: Doc["_tag"] = spec.init()._tag;
+    expect(phase).toBe("closed");
+    expect(spec.init).toBe(init);
+    expect(Object.getOwnPropertyNames(spec)).toEqual(["init", "update"]);
+    expect(first).not.toBe(second);
+    for (const m of [first, second])
+      expect(m.init(null, {})).toEqual([{ _tag: "closed" }, []]);
+  });
+
+  it("defines a definition that cannot be written to", () => {
+    const pair: readonly [Doc, readonly never[]] = [{ _tag: "closed" }, []];
+    const locked = { init: () => pair, update: free };
+    Object.defineProperty(locked, "init", {
+      configurable: false,
+      writable: false,
+    });
+    expect(defineMachine(locked).init(null, {})).toBe(pair);
+    const frozen = { init: () => pair, update: free };
+    Object.freeze(frozen);
+    expect(defineMachine(frozen).init(null, {})).toBe(pair);
+    // One that already carries the tag `defineMachine` writes, listed or not.
+    for (const enumerable of [true, false]) {
+      const formed = { init: () => pair, update: free };
+      Object.defineProperty(formed, "__form", {
+        value: "transitions",
+        enumerable,
+      });
+      Object.freeze(formed);
+      const m = defineMachine(formed);
+      expect(m.init(null, {})).toBe(pair);
+      expect(Object.keys(m)).toEqual(Object.keys(formed));
+      expect(Object.isFrozen(formed)).toBe(true);
+    }
+  });
+
+  it("keeps what a definition inherits, hides or computes", () => {
+    class Spec {
+      readonly #start: Doc = { _tag: "closed" };
+      readonly update = free;
+      reads = 0;
+      init(): Doc {
+        return this.#start;
+      }
+      get identity(): undefined {
+        this.reads += 1;
+        return undefined;
+      }
+    }
+    const spec = new Spec();
+    Object.defineProperty(spec, "note", { value: "hidden", enumerable: false });
+    const m = defineMachine(spec);
+    expect(m).toBeInstanceOf(Spec);
+    expect(m.init(null, {})).toEqual([{ _tag: "closed" }, []]);
+    expect(replay(m, { ctx: {}, msgs: [] }).state).toEqual({ _tag: "closed" });
+    expect(Reflect.get(m, "note")).toBe("hidden");
+    // Nothing inherited or hidden turned into an own, listed key.
+    expect(Object.keys(m)).toEqual(Object.keys(spec));
+    // The getter is still a getter, and defining the machine did not read it.
+    expect(spec.reads).toBe(0);
+    void m.identity;
+    void m.identity;
+    expect(Reflect.get(m, "reads")).toBe(2);
+  });
+
+  it("calls init on whatever object it is called on", () => {
+    const seen: unknown[] = [];
+    const spec = {
+      init(): Doc {
+        seen.push(this);
+        return { _tag: "closed" };
+      },
+      update: free,
+    };
+    const m = defineMachine(spec);
+    const host = { init: m.init };
+    const loose = m.init;
+    m.init(null, {});
+    host.init(null, {});
+    loose(null, {});
+    expect(seen[0]).toBe(spec);
+    expect(seen[1]).toBe(host);
+    expect(seen[2]).toBeUndefined();
+  });
+
   it("hands back the author's own pair, and a flat machine's own init", () => {
     const pair: readonly [Doc, readonly never[]] = [{ _tag: "closed" }, []];
     const paired = defineMachine({ init: () => pair, update: free });
@@ -250,7 +413,9 @@ describe("an init that returns the State alone", () => {
       edit: (s) => [s, []],
       removed_remotely: (s) => [s, []],
     };
-    expect(defineMachine({ init, update: flat }).init).toBe(init);
+    const spec = { init, update: flat };
+    expect(defineMachine(spec)).toBe(spec);
+    expect(spec.init).toBe(init);
   });
 
   it.each([
@@ -494,6 +659,38 @@ describe("a wrong init is refused at the wrong value", () => {
   ])("%s of a State returned alone, at the wrong value", (_name, state, at) => {
     const [first] = refusals(call(`(${state})`));
     expect(first?.at.startsWith(at)).toBe(true);
+  });
+
+  it("an extra property of a State returned alone, at that property", () => {
+    const [first] = refusals(
+      call(`({ _tag: "viewing", text: "", txet: "x" })`),
+    );
+    expect(first?.at.startsWith("txet")).toBe(true);
+  });
+
+  // In the pair, an extra property on a phase with no optional one compiled
+  // before, written `as const`, so only this one can be refused there.
+  it.each([
+    `({ _tag: "open", noet: "x" })`,
+    `[{ _tag: "open", noet: "x" }, []]`,
+  ])("a misspelled optional property in %s, at that property", (start) => {
+    const [first] = refusals(`
+type Door = { readonly _tag: "open"; readonly note?: string } | { readonly _tag: "shut" };
+declare const door: Transitions<Door, DocMsg>;
+export const m = defineMachine({ init: () => ${start}, update: door });`);
+    expect(first?.at.startsWith("noet")).toBe(true);
+  });
+
+  // TypeScript looks inside a returned expression and not inside a block body.
+  // A method or a block body is refused too, on `init`.
+  it.each([
+    `init() { return { _tag: "viewng", text: "" }; }`,
+    `init: () => { return { _tag: "viewing", text: "", txet: "x" }; }`,
+  ])("refuses %s on init", (init) => {
+    const [first] = refusals(
+      `export const m = defineMachine({ ${init}, update });`,
+    );
+    expect(first?.at.startsWith("init")).toBe(true);
   });
 
   it.each([

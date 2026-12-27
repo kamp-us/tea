@@ -803,17 +803,16 @@ function defineMachine<
   S,
   M extends { _tag: string },
   C extends Cmd,
-  const I,
+  const I extends { readonly _tag: string } | readonly [S & { readonly _tag: string }, readonly C[]],
   U extends Sub,
   Ctx,
   Subs,
 >(
-  m: [S] extends [{ _tag: string }] ? Omit<Machine<NoInfer<S>, NoInfer<M>, NoInfer<C>, U, Ctx>, "init" | "update"> & {
-    init: (loaded: NoInfer<S> | null, ctx: Ctx) => I;
-    update: Transitions<S, M, C>;
-  } & {
+  m: [S] extends [{ _tag: string }] ? TableRest<S, M, C, U, Ctx> & {
+    init: (loaded: NoInfer<S> | null, ctx: Ctx) => I & NoExtra<I, S>;
     readonly subs?: Subs;
     readonly types?: undefined;
+    update: Transitions<S, M, C>;
   } : never,
 ): Machine<S, M, C, TableSub<I, Subs, U>, Ctx>
 function defineMachine<
@@ -869,12 +868,13 @@ function defineMachine<
   TS,
   TM extends { _tag: string },
   TC extends Cmd,
-  const TI,
+  const TI extends { readonly _tag: string } | readonly [TS & { readonly _tag: string }, readonly TC[]],
 >(
-  m: [TS] extends [{ _tag: string }] ? Omit<Machine<NoInfer<TS>, NoInfer<TM>, NoInfer<TC>, U, Ctx>, "init" | "update"> & {
-    init: (loaded: NoInfer<TS> | null, ctx: Ctx) => TI;
-    update: Transitions<S, M, C>;
-  } & { readonly types?: undefined } : Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
+  m: [TS] extends [{ _tag: string }] ? TableRest<TS, TM, TC, U, Ctx> & {
+    init: (loaded: NoInfer<TS> | null, ctx: Ctx) => TI & NoExtra<TI, TS>;
+    readonly types?: undefined;
+    update: Transitions<TS, TM, TC>;
+  } : Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
 ): Machine<S, M, C, U, Ctx>
 ```
 

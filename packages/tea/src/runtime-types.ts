@@ -1522,7 +1522,7 @@ export type MachineTypes<
 //   defineMachine({ init: () => ({ _tag: "viewing" }), update });
 //
 // The table's type already carries `S`, `M` and `C`, so it is the one inference
-// site, and `init` is only checked against it (`TableMachine`). Three facts
+// site, and `init` is only checked against it (`Start`). Three facts
 // about the compiler shape how that is written; `src/typed-table-init.test.ts`
 // pins what follows from each.
 //
@@ -1590,7 +1590,32 @@ type TableContext<S> = [S] extends [{ _tag: string }]
 // What `init` may return beside a typed table: the pair, or the State alone when
 // it starts no command. A State that is itself an array has to be written as the
 // pair, because `defineMachine` tells the two apart by `Array.isArray`.
-type Start<S, C> = Exclude<S, readonly unknown[]> | readonly [S, readonly C[]];
+//
+// `_tag` is spelled out so that the constraint has a shape of its own: the
+// generated reference prints that shape, and nothing at all without one.
+type Start<S, C> =
+  | Exclude<S & { readonly _tag: string }, readonly unknown[]>
+  | readonly [S & { readonly _tag: string }, readonly C[]];
+
+// Joined to what `init` returns. A property that State does not have, a
+// misspelled optional one say, becomes `never`, and the error lands on it.
+// TypeScript makes no such check on a value it infers a type from. With no such
+// property this is `unknown`, which leaves every other error as it was.
+type NoExtra<I, S> = I extends readonly [infer State, unknown]
+  ? [ExtraKeys<State, S>] extends [never]
+    ? unknown
+    : readonly [{ readonly [K in ExtraKeys<State, S>]: never }, unknown]
+  : [ExtraKeys<I, S>] extends [never]
+    ? unknown
+    : { readonly [K in ExtraKeys<I, S>]: never };
+type ExtraKeys<I, S> = I extends { readonly _tag: infer Tag }
+  ? Exclude<keyof I, KeysOf<S, Tag>>
+  : never;
+type KeysOf<S, Tag> = S extends { readonly _tag: infer T }
+  ? Tag extends T
+    ? keyof S
+    : never
+  : never;
 
 // `subs` left out leaves `Subs` at `unknown`. A machine that starts with a State
 // alone then has no Sub to run; the pair keeps the `Sub` it has always had.
@@ -1603,38 +1628,58 @@ type TableSub<I, Subs, U extends Sub> = [unknown, I] extends [
     ? Sub<never>
     : U;
 
-// A machine whose `S`, `M` and `C` come from `update` alone, and whose start `I`
-// is checked against them. `U` and `Ctx` are inferred as in every other form.
-type TableMachine<
+// What a machine beside a typed table has besides `init` and `update`. `U` and
+// `Ctx` are inferred as in every other form.
+type TableRest<
   S extends { _tag: string },
   M extends { _tag: string },
   C extends Cmd,
-  I,
   U extends Sub,
   Ctx,
 > = Omit<
   Machine<NoInfer<S>, NoInfer<M>, NoInfer<C>, U, Ctx>,
   "init" | "update"
-> & {
-  init: (loaded: NoInfer<S> | null, ctx: Ctx) => I;
-  update: Transitions<S, M, C>;
-};
+>;
 
-// Every reader of a machine gets `[State, Cmd[]]`. Only a tagged State counts as
-// a State returned alone; anything else is passed on for the reader to refuse.
+// The machine for a definition whose `init` may return the State alone: a copy
+// whose `init` always returns `[State, Cmd[]]`, so every reader gets the tuple.
+// The definition is left as its author wrote it, because its type still says what
+// its own `init` returns. The copy keeps every property as it was declared.
 const pairedInits = new WeakSet<object>();
-function pairedInit<S, C, Ctx>(
-  init: (loaded: S | null, ctx: Ctx) => Start<S, C>,
-): (loaded: S | null, ctx: Ctx) => readonly [S, readonly C[]] {
-  return function (this: unknown, loaded, ctx) {
-    const start: unknown = init.call(this, loaded, ctx);
+function withPairedInit<S, C, Ctx, T extends object>(
+  definition: T & { init: (loaded: S | null, ctx: Ctx) => Start<S, C> },
+): T {
+  const { init } = definition;
+  function paired(this: unknown, loaded: S | null, ctx: Ctx): unknown {
+    // On the machine itself `this` is the author's object, private fields and all.
+    const start: unknown = init.call(
+      this === machine ? definition : this,
+      loaded,
+      ctx,
+    );
+    // Only a tagged State counts as a State returned alone. Anything else is
+    // passed on for the reader to refuse.
     const alone =
       typeof start === "object" &&
       start !== null &&
       !Array.isArray(start) &&
       "_tag" in start;
-    return (alone ? [start, []] : start) as readonly [S, readonly C[]];
-  };
+    return alone ? [start, []] : start;
+  }
+  const machine: T = Object.create(Object.getPrototypeOf(definition), {
+    ...Object.getOwnPropertyDescriptors(definition),
+    init: {
+      value: paired,
+      enumerable: Object.prototype.propertyIsEnumerable.call(
+        definition,
+        "init",
+      ),
+      writable: true,
+      configurable: true,
+    },
+  });
+  pairedInits.add(paired);
+  return machine;
 }
 
 // `types` + `cmds` — `C` and the settled half of `M` derive from the defs.
@@ -1680,7 +1725,8 @@ export function defineMachine<
  * defineMachine({ init: () => ({ _tag: "viewing", text: "" }), update });
  * ```
  *
- * The machine's own `init` always returns `[state, cmds]`.
+ * The machine is a new object whose `init` always returns `[state, cmds]`. The
+ * object you passed in is not changed.
  *
  * Two starts need the longer form:
  *
@@ -1702,7 +1748,9 @@ export function defineMachine<
   // Conditional as a whole, so that an `init` with a parameter is read once `S`
   // is known.
   m: [S] extends [{ _tag: string }]
-    ? TableMachine<S, M, C, I, U, Ctx> & {
+    ? TableRest<S, M, C, U, Ctx> & {
+        init: (loaded: NoInfer<S> | null, ctx: Ctx) => I & NoExtra<I, S>;
+        update: Transitions<S, M, C>;
         readonly types?: never;
         readonly subs?: Subs;
       }
@@ -1794,7 +1842,11 @@ export function defineMachine<
   const TI extends Start<TS, TC>,
 >(
   m: [TS] extends [{ _tag: string }]
-    ? TableMachine<TS, TM, TC, TI, U, Ctx> & { readonly types?: never }
+    ? TableRest<TS, TM, TC, U, Ctx> & {
+        init: (loaded: NoInfer<TS> | null, ctx: Ctx) => TI & NoExtra<TI, TS>;
+        update: Transitions<TS, TM, TC>;
+        readonly types?: never;
+      }
     : Omit<Machine<S, M, C, U, Ctx>, "update"> & {
         update: Reducer<S, M, C>;
       },
@@ -1815,31 +1867,24 @@ export function defineMachine<
   // than when an engine first reads it. A machine that skips this call meets
   // the same rule at `run` and `drive`.
   assertDistinctCmdNames(m.cmds ?? []);
+  const form = m.__form ?? detectUpdateForm(m.update as object);
+  // Pair a State returned alone ONCE, here. `init` is not called, a machine that
+  // was already paired is not copied again, and a flat machine never is.
+  const machine =
+    form === "transitions" && !pairedInits.has(m.init) ? withPairedInit(m) : m;
   // Tag the update form ONCE, here at the typed construction boundary, so no
   // downstream reader re-derives it structurally. Non-enumerable so it does not
   // serialize, show up in `Object.keys`, or collide with a Msg._tag key.
   // Idempotent under re-wrap (`defineMachine(defineMachine(m))`).
-  if (m.__form === undefined) {
-    Object.defineProperty(m, "__form", {
-      value: detectUpdateForm(m.update as object),
+  if (machine.__form === undefined) {
+    Object.defineProperty(machine, "__form", {
+      value: form,
       enumerable: false,
       writable: false,
       configurable: true,
     });
   }
-  // Pair a State returned alone ONCE, here, so every reader still gets the tuple.
-  // `init` is wrapped, not called. A flat machine keeps the function it was given.
-  if (m.__form === "transitions" && !pairedInits.has(m.init)) {
-    const pair = pairedInit(m.init);
-    pairedInits.add(pair);
-    Object.defineProperty(m, "init", {
-      value: pair,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return m as Machine<S, M, C, U, Ctx>;
+  return machine as Machine<S, M, C, U, Ctx>;
 }
 
 // === asReducer: the validated minting path for a reducer ===
