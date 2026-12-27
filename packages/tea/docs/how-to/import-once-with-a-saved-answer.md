@@ -31,18 +31,21 @@ recognize a repeated request, for example by `importId`
 ## Run it
 
 The whole program is [`import-once-with-a-saved-answer.ts`](../../examples/import-once-with-a-saved-answer.ts),
-in the installed package from the release that ships this page. Node does not strip
-types inside `node_modules`, so copy it out. The `.mts` name makes it an ES module in
-any project. With Node 22.18 or later:
+in the installed package beside this page. Run a copy in a scratch folder, because Node
+does not strip types inside `node_modules`. With Node 22.18 or later, start in the
+project that has `@kampus/tea` installed:
 
 ```sh
-npm install @kampus/tea effect@4.2.0 zod@4.5.4
+version=$(node -p "require('./node_modules/@kampus/tea/package.json').version")
+cd "$(mktemp -d)" && npm init -y
+npm install "@kampus/tea@$version" effect@4.2.0 zod@4.5.4
 tea=node_modules/@kampus/tea
 cp "$tea/examples/import-once-with-a-saved-answer.ts" import-once.mts
 node import-once.mts
 ```
 
-It uses a stub notebook and temporary journal files, prints what it measured and
+Without an installed copy, set `version` to the exact release you are reading about. It
+must ship the program. The run uses a stub notebook and temporary journal files, prints what it measured and
 ends with `import-once: all checks passed`.
 
 ## Ask State when part 1 is missing
@@ -113,6 +116,10 @@ const awaited = (log: Log, { importId }: Command, ctx: unknown) =>
 Checking only that State has no notes yet is not enough. A request can be refused
 and corrected before the refusal is confirmed. The wake then hands out both
 deliveries, and State does not have the first one's notes when the second runs.
+
+**A pending import is not an edit queue.** Until its answer arrives, a new request for
+the same `importId` is ignored, even with other `sources`, and it is not kept for later.
+Send changed sources only once State says `rejected`.
 
 After recovery, read the import from State. A saved answer says the log holds the
 result, not that the machine applied it.
@@ -211,12 +218,22 @@ was never requested.
 show that it was refused: the request may still be on its way. If the notebook holds the
 notes twice, leave both there until their owner says which ones the import stands for.
 
-`startFresh` writes nothing when it fails:
+These failures come before the first write, so nothing was created:
 
 - `Unsettled`: `ids` names each import that is missing or `pending`. Settle those first.
 - `RenameConflict`: choose an id the older log never asked for.
-- `TargetNotEmpty`: name a journal that holds no log.
+- `TargetNotEmpty`: the journal already holds a log, perhaps from your last attempt.
+  Inspect it as below.
 - `StateUnread`: the new journal could not be read. `cause` says why.
+
+**`StoreFailed` is different:** the log may exist, because a write can land and lose its
+acknowledgement. Do not start another journal. Stop the process, then read the same one
+with `logState(machine, openLog(journal, snapshotEvery))`, which writes nothing:
+
+- **`null`:** no log was created. Call `startFresh` on this journal again.
+- **The State you gave:** the log was created. Open it as usual.
+- **Anything else, or the read fails:** stop, and keep the journal until you know what
+  wrote it.
 
 ```ts
 /** Reads a log an older host wrote, through the same schemas. */
@@ -251,7 +268,8 @@ const askedIn = (log: Log) =>
 
 /**
  * Start an empty log from the State you checked against the notebook, with the
- * unsupported id as `renamed`. It writes nothing unless every import is settled.
+ * unsupported id as `renamed`. Its own refusals write nothing. A `StoreFailed`
+ * leaves open whether the log was created: inspect it before anything else.
  */
 const startFresh = (
   log: Log,
@@ -287,7 +305,7 @@ const startFresh = (
     if ((yield* historyOf(log)).records.length > 0)
       return yield* Effect.fail({
         _tag: "TargetNotEmpty",
-        message: "this journal already holds a log: name one that holds none",
+        message: "this journal already holds a log: inspect it first",
       } as const);
     const first = notebookMachine("import_notes_once", checked);
     const runtime = yield* open(log, onError, first);

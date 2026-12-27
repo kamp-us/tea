@@ -97,7 +97,8 @@ const notebookMachine = (
     types: { model: {} as State, msg: {} as Msg, cmd: {} as Command },
     init: (loaded) => [loaded ?? start, []],
     update: {
-      // Only a new import or a rejected one starts work.
+      // Only a new import or a rejected one starts work. A pending one ignores a
+      // new request, even with other sources: it is not an edit queue.
       import_requested: (s, { importId, sources }) => {
         const status = statusOf(s, importId);
         return status === "pending" || status === "imported"
@@ -276,7 +277,8 @@ const askedIn = (log: Log) =>
 
 /**
  * Start an empty log from the State you checked against the notebook, with the
- * unsupported id as `renamed`. It writes nothing unless every import is settled.
+ * unsupported id as `renamed`. Its own refusals write nothing. A `StoreFailed`
+ * leaves open whether the log was created: inspect it before anything else.
  */
 const startFresh = (
   log: Log,
@@ -312,7 +314,7 @@ const startFresh = (
     if ((yield* historyOf(log)).records.length > 0)
       return yield* Effect.fail({
         _tag: "TargetNotEmpty",
-        message: "this journal already holds a log: name one that holds none",
+        message: "this journal already holds a log: inspect it first",
       } as const);
     const first = notebookMachine("import_notes_once", checked);
     const runtime = yield* open(log, onError, first);
@@ -530,9 +532,11 @@ export {
   Notebook,
   notebookMachine,
   olderLog,
+  open,
   opened,
   openLog,
   partOnly,
+  send,
   type State,
   startFresh,
   statusOf,

@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Effect, Result } from "effect";
+import { Effect, Fiber, Result } from "effect";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   activation,
@@ -30,10 +30,12 @@ import {
   Notebook,
   notebookMachine,
   olderLog,
+  open,
   opened,
   openLog,
   partOnly,
   type State,
+  send,
   startFresh,
   statusOf,
   stubNotebook,
@@ -276,6 +278,79 @@ describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
     // The part is gone only where a checkpoint has passed it.
     const evicted = await recover("import_notes_once", [later], lost, partOnly);
     expect(evicted.calls).toBe(snapshotEvery === 1 ? 2 : 1);
+  });
+});
+
+describe.each(tags)("%s: a pending import is not an edit queue", (tag) => {
+  const changed = importRequest("import-1", ["second", "first"]);
+
+  /** Send the changed request while the notebook still works on the first. */
+  const editWhilePending = async (sources: typeof drafts) => {
+    const stub = stubNotebook(sources);
+    const directory = folder();
+    const file = fileJournal(directory);
+    let answer = () => {};
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    const importNotes = stub.importNotes;
+    stub.importNotes = (names) =>
+      Effect.promise(() => held).pipe(Effect.andThen(importNotes(names)));
+    const requests = async () =>
+      (await history(directory)).records.filter(
+        ({ record }) =>
+          record._tag === "message" && record.msg._tag === "import_requested",
+      ).length;
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const log = openLog(file, 1);
+        const runtime = yield* open(log, () => {}, notebookMachine(tag));
+        const sent = [];
+        for (const [i, msg] of [importRequest("import-1"), changed].entries()) {
+          sent.push(yield* Effect.forkChild(send(runtime, msg)));
+          yield* Effect.promise(() =>
+            vi.waitFor(async () => expect(await requests()).toBe(i + 1)),
+          );
+        }
+        expect(statusOf(runtime.getState(), "import-1")).toBe("pending");
+        answer();
+        for (const fiber of sent) yield* Fiber.join(fiber);
+        yield* runtime.idle();
+        yield* runtime.stop();
+      }).pipe(Effect.provideService(Notebook, stub), Effect.scoped),
+    );
+    await file.close();
+    stub.importNotes = importNotes;
+    return { stub, directory };
+  };
+
+  it("the first request's sources are imported, once", async () => {
+    const { stub, directory } = await editWhilePending(drafts);
+    const woken = await opened(directory, stub, [], { snapshotEvery: 1 });
+    expect(await measured(directory, stub, "import-1", woken)).toEqual({
+      calls: 1,
+      ids: "7,8",
+      applied: 1,
+      notes: original,
+    });
+  });
+
+  it("after a refusal the changed request has to be sent again", async () => {
+    const { stub, directory } = await editWhilePending(blank);
+    stub.sources = drafts;
+    const every = { snapshotEvery: 1 };
+    const woken = await opened(directory, stub, [], every);
+    expect(statusOf(woken.state, "import-1")).toBe("rejected");
+    expect(stub.calls).toBe(1);
+    const again = await opened(directory, stub, [changed], every);
+    expect(await measured(directory, stub, "import-1", again)).toMatchObject({
+      calls: 2,
+      ids: "7,8",
+      notes: [
+        { id: 7, text: "call Ada" },
+        { id: 8, text: "buy milk" },
+      ],
+    });
   });
 });
 
@@ -547,6 +622,73 @@ describe("startFresh writes nothing until everything is settled", () => {
   });
 
   afterAll(() => expect(stub.calls).toBe(0));
+});
+
+it.each([
+  true,
+  false,
+])("startFresh loses the first write's acknowledgement, landed: %s", async (landed) => {
+  const stub = stubNotebook(drafts);
+  const fresh = folder();
+  const asked = new Set(["other"]);
+  const checked: State = {
+    title: "moved",
+    imports: { other: { status: "imported", notes: original } },
+  };
+  const file = fileJournal(fresh);
+  const lost = startFresh(
+    openLog(
+      {
+        ...file,
+        append: async (stream, records) => {
+          if (landed) await file.append(stream, records);
+          return {
+            _tag: "journal_io",
+            operation: "append",
+            message: "acknowledgement lost",
+            uncertain: true,
+          };
+        },
+      },
+      1,
+    ),
+    () => {},
+    asked,
+    "import-1",
+    checked,
+  );
+  const outcome = await Effect.runPromise(
+    lost.pipe(
+      Effect.provideService(Notebook, stub),
+      Effect.scoped,
+      Effect.result,
+    ),
+  );
+  await file.close();
+  expect(outcome).toMatchObject({
+    failure: { _tag: "StoreFailed", operation: "save" },
+  });
+
+  // Inspect the same journal: reading it says which of the two happened.
+  const was = bytes(fresh);
+  const found = await onLog(fresh, (log) => logState(machine, log));
+  expect(found).toEqual(landed ? checked : null);
+  expect(bytes(fresh)).toEqual(was);
+
+  const again = await start(fresh, stub, asked, "import-1", checked);
+  if (landed) {
+    expect(again).toMatchObject({ failure: { _tag: "TargetNotEmpty" } });
+    expect(bytes(fresh)).toEqual(was);
+  } else expect(Result.isSuccess(again)).toBe(true);
+
+  // Either way one log was created, once, and it opens as usual.
+  const { records } = await history(fresh);
+  expect(records.map(({ record }) => record._tag)).toEqual(["birth"]);
+  const { state } = await opened(fresh, stub, [importRequest("other")], {
+    snapshotEvery: 1,
+  });
+  expect(state).toEqual(checked);
+  expect(stub.calls).toBe(0);
 });
 
 describe("the audit refuses a log it cannot read whole", () => {
