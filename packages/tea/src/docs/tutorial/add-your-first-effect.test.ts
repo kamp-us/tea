@@ -61,7 +61,6 @@ describe(
     let tea: string;
     let work: string;
     let finished: string;
-    let firstEffect: { folder: string; after: Printed };
     let copies = 0;
 
     const copy = async (source: string): Promise<string> => {
@@ -101,14 +100,6 @@ describe(
       finished = join(work, "first-lesson");
       await mkdir(finished);
       await follow(await readFile(firstLesson, "utf8"), finished, tea);
-
-      const folder = await copy(finished);
-      const [after] = await lesson(markdown.slice(0, resumeAt), folder);
-      assert(
-        after?.printed === ONE_EFFECT,
-        "the first effect did not run as shown",
-      );
-      firstEffect = { folder, after };
     }, 240_000);
 
     afterAll(async () => {
@@ -130,6 +121,23 @@ describe(
       expect(steps.length).toBeGreaterThan(0);
     });
 
+    // Only later omissions need this run. Concurrent tests share the promise
+    // and each takes a private copy of the folder after the run succeeds.
+    const runFirstEffect = async () => {
+      const folder = await copy(finished);
+      const [after] = await lesson(markdown.slice(0, resumeAt), folder);
+      assert(
+        after?.printed === ONE_EFFECT,
+        "the first effect did not run as shown",
+      );
+      return { folder, after };
+    };
+    let checked: ReturnType<typeof runFirstEffect> | undefined;
+    const firstEffect = () => {
+      checked ??= runFirstEffect();
+      return checked;
+    };
+
     it.concurrent.each(
       steps,
     )("does not get there once $name is taken off the page", async ({
@@ -137,7 +145,9 @@ describe(
       at,
     }) => {
       const { folder, after } =
-        at < resumeAt ? { folder: finished, after: undefined } : firstEffect;
+        at < resumeAt
+          ? { folder: finished, after: undefined }
+          : await firstEffect();
       const from = after ? resumeAt : 0;
       expect(markdown.slice(from)).toContain(block);
       const without =
