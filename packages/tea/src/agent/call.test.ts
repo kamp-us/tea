@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { owedCallsOf } from "../internal/owed-calls";
 import { cmdContractOver } from "../pure/core";
-import { brainRun, errOf, type LlmCall, type LlmFailMsg } from "./call";
+import {
+  brainRun,
+  brainRunFrom,
+  errOf,
+  type LlmCall,
+  type LlmFailMsg,
+} from "./call";
 
 // ---------------------------------------------------------------------------
 // The brain call's typed failure and its run Cmd. The slice that tracks the call
@@ -87,5 +94,42 @@ describe("the run Cmd", () => {
         cmd: { ...issued, input: { ...issued.input, payload: null } },
       }),
     ).toThrow("Answer Cmd mismatch");
+  });
+
+  it("hands a logged full prompt out as written, without building it again, only while its call is awaited", () => {
+    const { logged } = cmdContractOver(
+      [
+        brainRunFrom({
+          awaits: (state, id) => state === id,
+          requestOf: () => {
+            throw new Error("a prompt the log holds is not built again");
+          },
+        }),
+      ],
+      () => 0,
+    );
+    const full = { _tag: "resilient_run", key: "act", id: "a", input: call };
+    expect(logged.restore(full, "a")).toBe(full);
+    expect(logged.restore(full, "b")).toBeNull();
+  });
+
+  it("speaks for the agent's two model calls and leaves every other Cmd alone", () => {
+    const calls = owedCallsOf([
+      brainRunFrom({
+        awaits: (state, id) => state === id,
+        requestOf: () => call,
+      }),
+    ]);
+    const said = (_tag: string, id?: string) => {
+      const owed = { _tag, ...(id === undefined ? {} : { id }) };
+      return [calls?.refusal(owed) ?? null, calls?.awaited(owed, "a")];
+    };
+    for (const tag of ["resilient_run", "compact_run"]) {
+      expect(said(tag, "a")).toEqual([null, true]);
+      expect(said(tag, "b")).toEqual([null, false]);
+      expect(said(tag)[0]).toContain(`("${tag}") logged without a call id`);
+    }
+    expect(said("send_email")).toEqual([null, true]);
+    expect(said("send_email", "b")).toEqual([null, true]);
   });
 });

@@ -8,7 +8,7 @@ Tier: `stable`
 import { … } from "@kampus/tea";
 ```
 
-## Exports (209)
+## Exports (214)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -116,6 +116,7 @@ import { … } from "@kampus/tea";
 | [`liftSlice`](#liftSlice) | Function | stable | Lift a battery verb's result into the host state that carries its slice. |
 | [`ListenerTarget`](#ListenerTarget) | Interface | stable | The imperative listener target, expressed as the `add`/`remove` pair the substrate pairs into a reconciled resource. |
 | [`LogAppend`](#LogAppend) | Interface | stable | The canonical admission and whether it was newly appended. |
+| [`logBirth`](#logBirth) | Function | experimental | The State a log was born with, the provenance its birth recorded and the bytes its frame holds, read from the first frame alone; `null` for a log nothing has written to. |
 | [`LogCommit`](#LogCommit) | Interface | stable | The decoded State and deliveries returned by a committed transition. |
 | [`LogConfirmation`](#LogConfirmation) | Interface | stable | The result of acknowledging an owed delivery. |
 | [`LogDisposition`](#LogDisposition) | Type | stable | The durable result of consuming a message. |
@@ -125,10 +126,13 @@ import { … } from "@kampus/tea";
 | [`LoggedTimer`](#LoggedTimer) | Interface | stable | A committed timer decision. |
 | [`logLedger`](#logLedger) | Function | stable | Restore the single delivery ledger, including its consumed high-water mark. |
 | [`LogMessage`](#LogMessage) | Interface | stable | A canonical admitted message, saved before reduction. |
+| [`logOwed`](#logOwed) | Function | experimental | The deliveries the store's log still owes, oldest first: what `logLedger(await store.readLog()).surviving()` gives, read from the newest checkpoint and the frames after it instead of from the whole log. |
 | [`LogRead`](#LogRead) | Interface | stable | A coherent validated log and its derived checkpoint. |
 | [`LogRecord`](#LogRecord) | Type | stable | The atomic records retained by a durable log. |
 | [`logState`](#logState) | Function | stable | The State a stored run stands for now, read in one call without waking it. |
 | [`LogStep`](#LogStep) | Type | stable | An atomic birth or source transition request. |
+| [`logStepCount`](#logStepCount) | Function | experimental | How many steps the store's log has applied, read from its newest checkpoint on. |
+| [`logSteps`](#logSteps) | Function | experimental | The steps `logUpdates` would give from `fromSeq` to `toSeq`, one at a time, read from the store's journal a page at a time. |
 | [`logUpdates`](#logUpdates) | Function | stable | Every applied message in commit order, with the State after it and the Cmds that step started. |
 | [`Machine`](#Machine) | Type | stable | A machine as plain data: `init`, `update`, and optionally `subs`, `cmds` and `identity`. |
 | [`MachineShape`](#MachineShape) | Type | stable | What `describeMachine` returns: the Msg types a machine handles and, for a transitions machine, its states and the Msg types each one accepts. |
@@ -186,6 +190,7 @@ import { … } from "@kampus/tea";
 | [`Store`](#Store) | Interface | stable | Where an engine loads and saves a machine's state. |
 | [`StoreAndOnError`](#StoreAndOnError) | Type | stable | The `store` and `onError` options of a run: a fenced store needs an `onError`, and the mistake does not compile (ADR 0031). |
 | [`StoreConflictError`](#StoreConflictError) | Class | stable | Thrown when a fenced save finds a version other than the one it expected — another live writer has this run. |
+| [`StoredLogUpdate`](#StoredLogUpdate) | Type | experimental | A step with what the journal holds for it. |
 | [`StoreRefusedError`](#StoreRefusedError) | Class | stable | `ready` rejects with this when the saved state could not be restored: `migrate` returned refuse, or `load` / `migrate` threw (that throw is the `cause`). |
 | [`structuralHash`](#structuralHash) | Function | stable | Turn a plain-data value into a stable string that does not depend on object key order. |
 | [`Sub`](#Sub) | Type | stable | A running subscription as its runner sees it: its `_tag`, the `deps` value the machine's `subs` entry returned, and an `id` derived from both. |
@@ -237,10 +242,68 @@ function absurd(x: never): never
 ### `acceptedTypes`
 
 ```ts
-function acceptedTypes<S>(
-  machine: { __form?: UpdateForm; update: object },
-  state: S,
+function acceptedTypes<
+  S,
+  T extends InspectedTable = InspectedTable,
+  State = unknown,
+>(
+  machine: T & (InspectedTable | {
+    init?: (...args: never) => readonly [State, unknown];
+  }),
+  state: StateArg<S, T, State>,
 ): readonly string[]
+```
+
+Recommended for:
+
+- [Check which Msgs the full current State accepts](../README.md#accepted-now)
+- [Recheck edits on delivery](../README.md#preview)
+
+Complete example:
+
+```ts
+import {
+  acceptedTypes,
+  acceptsOf,
+  defineMachine,
+  msgKeysOf,
+} from "@kampus/tea";
+
+type Draft =
+  | { readonly _tag: "editing"; readonly text: string }
+  | { readonly _tag: "published" };
+type DraftMsg =
+  | { readonly _tag: "user_typed"; readonly text: string }
+  | { readonly _tag: "user_published" }
+  | { readonly _tag: "user_retracted" };
+
+// Every cell throws, so a question that ran one would fail here.
+const ran = (_s: Draft): never => {
+  throw new Error("asking a machine must not run its cells");
+};
+const draft = defineMachine({
+  types: { model: {} as Draft, msg: {} as DraftMsg },
+  init: (loaded) => [loaded ?? { _tag: "editing", text: "" }, []],
+  update: {
+    editing: { user_typed: ran, user_published: ran },
+    published: { user_retracted: ran },
+  },
+});
+
+// You hold the full current State.
+const current: Draft = { _tag: "editing", text: "tea" };
+console.log("this State:", acceptedTypes(draft, current).join(", "));
+
+// You hold only a phase's name, as a tool or a diagram does.
+console.log("a phase:", acceptsOf(draft, "published").join(", "));
+
+// You want every Msg the machine handles, whatever its State.
+console.log("the machine:", msgKeysOf(draft).join(", "));
+
+// Prints:
+// this State: user_typed, user_published
+// a phase: user_retracted
+// the machine: user_typed, user_published, user_retracted
 ```
 
 <a id="acceptsOf"></a>
@@ -253,6 +316,10 @@ function acceptsOf(
   stateType: string,
 ): readonly string[]
 ```
+
+Recommended for:
+
+- [Inspect which Msgs a named phase accepts, with no State in hand](../README.md#accepted-in-a-phase)
 
 <a id="AnyCmdDef"></a>
 
@@ -341,6 +408,10 @@ function applyCell<
 ): readonly [S, readonly C[]]
 ```
 
+Recommended for:
+
+- [You step the machine yourself and must ignore late answers to its one current request](../README.md#late-answers-by-hand)
+
 <a id="applyCellChecked"></a>
 
 ### `applyCellChecked`
@@ -356,6 +427,10 @@ function applyCellChecked<
   msg: M,
 ): readonly [S, readonly C[]]
 ```
+
+Recommended for:
+
+- [Step once with development checks that the cell is pure](../README.md#checked-step)
 
 <a id="applyEffectEvent"></a>
 
@@ -670,6 +745,10 @@ const Cmd: {
 }
 ```
 
+Recommended for:
+
+- [A Cmd needs typed success and error outcomes](../README.md#typed-effect)
+
 <a id="CmdDef"></a>
 
 ### `CmdDef`
@@ -786,7 +865,7 @@ function defineMachine<
   m: NoInfer<Omit<Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>, "cmds">> & {
     readonly cmds: readonly D[];
     readonly types: MachineTypes<S, M, Cmd<never>, U, Ctx>;
-  },
+  } | TableContext<S>,
 ): Machine<S, M | Settled<D>, CmdOf<D>, U, Ctx>
 function defineMachine<
   S,
@@ -799,6 +878,22 @@ function defineMachine<
     readonly types: MachineTypes<S, M, C, U, Ctx>;
   },
 ): Machine<S, M, C, U, Ctx>
+function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  const I extends { readonly _tag: string } | readonly [S & { readonly _tag: string }, readonly C[]],
+  U extends Sub,
+  Ctx,
+  Subs,
+>(
+  m: [S] extends [{ _tag: string }] ? TableRest<S, M, C, U, Ctx> & {
+    init: (loaded: NoInfer<S> | null, ctx: Ctx) => I & NoExtra<I, S>;
+    readonly subs?: Subs;
+    readonly types?: undefined;
+    update: Transitions<S, M, C>;
+  } : never,
+): Machine<S, M, C, TableSub<Subs, U>, Ctx>
 function defineMachine<
   S,
   M extends { _tag: string },
@@ -830,7 +925,7 @@ function defineMachine<
   U extends Sub,
   Ctx,
 >(
-  m: Omit<Machine<S, M, C, U, Ctx>, "update"> & {
+  m: Omit<Machine<S, M, NoInfer<C>, U, Ctx>, "update"> & {
     update: [S] extends [{ _tag: string }] ? Transitions<S, M, C> : never;
   },
 ): Machine<S, M, C, U, Ctx>
@@ -843,7 +938,29 @@ function defineMachine<
 >(
   m: Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
 ): Machine<S, M, C, U, Ctx>
+function defineMachine<
+  S,
+  M extends { _tag: string },
+  C extends Cmd,
+  U extends Sub,
+  Ctx,
+  TS,
+  TM extends { _tag: string },
+  TC extends Cmd,
+  const TI extends { readonly _tag: string } | readonly [TS & { readonly _tag: string }, readonly TC[]],
+>(
+  m: [TS] extends [{ _tag: string }] ? TableRest<TS, TM, TC, U, Ctx> & {
+    init: (loaded: NoInfer<TS> | null, ctx: Ctx) => TI & NoExtra<TI, TS>;
+    readonly types?: undefined;
+    update: Transitions<TS, TM, TC>;
+  } : Omit<Machine<S, M, C, U, Ctx>, "update"> & { update: Reducer<S, M, C> },
+): Machine<S, M, C, U, Ctx>
 ```
+
+Recommended for:
+
+- [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
+- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
 
 <a id="defineManagedResource"></a>
 
@@ -1675,6 +1792,10 @@ interface Identity<S, M> {
 }
 ```
 
+Recommended for:
+
+- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
+
 <a id="IdentityDropNotice"></a>
 
 ### `IdentityDropNotice`
@@ -1793,10 +1914,34 @@ interface ListenerTarget<Args extends readonly unknown[], S extends Sub, Ctx> {
 
 ```ts
 interface LogAppend<M> {
+  /**
+   * `false` when the log already had this message, so nothing was written. The engine then
+   * tells from `entry.seq` alone whether it still has to apply the message.
+   */
   readonly appended: boolean;
+  /**
+   * The admission as the log holds it. For a message the log keeps, pending or applied,
+   * `seq` is the exact position of its first admission, the one `readLog()` gives it. It is
+   * `0` only for a repeat whose message is settled and dropped from the store, never for a
+   * pending one: the engine takes `0` as settled, and this run would not apply the message.
+   */
   readonly entry: PersistedLogRecord<LogMessage<M>>;
   readonly version: number;
 }
+```
+
+<a id="logBirth"></a>
+
+### `logBirth`
+
+```ts
+function logBirth<S, M extends { _tag: string }, C>(
+  store: LoggedStore<S, M, C>,
+): Promise<{
+  readonly bytes: number;
+  readonly provenance: unknown;
+  readonly state: S;
+} | null>
 ```
 
 <a id="LogCommit"></a>
@@ -1860,10 +2005,12 @@ interface LoggedCmd<C> {
   readonly keep: (cmd: C) => C;
   /**
    * The Cmd to run, from the one the log kept and the State the run holds when
-   * it hands the Cmd out: right after the step that issued it, or on a wake.
-   * Returns `null` when that State no longer asks for the Cmd, and the engine
-   * then confirms the delivery without running it. A Cmd that was written whole
-   * comes back as it is.
+   * it hands the Cmd out: right after the step that issued it, on a wake, or on a
+   * repeat of an input whose Cmd a refused read kept from starting.
+   * Returns `null` when that State no longer asks for the Cmd, and a wake or such a
+   * repeat then confirms the delivery without running it. That holds for a Cmd that was
+   * written whole too: it comes back as it is only while the State asks for it,
+   * where the def can tell.
    */
   readonly restore: (kept: C, state: unknown) => C | null;
 }
@@ -1934,6 +2081,20 @@ interface LogMessage<M> {
 }
 ```
 
+<a id="logOwed"></a>
+
+### `logOwed`
+
+```ts
+function logOwed<S, M extends { _tag: string }, C>(
+  store: LoggedStore<S, M, C>,
+): Promise<readonly OwedEffect<C>[]>
+```
+
+Recommended for:
+
+- [List work still owed](../README.md#pending-work)
+
 <a id="LogRead"></a>
 
 ### `LogRead`
@@ -1994,6 +2155,10 @@ function logState<S, M extends { _tag: string }, C>(
 ): Promise<S | null>
 ```
 
+Recommended for:
+
+- [Read a stored run's current State without waking it](../README.md#stored-state)
+
 <a id="LogStep"></a>
 
 ### `LogStep`
@@ -2024,6 +2189,31 @@ type LogStep<S, M, C> =
     readonly timers: readonly LoggedTimer<M>[];
   }
   | Extract<LogRecord<S, M, C>, { _tag: "receipt" }>
+```
+
+<a id="logStepCount"></a>
+
+### `logStepCount`
+
+```ts
+function logStepCount<S, M extends { _tag: string }, C>(
+  store: LoggedStore<S, M, C>,
+): Promise<number>
+```
+
+<a id="logSteps"></a>
+
+### `logSteps`
+
+```ts
+function logSteps<S, M extends { _tag: string }, C>(
+  machine: CellTable<S, M> & { readonly cmds?: readonly AnyCmdDef[] },
+  store: LoggedStore<S, M, C>,
+  range?: {
+    readonly fromSeq?: number;
+    readonly toSeq?: number;
+  },
+): AsyncGenerator<StoredLogUpdate<S, M, C>>
 ```
 
 <a id="logUpdates"></a>
@@ -2266,6 +2456,10 @@ function msgKeysOf(
 ): readonly string[]
 ```
 
+Recommended for:
+
+- [List every Msg the whole machine handles](../README.md#all-messages)
+
 <a id="NoCellError"></a>
 
 ### `NoCellError`
@@ -2371,6 +2565,10 @@ interface OutcomeHelpers<Ok, E> {
 ```ts
 function owed(): Owed
 ```
+
+Recommended for:
+
+- [Work takes longer than one call or the platform's request limit](../README.md#long-work)
 
 <a id="Owed"></a>
 
@@ -2603,6 +2801,10 @@ function replay<
 }
 ```
 
+Recommended for:
+
+- [Run a sequence of Msgs with no engine and check the result](../README.md#replay-a-sequence)
+
 <a id="RunHandle"></a>
 
 ### `RunHandle`
@@ -2822,6 +3024,10 @@ function schemaMigrate<S>(
 ): (raw: unknown) => Migrated<S>
 ```
 
+Recommended for:
+
+- [The saved State shape changed and old saves must still load](../README.md#saved-state-shape)
+
 <a id="ServerSentEvent"></a>
 
 ### `ServerSentEvent`
@@ -2909,6 +3115,23 @@ class StoreConflictError extends Error {
   readonly actualVersion: number;
   readonly expectedVersion: number;
   readonly name: "StoreConflictError";
+}
+```
+
+<a id="StoredLogUpdate"></a>
+
+### `StoredLogUpdate`
+
+```ts
+type StoredLogUpdate<S, M, C> = {
+  /** UTF-8 bytes the journal holds for the step: its message and the commit that applied it. */
+  readonly bytes: number;
+  readonly cmds: readonly C[];
+  readonly event: M;
+  /** UTF-8 bytes the journal holds for the step's message. */
+  readonly messageBytes: number;
+  readonly seq: number;
+  readonly state: S;
 }
 ```
 
@@ -3125,7 +3348,7 @@ type TimerSub<M> = Sub<"timer", TimerDeps<M>>
 ### `Transitions`
 
 ```ts
-type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
+type Transitions<S extends { _tag: string }, M extends { _tag: string }, C extends Cmd = never> = { [P in S["_tag"]]: Partial<ExhaustiveTransitions<S, M, C>[P]> }
 ```
 
 <a id="Transport"></a>
@@ -3224,6 +3447,65 @@ function tryApplyCell<S, M extends { _tag: string }, C extends Cmd>(
   state: S,
   msg: M,
 ): Outcome<readonly [S, readonly C[]], NoCellError>
+```
+
+Recommended for:
+
+- [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
+- [Step once and read a refusal as data](../README.md#refusal-as-data)
+- [Recheck edits on delivery](../README.md#preview)
+
+Complete example:
+
+```ts
+import {
+  applyCellChecked,
+  defineMachine,
+  replay,
+  tryApplyCell,
+} from "@kampus/tea";
+
+type Door =
+  | { readonly _tag: "closed"; readonly opened: number }
+  | { readonly _tag: "open"; readonly opened: number };
+type DoorMsg =
+  | { readonly _tag: "user_opened" }
+  | { readonly _tag: "user_closed" };
+
+const door = defineMachine({
+  types: { model: {} as Door, msg: {} as DoorMsg },
+  init: (loaded) => [loaded ?? { _tag: "closed", opened: 0 }, []],
+  update: {
+    closed: {
+      user_opened: (s) => [{ _tag: "open", opened: s.opened + 1 }, []],
+    },
+    open: { user_closed: (s) => [{ _tag: "closed", opened: s.opened }, []] },
+  },
+});
+const closed: Door = { _tag: "closed", opened: 0 };
+
+// A refusal is a value: read it, no try/catch.
+const refused = tryApplyCell(door, closed, { _tag: "user_closed" });
+if (refused._tag === "Err")
+  console.log("refused; closed accepts:", refused.error.acceptedTypes.join());
+
+// One step, with development checks that the cell is pure. A refusal throws.
+const [next] = applyCellChecked(door, closed, { _tag: "user_opened" });
+console.log("one step:", JSON.stringify(next));
+
+// A whole sequence, from `init`.
+const msgs: DoorMsg[] = [
+  { _tag: "user_opened" },
+  { _tag: "user_closed" },
+  { _tag: "user_opened" },
+];
+const { state } = replay(door, { msgs, ctx: undefined });
+console.log("sequence:", JSON.stringify(state));
+
+// Prints:
+// refused; closed accepts: user_opened
+// one step: {"_tag":"open","opened":1}
+// sequence: {"_tag":"open","opened":2}
 ```
 
 <a id="tryFoldMsgs"></a>

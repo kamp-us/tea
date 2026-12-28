@@ -66,12 +66,13 @@ function make<
   readonly model: Schema.Schema<S>;
   readonly msg: Schema.Schema<M>;
 } {
-  const machine = {
+  const machine = defineMachine<S, M, D, U, Ctx>({
     ...spec,
     types: { ...spec.types, model: {} as S, msg: {} as M },
-  };
-  defineMachine<S, M, D, U, Ctx>(machine);
-  return machine;
+  });
+  // `defineMachine` returns the machine to use, typed as a core `Machine`, which
+  // has no schemas. Naming them here is what types them on the result.
+  return Object.assign(machine, { model: spec.model, msg: spec.msg });
 }
 
 /** A core tea machine, with the same init, update and engine contracts. */

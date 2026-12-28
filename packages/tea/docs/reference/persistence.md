@@ -32,7 +32,7 @@ Call `await journalConformance(make, { records: 10000, now: () => performance.no
 
 A fenced driver returned by `open()` exposes `fenced: true` and `appendFenced`; the same call then checks K7's atomic expected-head comparison and competing writers. K7 is skipped for plain drivers, and K8 for non-file fixtures. K3, the atomic-batch case, needs the fixture's interruption controls: a fixture whose `writePoints` returns no point gets K3 `failed` with "Fixture exposes no interruption points", and its other results still stand. See [the host fixture and deliberately broken driver](https://github.com/kamp-us/tea/blob/main/packages/tea/examples/journal-store.ts) for a runnable example.
 
-## Exports (27)
+## Exports (28)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -48,6 +48,7 @@ A fenced driver returned by `open()` exposes `fenced: true` and `appendFenced`; 
 | [`JournalEntry`](#JournalEntry) | Type | experimental | Opaque text and the position assigned by its journal. |
 | [`JournalRead`](#JournalRead) | Type | experimental | A stream's head and the entries after a requested position. |
 | [`JournalRefusal`](#JournalRefusal) | Type | experimental | Storage failure data, preserving append uncertainty. |
+| [`LogGuard`](#LogGuard) | Type | experimental | A host's own function around each operation of an `eventSourcedStore`: check a lease, open a transaction, retry. |
 | [`parseJSONL`](#parseJSONL) | Function | battery | Re-hydrate a Trace from the JSONL produced by Recorder.toJSONL. |
 | [`recorder`](#recorder) | Function | battery | Attach a recorder to a Runtime. |
 | [`Recorder`](#Recorder) | Interface | battery | A live recorder attached to a Runtime. |
@@ -123,13 +124,25 @@ type EncodedRecord = string;
 ```ts
 function eventSourcedStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: FencedJournal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced: true },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced: true;
+    readonly guard?: LogGuard;
+  },
 ): LoggedStore<S, M, C> & FencedStore<S>
 function eventSourcedStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: Journal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced?: false },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced?: false;
+    readonly guard?: LogGuard;
+  },
 ): LoggedStore<S, M, C>
 ```
+
+Recommended for:
+
+- [Save to your own database or ledger that can append atomically and read in order](../README.md#journal-store)
+- [Two processes may write the same machine's log](../README.md#two-writers)
+- [A logged run's Msg, State or Cmd shape changed and its old records must still read](../README.md#logged-run-shape)
 
 <a id="FencedJournal"></a>
 
@@ -145,6 +158,10 @@ interface FencedJournal extends Journal {
   ): Promise<JournalAppend | JournalRefusal | JournalConflict>;
 }
 ```
+
+Recommended for:
+
+- [Two processes may write the same machine's log](../README.md#two-writers)
 
 <a id="Journal"></a>
 
@@ -166,6 +183,10 @@ interface Journal {
   close(): Promise<void>;
 }
 ```
+
+Recommended for:
+
+- [Save to your own database or ledger that can append atomically and read in order](../README.md#journal-store)
 
 <a id="JournalAppend"></a>
 
@@ -229,6 +250,14 @@ type JournalRefusal =
   | { readonly _tag: "journal_corrupt"; readonly message: string };
 ```
 
+<a id="LogGuard"></a>
+
+### `LogGuard`
+
+```ts
+type LogGuard = <T>(operation: () => Promise<T>) => Promise<T>
+```
+
 <a id="parseJSONL"></a>
 
 ### `parseJSONL`
@@ -251,6 +280,10 @@ function recorder<
   opts?: RecorderOptions,
 ): Recorder<S, M>
 ```
+
+Recommended for:
+
+- [Find which Msg lost data](../README.md#lost-draft)
 
 <a id="Recorder"></a>
 
@@ -488,6 +521,10 @@ function replayTrace<
 ): ReplayResult<S, M>
 ```
 
+Recommended for:
+
+- [Find which Msg lost data](../README.md#lost-draft)
+
 <a id="RowPort"></a>
 
 ### `RowPort`
@@ -517,6 +554,113 @@ function rowStore<S>(
   port: RowPort,
   options: RowStoreOptions<S>,
 ): FencedStore<S> & DeletableStore<S>
+```
+
+Recommended for:
+
+- [Save the latest State in one SQL row with compare-and-set](../README.md#one-sql-row)
+
+Complete example:
+
+```ts
+// Needs Node 22.13 or later for `node:sqlite`. Any SQL client fits `RowPort`.
+import { DatabaseSync } from "node:sqlite";
+import { defineMachine, NoCellError, refuse } from "@kampus/tea";
+import { type RowPort, rowStore } from "@kampus/tea/persistence";
+import { run } from "@kampus/tea/promise";
+
+type Ticket =
+  | { readonly _tag: "open" }
+  | { readonly _tag: "claimed"; readonly by: string };
+type TicketMsg = { readonly _tag: "worker_claimed"; readonly by: string };
+
+const ticket = defineMachine({
+  types: { model: {} as Ticket, msg: {} as TicketMsg },
+  init: (loaded) => [loaded ?? { _tag: "open" }, []],
+  update: {
+    open: { worker_claimed: (_s, m) => [{ _tag: "claimed", by: m.by }, []] },
+    claimed: {},
+  },
+});
+
+const db = new DatabaseSync(":memory:");
+db.exec(`CREATE TABLE ticket (
+  id TEXT PRIMARY KEY, status TEXT NOT NULL, claimed_by TEXT, revision INTEGER NOT NULL
+)`);
+db.exec("INSERT INTO ticket VALUES ('t1', 'open', NULL, 1)");
+const show = (label: string) =>
+  console.log(label, JSON.stringify(db.prepare("SELECT * FROM ticket").all()));
+
+/** One table and one row id. Each method is one SQL statement. */
+const port = (id: string): RowPort => ({
+  read: async () => {
+    const row = db.prepare("SELECT * FROM ticket WHERE id = ?").get(id);
+    return row === undefined ? null : { row, revision: Number(row.revision) };
+  },
+  insert: async (c) =>
+    db
+      .prepare("INSERT INTO ticket VALUES (?, ?, ?, 1) ON CONFLICT DO NOTHING")
+      .run(id, String(c.status), c.claimed_by as string | null).changes === 1,
+  update: async (c, expected) =>
+    db
+      .prepare(
+        "UPDATE ticket SET status = ?, claimed_by = ?, revision = ? WHERE id = ? AND revision = ?",
+      )
+      .run(
+        String(c.status),
+        c.claimed_by as string | null,
+        expected + 1,
+        id,
+        expected,
+      ).changes === 1,
+  remove: async () => {
+    db.prepare("DELETE FROM ticket WHERE id = ?").run(id);
+  },
+});
+
+const store = rowStore<Ticket>(port("t1"), {
+  parse: (raw) => {
+    const row = raw as { status: unknown; claimed_by: unknown };
+    if (row.status === "open") return { _tag: "open" };
+    return row.status === "claimed" && typeof row.claimed_by === "string"
+      ? { _tag: "claimed", by: row.claimed_by }
+      : refuse("not a ticket row");
+  },
+  encode: (s) => ({
+    status: s._tag,
+    claimed_by: s._tag === "claimed" ? s.by : null,
+  }),
+  // Required. Without it: "Property 'fenced' is missing in type".
+  fenced: true,
+});
+
+/** One request: load the row, apply one Msg, save the row. */
+async function claim(by: string): Promise<void> {
+  const failures: unknown[] = [];
+  const onError = (error: unknown) => void failures.push(error);
+  const rt = await run(ticket, { store, boot: "restored", onError }).ready;
+  try {
+    await rt.dispatch({ _tag: "worker_claimed", by });
+  } finally {
+    await rt.stop();
+  }
+  if (failures.length > 0) throw new AggregateError(failures, "claim failed");
+}
+
+show("before");
+await claim("w1");
+show("after ");
+await claim("w2").catch((error: unknown) => {
+  if (!(error instanceof NoCellError)) throw error;
+  console.log("w2 refused: the ticket is already claimed");
+});
+show("still ");
+
+// Prints:
+// before [{"id":"t1","status":"open","claimed_by":null,"revision":1}]
+// after  [{"id":"t1","status":"claimed","claimed_by":"w1","revision":2}]
+// w2 refused: the ticket is already claimed
+// still  [{"id":"t1","status":"claimed","claimed_by":"w1","revision":2}]
 ```
 
 <a id="RowStoreOptions"></a>

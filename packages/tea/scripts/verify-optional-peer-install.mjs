@@ -29,6 +29,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyDiscovery } from "./verify-discovery.mjs";
 
 const pkgDir = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -216,3 +217,22 @@ run("node", [otelProbe], project);
 console.log(
   "verify-optional-peer-install: @kampus/tea/node and /agent import with no `ws` or `@opentelemetry/api` installed; ., /promise, and /testing with no `effect`; /otel imports once `@opentelemetry/api` is",
 );
+
+// ── 5. Every recommendation works from the installed package. ─────────────────
+// The versions this repo builds with, so the consumer checks the same compiler.
+const pinned = [
+  "typescript",
+  "zod",
+  "fast-check",
+  "@types/node",
+  "@types/ws",
+  "@cloudflare/workers-types",
+  // Newer than the SDK accepts is what step 4 may have picked.
+  "@opentelemetry/api",
+  "@opentelemetry/sdk-trace-base",
+].map((name) => {
+  const manifest = join(pkgDir, "node_modules", name, "package.json");
+  return `${name}@${JSON.parse(readFileSync(manifest, "utf8")).version}`;
+});
+run("npm", ["install", "--no-audit", "--no-fund", ...pinned], project);
+verifyDiscovery(project);

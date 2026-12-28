@@ -2,11 +2,13 @@ import { describe, expect, it } from "vitest";
 import {
   Cmd,
   defineMachine,
+  describeMachine,
   detectUpdateForm,
   formOf,
   type Machine,
   type Sub,
   type Transitions,
+  tryApplyCell,
 } from "../index";
 import { toMermaid } from "./machine-viz";
 
@@ -272,5 +274,107 @@ describe("toMermaid — a machine whose __form tag contradicts its shape (#275)"
     });
     expect(out).toContain("red --> green : go");
     expect(out).toContain("green --> red : stop");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The diagram draws the cells inspection lists and dispatch runs, and no others.
+// ---------------------------------------------------------------------------
+describe("toMermaid agrees with describeMachine and dispatch", () => {
+  type Phase = { readonly _tag: string };
+  const reopen = () => [{ _tag: "idle" }, []] as const;
+  const hiding = (table: object, key: string, value: unknown): object =>
+    Object.defineProperty(table, key, { value, enumerable: false });
+  const machineOf = (update: object) =>
+    defineMachine({
+      types: { model: {} as Phase, msg: {} as Phase, ctx: undefined },
+      init: () => [{ _tag: "idle" }, []],
+      update: update as Transitions<Phase, Phase, never>,
+    });
+
+  /** The nodes and structural edges of a diagram drawn without samples. */
+  const drawn = (out: string) => ({
+    nodes: [...out.matchAll(/^ {2}(\w+)$/gm)].map((m) => m[1]),
+    edges: [...out.matchAll(/^ {2}(\w+) --> \1 : (\w+)\?$/gm)].map((m) => [
+      m[1],
+      m[2],
+    ]),
+  });
+
+  it.each([
+    [
+      "a hidden row beside an empty one",
+      hiding({ idle: {} }, "late", { toString: reopen }),
+      ["idle", "late"],
+      [["late", "toString"]],
+    ],
+    [
+      "a table of only hidden rows",
+      hiding({}, "late", { toString: reopen }),
+      ["late"],
+      [["late", "toString"]],
+    ],
+    [
+      "a hidden cell",
+      { idle: hiding({}, "stop", reopen) },
+      ["idle"],
+      [["idle", "stop"]],
+    ],
+    [
+      "a null row and a cell that is no function",
+      { idle: { go: reopen, junk: 1 }, closed: null },
+      ["idle"],
+      [["idle", "go"]],
+    ],
+    [
+      "rows and cells on a prototype",
+      Object.assign(Object.create({ late: { go: reopen } }), {
+        idle: Object.create({ go: reopen }),
+      }),
+      ["idle"],
+      [],
+    ],
+    [
+      "integer-like names, which come first",
+      { b: {}, 2: { go: reopen }, 1: {} },
+      ["s_1", "s_2", "b"],
+      [["s_2", "go"]],
+    ],
+  ] as const)("%s", (_name, update, nodes, edges) => {
+    const machine = machineOf(update);
+    expect(drawn(toMermaid(machine))).toEqual({ nodes, edges });
+
+    const shape = describeMachine(machine);
+    if (shape.form !== "transitions") throw new Error("expected transitions");
+    expect(shape.states).toHaveLength(nodes.length);
+    expect(shape.msgs).toEqual([...new Set(edges.map(([, msg]) => msg))]);
+    // What is listed runs, and what is not listed is refused.
+    for (const state of [...shape.states, "late", "closed"])
+      for (const msg of ["go", "stop", "junk", "toString"])
+        expect(
+          tryApplyCell(machine, { _tag: state }, { _tag: msg })._tag === "Ok",
+        ).toBe(shape.accepts[state]?.includes(msg) ?? false);
+  });
+
+  it("a flat table lists its hidden cells and nothing else", () => {
+    const out = toMermaid(
+      machineOf(hiding({ go: reopen, junk: 1 }, "toString", reopen)),
+    );
+    expect(out).toContain("    go : go");
+    expect(out).toContain("    toString : toString");
+    expect(out).not.toContain("junk");
+    expect(out).toContain("Handled msg types: 2");
+  });
+
+  it("a cell named toString resolves only from a sample given for it", () => {
+    const machine = machineOf({ late: { toString: reopen }, idle: {} });
+    const states = { late: { _tag: "late" } };
+    expect(toMermaid(machine, { samples: { states, msgs: {} } })).toContain(
+      "late --> late : toString?",
+    );
+    const msgs = { toString: { _tag: "toString" } } as never;
+    expect(toMermaid(machine, { samples: { states, msgs } })).toContain(
+      "late --> idle : toString",
+    );
   });
 });

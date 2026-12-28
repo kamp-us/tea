@@ -188,6 +188,10 @@ interface GuidedCells<
 const journalConformance: (make: JournalKitFactory, options: KitOptions) => Promise<readonly KitResult[]>
 ```
 
+Recommended for:
+
+- [Check whether your storage driver preserves order and atomic batches](../README.md#check-a-journal)
+
 <a id="JournalKitFactory"></a>
 
 ### `JournalKitFactory`

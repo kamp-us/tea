@@ -1,7 +1,7 @@
 ---
 id: 0029
 title: "Typed ports live on the program above tea, never on a tea machine"
-status: accepted
+status: amended-in-part by [0053](0053-a-ready-run-has-send.md)
 date: 2026-10-18
 tags: [tea, ports, tell, tuval, tea-program]
 ---

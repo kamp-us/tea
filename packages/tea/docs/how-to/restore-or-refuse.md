@@ -7,7 +7,9 @@ saved bytes stay exactly as they were, so a fix to `migrate` can still read them
 later.
 
 tea has no "saving is off" mode for this. If your app wants to show something
-instead of failing, catch the refusal and start your own run with no store.
+instead of failing, catch the refusal and start your own run with no store. That run is for
+a view. If the refusal names an agent's call logged without an id, the call may have been
+answered: [reconcile it](./make-durable.md) before you do the work again, in a new run too.
 
 ## 1. Refuse from `migrate`
 
