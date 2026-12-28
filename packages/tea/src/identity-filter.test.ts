@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { identityCases } from "./__fixtures__/engine-conformance";
@@ -368,8 +369,9 @@ describe("matchesIdentity — manual hosts agree with the Promise engine", () =>
               if (matches) applied.push(msg);
               const before = seen.length;
               await rt.dispatch(msg);
-              expect(seen.length - before).toBe(matches ? 1 : 0);
-              expect(state).toEqual(rt.getState());
+              // Compare the entire growing history after every dispatch.
+              assert.equal(seen.length - before, matches ? 1 : 0);
+              assert.deepEqual(rt.getState(), state);
             }
             expect(applied).toEqual(seen);
             expect(state).toEqual(rt.getState());
