@@ -26,6 +26,7 @@ import {
   validSha,
   WHOLE_LEG,
 } from "./changes.mjs";
+import { selectorCheckout } from "./workflow.fixture.mjs";
 
 /** @typedef {import("./changes.mjs").Change} Change */
 
@@ -646,7 +647,7 @@ describe("reading the workspace from pnpm", { timeout: 60_000 }, () => {
   made.push(workspace.dir);
   const manifest = (name, deps = {}, dev = {}) =>
     `${JSON.stringify({ name, version: "1.0.0", dependencies: deps, devDependencies: dev })}\n`;
-  write(workspace.dir, {
+  const manifests = {
     "package.json": manifest("root"),
     "pnpm-workspace.yaml":
       "packages:\n  - packages/*\n  - packages/core/peers/*\n",
@@ -656,10 +657,30 @@ describe("reading the workspace from pnpm", { timeout: 60_000 }, () => {
     "packages/tool/package.json": manifest("tool", {}, { core: "workspace:*" }),
     "packages/cli/package.json": manifest("cli", { app: "workspace:*" }),
     "packages/alone/package.json": manifest("alone"),
-  });
+  };
+  write(workspace.dir, manifests);
   workspace.git("add", "-A");
   workspace.git("commit", "-q", "-m", "workspace");
   const run = inFolder(workspace.dir);
+
+  it("the selector checkout keeps every manifest, including nested peers", () => {
+    const repo = makeRepo();
+    made.push(repo.dir);
+    const inputs = { ...manifests, ".github/ci/changes.mjs": "" };
+    const source = "packages/app/src/a.ts";
+    write(repo.dir, { ...inputs, [source]: "" });
+    repo.git("add", "-f", ".");
+    expect(selectorCheckout["sparse-checkout-cone-mode"]).toBe(false);
+    repo.git(
+      "sparse-checkout",
+      "set",
+      "--no-cone",
+      ...selectorCheckout["sparse-checkout"].trim().split("\n"),
+    );
+    for (const file of Object.keys(inputs))
+      expect(existsSync(path.join(repo.dir, file)), file).toBe(true);
+    expect(existsSync(path.join(repo.dir, source))).toBe(false);
+  });
 
   it("lists every package's folder, the nested ones under their outermost, never the root", () => {
     expect(readPackages(workspace.dir, run)).toEqual([
