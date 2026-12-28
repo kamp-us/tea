@@ -44,12 +44,15 @@ guides use are each defined in the [glossary](../glossary.md).
   services from your Layers, and interruption when the scope closes.
 - [Run many machines under one parent](./run-many-machines.md) — start each
   [child](../glossary.md#child) with `spawn` from the Effect [engine](../glossary.md#engine), keep your own table of live
-  children, stop one with `stop`, and tell the parent when one stops with
-  `tell`, with no supervisor from tea.
+  children, stop one with `stop`, and notify the parent when one stops with its
+  run's `send`, with no supervisor from tea.
 - [Make a machine durable and crash-recoverable](./make-durable.md) — if your
   storage can append atomically and read in order, write a `Journal` and use
   `eventSourcedStore` for a crash-safe log whose owed work survives. If you only
   keep the latest State, use a [`Store`](../glossary.md#store).
+- [Import once with a saved answer](./import-once-with-a-saved-answer.md) — on
+  the Effect engine, save an import's result as answer part 1, so a wake that
+  lost the log's acknowledgement does not import again.
 - [Restart a Node run without repeating a write](./restart-a-node-run.md) — kill
   a process part way, read its `fileJournal` log from a new one without acting,
   then wake it: ask the receiver about each unanswered write by its key, and send
@@ -57,6 +60,9 @@ guides use are each defined in the [glossary](../glossary.md).
 - [Reopen an investigation with retained history](./reopen-a-retained-case.md) —
   run a file-journal case, recover settled evidence after completion, and attach
   a client to complete committed views.
+- [Guard every operation of a logged store](./guard-a-logged-store.md) — pass
+  `eventSourcedStore` a `guard` that checks your lease around each read, write and
+  repeated save, and keep the in-memory view a wrapper loses.
 - [Deploy an agent to a Durable Object](./deploy-an-agent-to-a-durable-object.md) —
   run a `defineAgent` [agent](../glossary.md#agent) inside a Cloudflare Durable Object with `doStore`
   as its `Store`, so an eviction mid-run resumes on the next request instead of

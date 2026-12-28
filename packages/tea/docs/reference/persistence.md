@@ -32,7 +32,7 @@ Call `await journalConformance(make, { records: 10000, now: () => performance.no
 
 A fenced driver returned by `open()` exposes `fenced: true` and `appendFenced`; the same call then checks K7's atomic expected-head comparison and competing writers. K7 is skipped for plain drivers, and K8 for non-file fixtures. K3, the atomic-batch case, needs the fixture's interruption controls: a fixture whose `writePoints` returns no point gets K3 `failed` with "Fixture exposes no interruption points", and its other results still stand. See [the host fixture and deliberately broken driver](https://github.com/kamp-us/tea/blob/main/packages/tea/examples/journal-store.ts) for a runnable example.
 
-## Exports (27)
+## Exports (28)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -48,6 +48,7 @@ A fenced driver returned by `open()` exposes `fenced: true` and `appendFenced`; 
 | [`JournalEntry`](#JournalEntry) | Type | experimental | Opaque text and the position assigned by its journal. |
 | [`JournalRead`](#JournalRead) | Type | experimental | A stream's head and the entries after a requested position. |
 | [`JournalRefusal`](#JournalRefusal) | Type | experimental | Storage failure data, preserving append uncertainty. |
+| [`LogGuard`](#LogGuard) | Type | experimental | A host's own function around each operation of an `eventSourcedStore`: check a lease, open a transaction, retry. |
 | [`parseJSONL`](#parseJSONL) | Function | battery | Re-hydrate a Trace from the JSONL produced by Recorder.toJSONL. |
 | [`recorder`](#recorder) | Function | battery | Attach a recorder to a Runtime. |
 | [`Recorder`](#Recorder) | Interface | battery | A live recorder attached to a Runtime. |
@@ -123,11 +124,17 @@ type EncodedRecord = string;
 ```ts
 function eventSourcedStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: FencedJournal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced: true },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced: true;
+    readonly guard?: LogGuard;
+  },
 ): LoggedStore<S, M, C> & FencedStore<S>
 function eventSourcedStore<S, M extends { _tag: string }, C extends Cmd>(
   journal: Journal,
-  options: EventSourcedOptions<S, M, C> & { readonly fenced?: false },
+  options: EventSourcedOptions<S, M, C> & {
+    readonly fenced?: false;
+    readonly guard?: LogGuard;
+  },
 ): LoggedStore<S, M, C>
 ```
 
@@ -241,6 +248,14 @@ type JournalRefusal =
       readonly uncertain: boolean;
     }
   | { readonly _tag: "journal_corrupt"; readonly message: string };
+```
+
+<a id="LogGuard"></a>
+
+### `LogGuard`
+
+```ts
+type LogGuard = <T>(operation: () => Promise<T>) => Promise<T>
 ```
 
 <a id="parseJSONL"></a>

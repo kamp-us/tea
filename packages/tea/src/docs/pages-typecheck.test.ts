@@ -99,7 +99,12 @@ const PAGES: readonly Page[] = [
   },
   { path: "docs/how-to/convert-stored-runs-once.md" },
   { path: "docs/how-to/find-a-lost-draft.md" },
-  { path: "docs/how-to/make-durable.md" },
+  {
+    path: "docs/how-to/make-durable.md",
+    // A file of its own, mirrored from `examples/save-note.ts`, which
+    // `typecheck:consumers` compiles against the built package.
+    skip: ["## 8. Retire a save the log already answers"],
+  },
   { path: "docs/how-to/preview-an-edit.md" },
   { path: "docs/how-to/restart-a-node-run.md" },
   {
@@ -107,7 +112,7 @@ const PAGES: readonly Page[] = [
     files: [
       "parent-and-workers.ts",
       "parent-and-workers-effect.ts",
-      "main.ts",
+      "parent-and-workers-main.ts",
       "process-tree-effect.ts",
     ],
   },
@@ -261,12 +266,12 @@ describe("pages typecheck from their own text", { timeout: 120_000 }, () => {
   it.each([
     {
       loses: "`Exit`",
-      imports: "import { Effect, Scope }",
+      imports: "import { Deferred, Effect, Scope }",
       error: "Cannot find name 'Exit'",
     },
     {
       loses: "`Scope` as a value",
-      imports: "import { Effect, Exit, type Scope }",
+      imports: "import { Deferred, Effect, Exit, type Scope }",
       error: "'Scope' cannot be used as a value",
     },
   ])("fails run-many-machines.md when step 3's import loses $loses", async ({
@@ -275,7 +280,7 @@ describe("pages typecheck from their own text", { timeout: 120_000 }, () => {
   }) => {
     const page = pageOf("docs/how-to/run-many-machines.md");
     const markdown = await read(page);
-    const current = "import { Effect, Exit, Scope }";
+    const current = "import { Deferred, Effect, Exit, Scope }";
     expect(markdown).toContain(current);
 
     const diagnostics = diagnosticsOf(page, markdown.replace(current, imports));
