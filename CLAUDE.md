@@ -41,15 +41,16 @@ While iterating, pass the changed test file to Vitest from the root, for example
 config and runs each project that owns the file. Take turns on full suites across
 worktrees. Each Vitest run sizes its own worker pool for the machine.
 
-In a restricted shell, check that Node can read system uptime for file locks and
-open a local socket for the WebSocket tests before spending a full run on them.
+In a restricted shell, try this quick check for access to system uptime and a
+loopback socket before starting a full run.
 
 ```sh
 node -e 'require("node:os").uptime(); require("node:net").createServer().listen(0, "127.0.0.1", function () { this.close() })'
 ```
 
 If either call reports `EPERM`, request permission to run the tests with that access.
-Keep the real lock and socket tests in the suite.
+Keep the real lock and socket tests in the suite. The WebSocket test listens without
+specifying a host, so it can still be denied when the loopback check passes.
 
 ## PRs
 
