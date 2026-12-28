@@ -274,13 +274,19 @@ function difference(actual: unknown, expected: unknown): string | undefined {
     return `.length: expected ${expected.length}, received ${actual.length}`;
   const right = expected as Record<string, unknown>;
   const expectedKeys = Object.keys(right);
+  let byName: Map<string, unknown> | undefined;
   let index = 0;
   for (const key of expectedKeys) {
     const next = fields[index++];
-    const field =
-      next?.[0] === key ? next : fields.find(([name]) => name === key);
-    if (!field) return `.${key}: missing`;
-    const diff = difference(field[1], right[key]);
+    let value: unknown;
+    if (next?.[0] === key) value = next[1];
+    else {
+      // Drivers may enumerate keys in any order. Index them only once.
+      byName ??= new Map(fields);
+      if (!byName.has(key)) return `.${key}: missing`;
+      value = byName.get(key);
+    }
+    const diff = difference(value, right[key]);
     if (diff) return `.${key}${diff}`;
   }
   if (fields.length !== expectedKeys.length)
