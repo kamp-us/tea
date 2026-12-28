@@ -4,7 +4,7 @@
  * snapshot, moved into a `doJournal` log a new run boots from.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { deflateRawSync } from "node:zlib";
+import { constants, deflateRawSync } from "node:zlib";
 import { createDelta } from "fossil-delta";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -114,6 +114,7 @@ function oldRecording<S, M extends { _tag: string }>(
   machine: Machine<S, M, Cmd, Sub, undefined>,
   msgs: readonly M[],
   provenance: unknown,
+  { copiesPerStep = 1, level = constants.Z_DEFAULT_COMPRESSION } = {},
 ): [string, string][] {
   const utf8 = new TextEncoder();
   const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
@@ -126,7 +127,7 @@ function oldRecording<S, M extends { _tag: string }>(
     if (known !== undefined) return known;
     const stateBytes = utf8.encode(stateText);
     const made = {
-      full: base64(deflateRawSync(stateBytes)),
+      full: base64(deflateRawSync(stateBytes, { level })),
       cmds: base64(createDelta(stateBytes, utf8.encode(cmdsText))),
     };
     encoded.set(`${stateText}${cmdsText}`, made);
@@ -146,23 +147,20 @@ function oldRecording<S, M extends { _tag: string }>(
       }),
     ],
   ];
-  msgs.forEach((msg, at) => {
+  for (const msg of msgs) {
     [state, cmds] = applyCell(machine, state, msg);
-    cells.push([
-      key(at + 2),
-      JSON.stringify({
-        tea: "recording/1",
-        frame: "step",
-        msg,
-        evidence: evidence(state, cmds),
-      }),
-    ]);
-  });
-  cells.push(["@@es/meta", JSON.stringify({ lastSeq: msgs.length + 1 })]);
-  cells.push([
-    "@@es/snapshot",
-    JSON.stringify({ seq: msgs.length + 1, state }),
-  ]);
+    const frame = JSON.stringify({
+      tea: "recording/1",
+      frame: "step",
+      msg,
+      evidence: evidence(state, cmds),
+    });
+    for (let copy = 0; copy < copiesPerStep; copy++)
+      cells.push([key(cells.length + 1), frame]);
+  }
+  const lastSeq = cells.length;
+  cells.push(["@@es/meta", JSON.stringify({ lastSeq })]);
+  cells.push(["@@es/snapshot", JSON.stringify({ seq: lastSeq, state })]);
   return cells;
 }
 
@@ -602,18 +600,19 @@ describe("convertDoLog — deleting an old log of large parts", () => {
     init: (): ReturnType<typeof counter.init> => [
       {
         ...fresh,
-        items: [...fresh.items, randomBytes(2_200_000).toString("base64")],
+        items: [...fresh.items, "x".repeat(2_220_000)],
       },
       [],
     ],
   };
   const old = () =>
     inParts(
-      oldRecording(
-        large,
-        Array.from({ length: STEPS }, (): Msg => ({ _tag: "reset" })),
-        null,
-      ),
+      // Every reset leaves the same State and Cmds. Only its storage key changes.
+      // Level 0 stores the bytes in a valid DEFLATE stream. Its size is deterministic.
+      oldRecording(large, [{ _tag: "reset" }], null, {
+        copiesPerStep: STEPS,
+        level: 0,
+      }),
       PART_BYTES,
     );
 
@@ -716,6 +715,12 @@ describe("convertDoLog — a long recording whose every step differs under today
   });
   const stateBytes = JSON.stringify(written.init(null, undefined)[0]).length;
   const recorded = foldMsgs(written, written.init(null, undefined)[0], msgs);
+  // Reuse the stored strings. Each conversion gets its own key-value map and SQLite.
+  let cells: ReturnType<typeof oldRecording> | undefined;
+  const freshObject = () => {
+    cells ??= oldRecording(written, msgs, null);
+    return objectWith(cells);
+  };
 
   it("keeps the Msgs and one State at the end, and a run boots from it", async () => {
     const { storage, sql, backing } = objectWith(
@@ -756,7 +761,7 @@ describe("convertDoLog — a long recording whose every step differs under today
   it.each([
     1, 4, 100,
   ])("writes one checkpoint, at the last step, whatever snapshotEvery of %i the run will go on at", async (snapshotEvery) => {
-    const { storage, sql } = objectWith(oldRecording(written, msgs, null));
+    const { storage, sql } = freshObject();
 
     expect(
       await convertDoLog(storage, now, { ...options, snapshotEvery }),
@@ -800,7 +805,7 @@ describe("convertDoLog — a long recording whose every step differs under today
   });
 
   it("answers none on a second call, and a run goes on from the last step", async () => {
-    const { storage } = objectWith(oldRecording(written, msgs, null));
+    const { storage } = freshObject();
     await convertDoLog(storage, now, options);
     expect(await convertDoLog(storage, now, options)).toEqual({ _tag: "none" });
 
