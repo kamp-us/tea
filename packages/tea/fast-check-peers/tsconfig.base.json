@@ -4,6 +4,10 @@
 // setting the rest of the peer range adds or lacks.
 {
   "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "incremental": true,
+    "tsBuildInfoFile": "${configDir}/node_modules/.cache/tsconfig.tsbuildinfo"
+  },
   "include": [],
   "files": ["../src/testing/pbt/index.ts", "../src/__tests__/pbt-runner-opts.test-d.ts"]
 }

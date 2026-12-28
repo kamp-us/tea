@@ -56,7 +56,7 @@
     "lint:worktree": "biome check src package.json biome.jsonc",
     "test": "vitest run",
     "verify:exports": "node scripts/verify-exports.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/tsconfig.tsbuildinfo"
   },
   "dependencies": {
     "@typescript/native-preview": "catalog:",
