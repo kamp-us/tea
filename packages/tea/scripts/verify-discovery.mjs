@@ -34,19 +34,35 @@ const TSC = [
 // A how-to page is held to what its program does, not to all it prints, so a
 // page can gain a log line (ADR 0007). These run after the page's own steps. A
 // reference example is held to its `// Prints:` lines exactly.
-const PAGE_CHECKS = {
+export const PAGE_CHECKS = {
   "docs/how-to/turn-a-lifecycle-into-a-machine.md": `
 check.deepEqual(decided._tag === "Err" && decided.error.acceptedTypes, []);`,
   // Its commands run in processes of their own, in verifyRestart below.
   "docs/how-to/restart-a-node-run.md": `
 check.equal(existsSync(dir), false, "the program acted with no command");`,
+  "docs/how-to/find-a-lost-draft.md": `
+const lost = /editing\\.removed_remotely lost "Dear all"/;
+check.match(firstLoss(recorded, whole), lost);
+check.match(firstLoss(recorded, windowed), lost);
+check.doesNotMatch(firstLoss(recorded, guessed), lost);
+check.equal(draftOf(editor.actual), "Dear all");
+check.equal(viewer.actual._tag, "closed");`,
+  "docs/how-to/preview-an-edit.md": `
+check.deepEqual(acceptedTypes(doc, opened), acceptsOf(doc, "viewing"));
+check.equal(decide(opened, edit).allowed, true);
+check.equal(current._tag, "closed");
+check.equal(decide(current, edit).allowed, false);
+check.match(outcomeOf(kept, edit), /^refused/);
+check.match(outcomeOf(kept, removal), /^unchanged/);
+check.match(outcomeOf(kept, stale), /^dropped/);
+check.equal(again.state._tag === "editing" && again.state.draft, "Dear all");`,
   "docs/how-to/ignore-a-late-answer.md": `
 check.deepEqual([broken, fixed, manual].map((s) => s.results[0]), ["result 1", "result 3", "result 3"]);
 check.equal(matchesIdentity(definedSearch.identity, latestState, oldReply), false);
 check.equal(matchesIdentity(definedSearch.identity, latestState, newReply), true);`,
 };
-const CHECKED = "every page check passed";
-const withCheck = (code, check) =>
+export const CHECKED = "every page check passed";
+export const withCheck = (code, check) =>
   `import check from "node:assert/strict";\n${code}\n${check}\nconsole.log("${CHECKED}");\n`;
 
 // make-durable.md, steps 1 to 4, is the restart a reader can follow in Node.
@@ -149,6 +165,62 @@ function verifyRestart(project, page, { exec, tsc, write, env }) {
   rmSync(join(project, "tsconfig.json"));
   assert.equal(strict.status, 0, strict.stdout);
   assertExperimental(project, "restart.ts", program, "fileJournal");
+}
+
+/** The outcomes a page shows, compiler errors aside, that `stdout` lacks. It may hold more. */
+export function unprinted(page, stdout) {
+  const printed = new Set(stdout.split("\n"));
+  return [...page.matchAll(/^```text\n([\s\S]*?)^```/gm)]
+    .flatMap((block) => block[1].trimEnd().split("\n"))
+    .filter((line) => !/ error TS\d+: /.test(line) && !printed.has(line));
+}
+
+/** Follow the two shared-document guides' own commands (shape only, ADR 0007). */
+function verifySharedDocument(project, read, { env, tsc, write }) {
+  const sh = (line) =>
+    spawnSync("sh", ["-c", line], { cwd: project, encoding: "utf8", env });
+  const pages = {
+    "draft.ts": "find-a-lost-draft",
+    "preview.ts": "preview-an-edit",
+  };
+  for (const [file, name] of Object.entries(pages)) {
+    const page = read(`docs/how-to/${name}.md`);
+    write(file, pageProgram(page, 4));
+    const commands = [...page.matchAll(/^```sh\n([\s\S]*?)^```/gm)]
+      .map((block) => block[1])
+      .find((text) => text.includes("npx tsc"));
+    assert.ok(commands, `${name} shows no command that checks its program`);
+    const ran = sh(`set -e\n${commands}`);
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    assert.deepEqual(unprinted(page, ran.stdout), [], name);
+  }
+
+  // The mistake the guide shows, its correction, and the editor's answers.
+  const page = read("docs/how-to/preview-an-edit.md");
+  const program = pageProgram(page, 4);
+  const [, removed, added] = page.match(/^```diff\n-(.+)\n\+(.+)\n```/m);
+  assert.ok(program.includes(removed));
+  write("preview.ts", program.replace(removed, added));
+  const refused = tsc("preview.ts");
+  assert.notEqual(refused.status, 0);
+  for (const text of [refused.stdout, page])
+    assert.match(text, /error TS2345: .*call acceptsOf\(machine, stateType\)/);
+  write(
+    "preview.ts",
+    program.replace(removed, added.replace("acceptedTypes", "acceptsOf")),
+  );
+  const corrected = tsc("preview.ts");
+  assert.equal(corrected.status, 0, corrected.stdout);
+  for (const [call, answers] of [
+    ["acceptedTypes(doc", /state: Doc\)/],
+    ["acceptsOf(doc", /stateType: string\)/],
+    ["msgKeysOf(doc", /across all of its\s+states/],
+  ]) {
+    const name = call.split("(")[0];
+    const editor = editorView(project, "preview.ts", program, name, call);
+    assert.ok(editor.completions.includes(name), `no ${name} completion`);
+    assert.match(editor.hover, answers);
+  }
 }
 
 /** Hover and completion both offer `name` and say it is experimental. */
@@ -303,18 +375,19 @@ export function verifyDiscovery(project) {
     write,
     env,
   });
+  verifySharedDocument(project, read, { env, tsc, write });
 
   console.log(
-    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file and from its log, rowStore and fileJournal read experimental in the editor`,
+    `verify-discovery: ${rows.length} recommendations resolve, ${programs.size} programs do what they document, a killed Node run restarts from its file and from its log, rowStore and fileJournal read experimental in the editor, the shared-document guides print what they show`,
   );
 }
 
-/** What TypeScript's language service offers for `name`: completion, its details, hover. */
-function editorView(project, file, text, name) {
+/** What TypeScript's language service offers for `name` where `text` first has `place`. */
+function editorView(project, file, text, name, place = `${name} }`) {
   const ts = createRequire(pathToFileURL(join(project, "x.js")))("typescript");
   const path = join(project, file);
-  // The import's own braces, with the name not yet typed.
-  const edited = text.replace(`${name} }`, " }");
+  // The same place, with the name not yet typed.
+  const edited = text.replace(place, place.slice(name.length));
   let current = text;
   const service = ts.createLanguageService({
     getScriptFileNames: () => [path],
@@ -340,9 +413,9 @@ function editorView(project, file, text, name) {
     getDirectories: ts.sys.getDirectories,
   });
   const names = (info) => (info?.tags ?? []).map((tag) => tag.name);
-  const hover = service.getQuickInfoAtPosition(path, text.indexOf(`${name} }`));
+  const at = text.indexOf(place);
+  const hover = service.getQuickInfoAtPosition(path, at);
   current = edited;
-  const at = text.indexOf(`${name} }`);
   const completions = service.getCompletionsAtPosition(path, at, {});
   const details = service.getCompletionEntryDetails(
     path,
@@ -355,6 +428,9 @@ function editorView(project, file, text, name) {
   );
   return {
     completions: (completions?.entries ?? []).map((entry) => entry.name),
+    hover: [hover?.displayParts, hover?.documentation]
+      .map((parts) => ts.displayPartsToString(parts))
+      .join("\n"),
     tags: { hover: names(hover), completion: names(details) },
   };
 }
