@@ -40,11 +40,20 @@ jobs:
       test: ${{ steps.diff.outputs.test }}
       legs: ${{ steps.diff.outputs.legs }}
     steps:
-      # The whole history: a pull request's changed files start at the merge base of its base and
-      # head, and a queue group's at the group's base.
+      # PRs and queue groups need commit history for the diff. A push runs every leg.
+      # The diff reads names without rename detection. Only the selector, workspace
+      # settings and manifests (including nested peers) need file contents.
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'push' && 1 || 0 }}
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/*/
+            /.github/ci/
+            **/package.json
+            **/package.json5
+            **/package.yaml
 
       - uses: pnpm/action-setup@v4
         with:

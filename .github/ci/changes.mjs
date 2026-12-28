@@ -1,7 +1,7 @@
 // Which test jobs one build starts. The first job of build.yaml runs this; the test job's matrix is
 // its `legs` output, and the verdict job (required.mjs) passes a skipped test job only when `test`
 // says "false". No installed dependencies: it runs on the runner's own Node, after pnpm/action-setup
-// and a full checkout, before `pnpm install`.
+// and a checkout of the workspace manifests, before `pnpm install`.
 //
 // A leg is one slice of the suite: a workspace package (every vitest project that has a test file
 // under its folder, tea's React and fast-check peer projects included) or the root's own `scripts`

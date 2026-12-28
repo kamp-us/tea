@@ -1,18 +1,11 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { parse } from "yaml";
 import { gated, ungated } from "./required.mjs";
+import { selectorCheckout, workflow } from "./workflow.fixture.mjs";
 
 // The shape of build.yaml that the rest of CI leans on, held as laws: one build per event, the
 // merge queue's own trigger, the one check the ruleset requires, and a verdict job that cannot be
 // skipped. A change that breaks one of these strands every pull request or lets a skip merge, and
 // nothing else would say so before it did.
-const text = readFileSync(
-  fileURLToPath(new URL("../workflows/build.yaml", import.meta.url)),
-  "utf8",
-);
-const workflow = parse(text);
 const jobs = workflow.jobs;
 
 /** The check the `main protection` ruleset requires: its required_status_checks context, no app. */
@@ -126,11 +119,10 @@ describe("a job the verdict lets skip starts only on changes' answer", () => {
     }
   });
 
-  it("changes reads the whole history, for the pull request's merge base and the group's base", () => {
-    const checkout = jobs.changes.steps.find((step) =>
-      String(step.uses).startsWith("actions/checkout"),
+  it("changes keeps history for the pull request and the queue, and needs only the tip for a push", () => {
+    expect(compact(selectorCheckout["fetch-depth"])).toBe(
+      "github.event_name=='push'&&1||0",
     );
-    expect(checkout.with["fetch-depth"]).toBe(0);
   });
 
   it("changes gets the base and head of the pull request and of the merge group", () => {
