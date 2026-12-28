@@ -33,6 +33,7 @@ type DiskReads = {
   readonly fileExists: Map<string, boolean>;
   readonly directoryExists: Map<string, boolean>;
   readonly texts: Map<string, string | undefined>;
+  checked?: ts.EmitAndSemanticDiagnosticsBuilderProgram;
 };
 const diskReads = new Map<string, DiskReads>();
 const readsFor = (options: ts.CompilerOptions): DiskReads => {
@@ -69,8 +70,17 @@ export function inMemoryProgram(
     { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} },
   );
   if (config === undefined) throw new Error("tsconfig.test.json is unreadable");
-  const host = ts.createCompilerHost(config.options);
-  const reads = readsFor(config.options);
+  const host = compilerHost(config.options, dir, files);
+  return ts.createProgram([...files.keys()], config.options, host);
+}
+
+function compilerHost(
+  compilerOptions: ts.CompilerOptions,
+  dir?: string,
+  files: ReadonlyMap<string, string> = new Map(),
+): ts.CompilerHost {
+  const host = ts.createIncrementalCompilerHost(compilerOptions);
+  const reads = readsFor(compilerOptions);
   const { fileExists, readFile, getSourceFile } = host;
   const directoryExists = host.directoryExists?.bind(host);
   host.fileExists = (path) =>
@@ -81,8 +91,8 @@ export function inMemoryProgram(
   host.readFile = (path) =>
     files.get(path) ?? memo(reads.texts, path, () => readFile(path));
   host.getSourceFile = (path, language, ...rest) => {
-    const body = files.get(path);
-    if (body !== undefined) return ts.createSourceFile(path, body, language);
+    // Go through the host for virtual files too. It versions each file by its text.
+    if (files.has(path)) return getSourceFile(path, language, ...rest);
     const options =
       typeof language === "number" ? { languageVersion: language } : language;
     const key = `${path}\0${options.languageVersion}\0${options.impliedNodeFormat}\0${options.jsDocParsingMode}`;
@@ -90,7 +100,34 @@ export function inMemoryProgram(
       getSourceFile(path, language, ...rest),
     );
   };
-  return ts.createProgram([...files.keys()], config.options, host);
+  return host;
+}
+
+/**
+ * Check the first example's disk imports once. No example is part of this
+ * program. Each starts from the same imports, never another test's edits.
+ * The builder decides which diagnostics survive a change to the inputs.
+ */
+function checkedImports(
+  program: ts.Program,
+): ts.EmitAndSemanticDiagnosticsBuilderProgram {
+  const options = program.getCompilerOptions();
+  const reads = readsFor(options);
+  if (reads.checked) return reads.checked;
+  const examples = new Set(program.getRootFileNames());
+  const imports = program
+    .getSourceFiles()
+    .filter((file) => !file.isDeclarationFile && !examples.has(file.fileName))
+    .map((file) => file.fileName);
+  const checked = ts.createEmitAndSemanticDiagnosticsBuilderProgram(
+    imports,
+    options,
+    compilerHost(options),
+  );
+  checked.getSemanticDiagnostics();
+  checked.getDeclarationDiagnostics();
+  reads.checked = checked;
+  return checked;
 }
 
 /**
@@ -106,7 +143,17 @@ export function programDiagnostics(
     [...program].map(([name, body]) => [join(dir, name), body]),
   );
   const compiled = inMemoryProgram(dir, files, overrides);
-  return ts.getPreEmitDiagnostics(compiled).map((d) => {
+  const builder = ts.createEmitAndSemanticDiagnosticsBuilderProgram(
+    compiled,
+    ts.sys,
+    checkedImports(compiled),
+  );
+  const diagnostics = ts.getPreEmitDiagnostics({
+    ...compiled,
+    getSemanticDiagnostics: builder.getSemanticDiagnostics,
+    getDeclarationDiagnostics: builder.getDeclarationDiagnostics,
+  });
+  return diagnostics.map((d) => {
     const text = ts.flattenDiagnosticMessageText(d.messageText, "\n");
     if (d.file === undefined || d.start === undefined) return text;
     const { line } = d.file.getLineAndCharacterOfPosition(d.start);
