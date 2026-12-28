@@ -51,8 +51,10 @@
  * store.
  *
  *   - A store with a log (`eventSourcedStore`) logs each Cmd before it runs and
- *     hands the ones that never settled to their handler again on a wake. The
- *     batch is asked again with nothing from you, and `init` is not called.
+ *     does with the ones that never settled what their cell declares. Asking a
+ *     batch twice costs a call and changes nothing, so declare
+ *     `recover(handler, { _tag: "repeat" })` and it is asked again on a wake.
+ *     `init` is not called.
  *   - A store that holds only the State (`fileStore`, `memoryStore`, `doStore`)
  *     loads a State whose `running` batches have no Cmd behind them. Nothing
  *     settles them, so each holds its slot for good, and at `concurrency: 1` the

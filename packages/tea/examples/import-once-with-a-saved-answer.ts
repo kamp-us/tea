@@ -10,8 +10,13 @@ import assert from "node:assert/strict";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { defineMachine, deliveryIdOf, logLedger, logState } from "@kampus/tea";
-import { Cmd, run } from "@kampus/tea/effect";
+import { defineMachine, logLedger, logState } from "@kampus/tea";
+import {
+  Cmd,
+  recover,
+  run,
+  UnresolvedDeliveryNotice,
+} from "@kampus/tea/effect";
 import { fileJournal } from "@kampus/tea/node";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { Context, Effect, Result } from "effect";
@@ -147,15 +152,16 @@ const unread = (cause: unknown) => ({ _tag: "StateUnread", cause }) as const;
 
 // #region awaited
 /** Whether the import still waits for this very delivery. Reads the journal. */
-const awaited = (log: Log, { importId }: Command, ctx: unknown) =>
+const awaited = (log: Log, importId: string | undefined, delivery: number) =>
   Effect.tryPromise({
     try: async () => {
       const s = await logState(machine, log);
+      if (importId === undefined) return true;
       if (statusOf(s, importId) !== "pending") return false;
       // A refused request and its correction can both be owed. The newest counts.
       const owed = logLedger(await log.readLog()).surviving();
       const newest = owed.filter((o) => o.effect.importId === importId).at(-1);
-      return newest?.id === deliveryIdOf(ctx);
+      return newest?.id === delivery;
     },
     catch: unread,
   });
@@ -188,46 +194,75 @@ const answersOf = (ctx: unknown) => {
     : Effect.succeed(answers);
 };
 
-const cells = (log: Log, waking: () => boolean) => ({
-  // As it always did: look in State, import, return an ordinary answer.
-  import_notes: (cmd: Command, ctx?: unknown) =>
-    Effect.gen(function* () {
-      if (!(yield* awaited(log, cmd, ctx))) return;
-      return yield* importNow(cmd);
-    }),
-  // #region once
-  import_notes_once: (cmd: Command, ctx?: unknown) =>
-    Effect.gen(function* () {
-      const answers = yield* answersOf(ctx);
-      if ((yield* answers.kept(1)) !== undefined) return;
-      // A missing part is no permission to import. A live step has just issued
-      // this Cmd from State; on a wake, ask whether State still waits for it.
-      if (waking() && !(yield* awaited(log, cmd, ctx))) return;
-      const result = yield* importNow(cmd);
-      // A refusal is an ordinary answer: part 1 only ever holds the notes.
-      if (result._tag !== "notes_imported") return result;
-      yield* answers.save(result, 1);
-    }),
-  // #endregion once
-});
+// #region once
+type Importer = (
+  cmd: Command,
+  ctx?: unknown,
+) => Effect.Effect<Msg | undefined, never, Notebook>;
+
+/** Import, and put the notes on the log as answer part 1. */
+const importOnce: Importer = (cmd, ctx) =>
+  Effect.gen(function* () {
+    const answers = yield* answersOf(ctx);
+    // `hold` never calls this again. The check is for the day the notebook
+    // keeps each request, and you declare a `receipt` instead.
+    if ((yield* answers.kept(1)) !== undefined) return undefined;
+    const result = yield* importNow(cmd);
+    // A refusal is an ordinary answer: part 1 only ever holds the notes.
+    if (result._tag !== "notes_imported") return result;
+    yield* answers.save(result, 1);
+    return undefined;
+  });
+
+/** As the older host did: import, and return an ordinary answer. */
+const importAnswered: Importer = (cmd) => importNow(cmd);
+
+/** The notebook keeps no request, so a second one makes the notes again. */
+const neverAgain = {
+  _tag: "hold",
+  key: (cmd: Command) => cmd.importId,
+  check: "look in the notebook for this import's notes, then settle it",
+} as const;
+
+const cells = {
+  import_notes: recover(importAnswered, neverAgain),
+  import_notes_once: recover(importOnce, neverAgain),
+};
+// #endregion once
 
 // #region open
-/** Open the log and settle what it still owes, then take new Msgs. */
+/** Open the log and close what it already answers, then take new Msgs. */
 const open = (
   log: Log,
   onError: (error: unknown) => void,
   on = machine,
-  cellsOf = cells,
+  interpret = cells,
 ) =>
   Effect.gen(function* () {
+    // What the wake found owed. None of it has been sent again.
+    const held: UnresolvedDeliveryNotice[] = [];
     let waking = true;
     const booting = yield* run(on, {
       store: log,
-      interpret: cellsOf(log, () => waking),
-      onError,
+      interpret,
+      onError: (error) => {
+        if (waking && error instanceof UnresolvedDeliveryNotice)
+          held.push(error);
+        else onError(error);
+      },
     });
     const runtime = yield* booting.ready;
     waking = false;
+    // Once every answer on the log is in State, State can say which of these
+    // only lost their confirmation. The others are for a person.
+    if (held.length > 0) yield* runtime.idle();
+    for (const notice of held)
+      if (yield* awaited(log, notice.key, notice.delivery)) onError(notice);
+      else
+        yield* Effect.tryPromise({
+          try: () => log.confirmEffect(notice.delivery),
+          catch: (cause) => ({ _tag: "Unconfirmed", cause }) as const,
+        });
     return runtime;
   });
 
@@ -355,18 +390,17 @@ const startFresh = (
   });
 // #endregion migrate
 
-/** Broken on purpose: it takes a missing part 1 as permission to import. */
-const partOnly = () => {
-  const cell = (cmd: Command, ctx?: unknown) =>
-    Effect.gen(function* () {
-      const answers = yield* answersOf(ctx);
-      if ((yield* answers.kept(1)) !== undefined) return undefined;
-      const result = yield* importNow(cmd);
-      if (result._tag !== "notes_imported") return result;
-      yield* answers.save(result, 1);
-      return undefined;
-    });
-  return { import_notes: cell, import_notes_once: cell };
+/**
+ * Broken on purpose: it says the notebook keeps a receipt, which it does not,
+ * so a missing part 1 is taken as permission to import.
+ */
+const claimsReceipt = {
+  _tag: "receipt",
+  key: (cmd: Command) => cmd.importId,
+} as const;
+const partOnly = {
+  import_notes: recover(importOnce, claimsReceipt),
+  import_notes_once: recover(importOnce, claimsReceipt),
 };
 
 // The rest is a stub notebook, one process, and the crash.
@@ -421,7 +455,8 @@ const idsOf = (stub: Stub) => stub.notes.map(({ id }) => id).join();
 type Options = {
   readonly snapshotEvery: number;
   readonly on?: typeof machine;
-  readonly cellsOf?: typeof cells;
+  /** Cells of another host. What it reports is then not checked here. */
+  readonly interpret?: typeof cells;
   readonly logOf?: (journal: Journal, snapshotEvery: number) => Log;
   /** The log never takes a delivery's confirmation. */
   readonly loseAck?: boolean;
@@ -464,7 +499,7 @@ async function activation(
         log,
         (error) => errors.push(error),
         options.on,
-        options.cellsOf,
+        options.interpret,
       );
       const wakeReads = reads;
       // An older host sent whatever it was given.
@@ -474,7 +509,7 @@ async function activation(
       yield* Effect.exit(runtime.idle());
       yield* Effect.exit(runtime.stop());
       const state = runtime.getState();
-      return { wakeReads, liveReads: reads - wakeReads, state };
+      return { wakeReads, liveReads: reads - wakeReads, state, errors };
     }).pipe(
       Effect.provideService(Notebook, stub),
       Effect.scoped,
@@ -482,7 +517,8 @@ async function activation(
     ),
   );
   await file.close();
-  if (!options.loseAck && !options.journalOf) assert.deepEqual(errors, []);
+  if (!options.loseAck && !options.journalOf && !options.interpret)
+    assert.deepEqual(errors, []);
   return outcome;
 }
 
@@ -496,7 +532,7 @@ async function opened(...args: Parameters<typeof activation>) {
 async function crashAndWake(
   directory: string,
   importTag: Command["_tag"],
-  cellsOf = cells,
+  interpret?: typeof cells,
 ) {
   const stub = stubNotebook(drafts);
   const every = { snapshotEvery: 1 };
@@ -509,7 +545,7 @@ async function crashAndWake(
   // A copy of the journal is all the next process has.
   const copy = `${directory}-copy`;
   cpSync(directory, copy, { recursive: true });
-  const woken = await opened(copy, stub, [], { ...every, cellsOf });
+  const woken = await opened(copy, stub, [], { ...every, interpret });
   assert.deepEqual(woken.state.imports["import-1"], {
     status: "imported",
     notes: [
@@ -536,8 +572,8 @@ try {
   );
   console.table({
     "saved answer": saved,
-    "older Cmd, asks State": old,
-    "broken: trusts part 1 alone": broken,
+    "older Cmd": old,
+    "broken: claims a receipt": broken,
   });
   assert.equal(saved.calls, 1);
   assert.equal(saved.liveReads, 0);
@@ -555,6 +591,7 @@ export {
   activation,
   askedIn,
   carriedFrom,
+  cells,
   type Command,
   drafts,
   edited,

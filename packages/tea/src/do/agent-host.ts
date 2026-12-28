@@ -197,7 +197,8 @@ export interface AgentHost<
    * the booted handle; subsequent calls return the cached handle. The single
    * assembly every consumer used to hand-roll in `getRuntime()`.
    *
-   * Logged stores reissue their owed deliveries through the engine. With a
+   * On a logged store the engine settles what is owed as each cell declares:
+   * it sends it again, asks the receiver, or holds it. With a
    * snapshot, the call resolves once `agent_boot` is queued, not when the work it
    * re-fired is done. That work can wait on a tool whose result a driver has not
    * posted yet, and the driver reaches the run through this call, so waiting for
@@ -429,7 +430,7 @@ export function createAgentHost<
     // (invariant 6) and is never dropped. It is teardown, and left out, only
     // when this build was reset AND the engine rejected with one of the values
     // it refuses work with once stopped: the engine already reported that.
-    // Logged stores already reissue owed deliveries during engine boot.
+    // On a logged store the engine's boot settles owed deliveries as declared.
     const resumed = isLoggedStore(config.store)
       ? null
       : await beginResume(booting, agentBootPort(), now, signal);

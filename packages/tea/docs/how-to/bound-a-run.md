@@ -89,6 +89,10 @@ is empty for this guard.
 Do not use `deadlineMs` to cap total time. A run that keeps moving never trips
 it. Step 3 sets the guard that does.
 
+On a store that keeps a log, a run can wait on a call nobody is working on, because its tool
+returned `owed()` or a restart holds it. `run` does not sit the deadline out for that: it
+rejects at once with a `DriveStalledError` that names the call and what to check.
+
 ## 3. Cap total time with `maxElapsedMs`
 
 Set `maxElapsedMs` to the total milliseconds the run may take from its start.

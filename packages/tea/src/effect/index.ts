@@ -31,6 +31,14 @@ export type {
 } from "./handle";
 export { Machine } from "./machine";
 export {
+  type RecoveryAnswer,
+  type RecoveryChoice,
+  type RecoveryDeclared,
+  RecoveryUndeclaredError,
+  recover,
+  UnresolvedDeliveryNotice,
+} from "./recover";
+export {
   type CellErrors,
   type EffectInterpret,
   type EffectInterpretCell,

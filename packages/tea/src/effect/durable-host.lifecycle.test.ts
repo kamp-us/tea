@@ -15,7 +15,10 @@ import {
 } from "../internal/persistence/durable-store.fixture";
 import type { LoggedStore } from "../runtime-types";
 import { StoreRefusedError } from "../runtime-types";
-import { run, StoreFailed } from "./index";
+import { recover, run, StoreFailed } from "./index";
+
+// These uploads send nothing: they do nothing, or note or count their handout.
+const REPEAT = { _tag: "repeat" } as const;
 
 function failure<A, E>(exit: Exit.Exit<A, E>): E {
   if (!Exit.isFailure(exit)) throw new Error("Expected typed failure");
@@ -35,10 +38,13 @@ test("Effect dispatchOnce preserves caller IDs and the handler receives its invo
         const booting = yield* run(machine(), {
           store,
           interpret: {
-            upload: (_, ctx) =>
-              Effect.sync(() => {
-                ids.push(deliveryIdOf(ctx));
-              }),
+            upload: recover(
+              (_, ctx) =>
+                Effect.sync(() => {
+                  ids.push(deliveryIdOf(ctx));
+                }),
+              REPEAT,
+            ),
           },
         });
         const live = yield* booting.ready;
@@ -80,7 +86,7 @@ test("Effect logged read and write failures keep their operation and cause, and 
         const refused = yield* run(machine(), {
           store: unreadable,
           onError: () => {},
-          interpret: { upload: () => Effect.void },
+          interpret: { upload: recover(() => Effect.void, REPEAT) },
         });
         const readFailure = failure(yield* Effect.exit(refused.ready));
         expect(readFailure).toBeInstanceOf(StoreFailed);
@@ -101,10 +107,13 @@ test("Effect logged read and write failures keep their operation and cause, and 
           store,
           onError: () => {},
           interpret: {
-            upload: () =>
-              Effect.sync(() => {
-                handled += 1;
-              }),
+            upload: recover(
+              () =>
+                Effect.sync(() => {
+                  handled += 1;
+                }),
+              REPEAT,
+            ),
           },
         });
         const live = yield* booting.ready;

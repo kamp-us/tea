@@ -52,7 +52,7 @@ import {
 } from "./index";
 import { memoryJournal, memoryStore } from "./mem";
 import { eventSourcedStore } from "./persistence";
-import { run } from "./promise";
+import { recover, run } from "./promise";
 
 // The walk is a script that prints when it is imported.
 const log = vi.spyOn(console, "log").mockImplementation(() => {});
@@ -584,9 +584,14 @@ describe("a wait that is restored", () => {
         command: z.never(),
       });
 
+    // A search only reads, so a wake may ask it again.
+    const again = (find: Parameters<typeof submitHandlers>[0]) => ({
+      find: recover(submitHandlers(find).find, { _tag: "repeat" }),
+    });
+
     const before = heldService();
     const submit = await run(submitSearch, {
-      interpret: submitHandlers(before.find),
+      interpret: again(before.find),
       store: submitStore(),
       disposeTimeoutMs: 1,
     }).ready;
@@ -602,7 +607,7 @@ describe("a wait that is restored", () => {
 
     const wokenSubmit = heldService();
     const submitRun = run(submitSearch, {
-      interpret: submitHandlers(wokenSubmit.find),
+      interpret: again(wokenSubmit.find),
       store: submitStore(),
     });
     const wokenLive = heldService();

@@ -22,7 +22,7 @@ import {
 import { fakeDoSqlStorage } from "../../__fixtures__/do-sql-storage";
 import { doJournal } from "../../do/do-journal";
 import { Cmd, defineMachine } from "../../index";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import type { Journal } from "../journal";
 import { projectLog } from "./durable-log/projection";
 import { createLogStore } from "./log-store";
@@ -81,9 +81,12 @@ function machine(shape: "chain" | "pairs", limit: number, pad: number) {
     },
   });
 }
+// `work` answers a constant.
 const interpret = {
-  work: async (_cmd: unknown, ctx: { ok: (v: string) => never }) =>
-    ctx.ok("ok"),
+  work: recover(
+    async (_cmd: unknown, ctx: { ok: (v: string) => never }) => ctx.ok("ok"),
+    { _tag: "repeat" },
+  ),
 };
 
 type Live = {

@@ -1,14 +1,8 @@
 import assert from "node:assert/strict";
-import {
-  Cmd,
-  defineMachine,
-  logLedger,
-  owed,
-  type Settled,
-} from "@kampus/tea";
+import { Cmd, defineMachine, logLedger, owed, type Settled } from "@kampus/tea";
 import { memoryJournal } from "@kampus/tea/mem";
 import { eventSourcedStore } from "@kampus/tea/persistence";
-import { run } from "@kampus/tea/promise";
+import { recover, run } from "@kampus/tea/promise";
 import { z } from "zod";
 
 const exportReport = Cmd.define("export_report", {
@@ -46,10 +40,21 @@ let handed = 0;
 const rt = await run(reports, {
   store: openStore(),
   interpret: {
-    export_report: async () => {
-      handed += 1; // Hand the job to its external owner here.
-      return owed();
-    },
+    export_report: recover(
+      async () => {
+        handed += 1; // Hand the job to its external owner here.
+        return owed();
+      },
+      // Nothing here says the owner would know the same job twice, so a wake sends none again.
+      {
+        _tag: "hold",
+        key: (cmd) => cmd.report,
+        check: "ask the external owner about this report",
+      },
+    ),
+  },
+  onError: (error) => {
+    throw error;
   },
 }).ready;
 await rt.dispatch({ _tag: "submit", report: "march" });

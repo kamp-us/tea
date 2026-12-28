@@ -236,3 +236,114 @@ const pinned = [
 });
 run("npm", ["install", "--no-audit", "--no-fund", ...pinned], project);
 verifyDiscovery(project);
+
+// ── 6. Two installs of tea in one app: `tool` from one, the engine from the other. ──
+// The log is copied while the tool's first call is out, as a killed process leaves it.
+run(
+  "npm",
+  [
+    "install",
+    "--no-audit",
+    "--no-fund",
+    `tea-other@file:${join(work, tarball)}`,
+  ],
+  project,
+);
+const twoInstalls = join(project, "probe-two-installs.mjs");
+writeFileSync(
+  twoInstalls,
+  `import assert from "node:assert/strict";
+import { cpSync, mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { Outcome, logOwed, owed as ownOwed } from "@kampus/tea";
+import * as own from "@kampus/tea/agent";
+import { fileJournal } from "@kampus/tea/node";
+import { eventSourcedStore } from "@kampus/tea/persistence";
+import { UnresolvedDeliveryNotice } from "@kampus/tea/promise";
+import * as other from "tea-other/agent";
+import { owed as otherOwed } from "tea-other";
+import { z } from "zod";
+
+assert.notEqual(own.tool, other.tool, "both names load one install");
+const any = z.any();
+const fresh = () => mkdtempSync(join(process.cwd(), "two-installs-"));
+
+async function start({ tool }, dir, snapshotEvery, use, deadlineMs) {
+  const journal = fileJournal(dir);
+  const store = eventSourcedStore(journal, {
+    state: any, message: any, command: any, snapshotEvery,
+  });
+  const send = tool(
+    "send",
+    {
+      description: "Send.", input: z.object({}), ok: z.string(), err: ["refused"],
+      recovery: { _tag: "receipt", key: (call) => call.callId },
+    },
+    use,
+  );
+  const reports = [];
+  const agent = own.defineAgent({
+    model: async (messages) =>
+      messages.some((m) => m.role === "tool")
+        ? { content: "done", toolCalls: [] }
+        : { content: "", toolCalls: [{ callId: "c1", name: "send", args: {} }] },
+    modelRecovery: { _tag: "repeat" },
+    tools: [send],
+    instructions: "",
+    deadlineMs,
+  });
+  let stalled;
+  const phase = await agent
+    .run("go", { store, runId: "r", onError: (e) => void reports.push(e) })
+    .then(({ run }) => run.phase, (e) => { stalled = e.cause; return e.name; });
+  const owed = (await logOwed(store)).length;
+  await journal.close?.();
+  const notices = reports.filter((e) => e instanceof UnresolvedDeliveryNotice);
+  return { phase, owed, notices, stalled };
+}
+const offline = async () => { throw new Error("offline during lookup"); };
+const refused = async () => { throw { _tag: "refused" }; };
+
+for (const from of [own, other])
+  for (const snapshotEvery of [1, 100]) {
+    const lost = fresh();
+    const source = fresh();
+    await start(from, source, snapshotEvery, async () => {
+      cpSync(source, lost, { recursive: true });
+      return Outcome.ok("sent");
+    });
+    const wake = (use) => {
+      const dir = fresh();
+      cpSync(lost, dir, { recursive: true });
+      return start(from, dir, snapshotEvery, use);
+    };
+    const held = await wake(offline);
+    assert.deepEqual([held.phase, held.owed, held.notices.length], ["DriveStalledError", 1, 1]);
+    assert.equal(held.notices[0].key, "c1");
+    assert.match(held.notices[0].message, /offline during lookup.*Next check: /s);
+    const settled = { phase: "done", owed: 0, notices: [], stalled: undefined };
+    assert.deepEqual(await wake(async () => Outcome.ok("sent")), settled);
+    assert.deepEqual(await wake(refused), settled);
+    assert.deepEqual(await start(from, fresh(), snapshotEvery, offline), settled);
+    // A first call that hands its work over: the run ends on it at once, and either install wakes it.
+    for (const deadlineMs of [undefined, 60_000])
+      for (const to of [own, other]) {
+        const dir = fresh();
+        const began = Date.now();
+        const handed = await start(
+          from, dir, snapshotEvery,
+          async () => (from === own ? ownOwed() : otherOwed()), deadlineMs,
+        );
+        assert.ok(Date.now() - began < 10_000, "waited for the deadline");
+        assert.deepEqual([handed.phase, handed.owed, handed.notices.length], ["DriveStalledError", 1, 0]);
+        assert.equal(handed.stalled.key, "c1");
+        assert.match(handed.stalled.nextCheck, /answerTo/);
+        assert.deepEqual(await start(to, dir, snapshotEvery, async () => Outcome.ok("sent")), settled);
+      }
+  }
+`,
+);
+run("node", [twoInstalls], project);
+console.log(
+  "verify-optional-peer-install: a tool built by a second install leaves an unread receipt owed and hands work over with its own owed(), as one install does",
+);

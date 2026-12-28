@@ -333,16 +333,23 @@ export class QuiescenceTimeoutError extends Error {
  * marks as a failure. Carries that final State so the caller reads the failure
  * off the Model the machine owns — never off a message string. A rejection, not
  * a resolve, so a failed run cannot be mistaken for a finished one at the
- * caller boundary (invariant 6).
+ * caller boundary (invariant 6). When a logged run failed with an operation still
+ * owed, the message names it and `cause` is its `UnresolvedDeliveryNotice`.
  */
 export class DriveFailedError<S> extends Error {
   override readonly name = "DriveFailedError";
   readonly _tag = "DriveFailedError" as const;
-  constructor(public readonly state: S) {
+  constructor(
+    public readonly state: S,
+    /** An operation the run still owed when it failed. */
+    owed?: Error,
+  ) {
     super(
       `@kampus/tea: driveToDone ended on a failed State — the run reached a ` +
         `terminal State the \`failed\` predicate marks as a failure. Read ` +
-        `\`error.state\` for the final Model.`,
+        `\`error.state\` for the final Model.` +
+        (owed === undefined ? "" : ` It left this unanswered: ${owed.message}`),
+      owed === undefined ? undefined : { cause: owed },
     );
   }
 }
@@ -361,18 +368,25 @@ export class DriveFailedError<S> extends Error {
  * the dispatch quiesces — is not stalled and the drive keeps waiting; this names
  * only the case where the runtime itself can prove nothing is coming. When a Cmd
  * handler's failure is what left the run with nothing to do, the drive rejects
- * with that failure itself instead.
+ * with that failure itself instead. When it is an operation a logged run left owed,
+ * the message names it and `cause` is its `UnresolvedDeliveryNotice`.
  */
 export class DriveStalledError<S> extends Error {
   override readonly name = "DriveStalledError";
   readonly _tag = "DriveStalledError" as const;
-  constructor(public readonly state: S) {
+  constructor(
+    public readonly state: S,
+    /** An operation the run left owed, when that is why nothing is coming. */
+    owed?: Error,
+  ) {
     super(
       `@kampus/tea: driveToDone stalled — the start chain quiesced on a State ` +
         `that is neither terminal nor failed, with no live Sub and no Cmd in ` +
         `flight to move it further. Read \`error.state\` for the State it ` +
         `parked on; if a later transition was expected, the machine needs a ` +
-        `Sub (or a Cmd) that delivers it.`,
+        `Sub (or a Cmd) that delivers it.` +
+        (owed === undefined ? "" : ` It waits on this: ${owed.message}`),
+      owed === undefined ? undefined : { cause: owed },
     );
   }
 }

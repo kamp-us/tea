@@ -52,7 +52,7 @@ function fileJournal(
 
 Recommended for:
 
-- [Restart a Node process and see what its run still owes before anything runs again](../README.md#restart)
+- [Restart a Node process and see what its run owes before it acts](../README.md#restart)
 
 <a id="FileLockBlock"></a>
 

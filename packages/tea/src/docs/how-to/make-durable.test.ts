@@ -6,7 +6,7 @@
  * (`../page-mirrors.ts` holds the row), so the page shows code the test program
  * compiles. It runs here too: the regions sit at module level and execute once,
  * in page order, and the tests below read what they left behind. Step 8 is
- * `examples/save-note.ts`, which `src/effect/save-restart.test.ts` runs.
+ * `declare-recovery.test.ts`, and step 9 is `examples/save-note.ts`, which `src/effect/save-restart.test.ts` runs.
  */
 
 // biome-ignore-all assist/source/organizeImports: the `#region` markers below
@@ -203,6 +203,7 @@ async function call(
 
 // #region external-work
 import { Cmd, type DeliveryId, deliveryIdOf, logOwed, owed } from "../../index";
+import { recover } from "@kampus/tea/promise";
 
 const externalJobInput = z.object({ key: z.string() });
 const externalJob = Cmd.define("external_job", {
@@ -215,13 +216,17 @@ type ExternalJob = ReturnType<typeof externalJob>;
 function handOff(
   enqueue: (work: { id: DeliveryId; cmd: ExternalJob }) => Promise<void>,
 ) {
-  return async (cmd: ExternalJob, ctx: unknown) => {
-    const id = deliveryIdOf(ctx);
-    if (id === undefined)
-      throw new Error("external work needs a logged invocation");
-    await enqueue({ id, cmd }); // Await only the external queue's durable acknowledgement.
-    return owed();
-  };
+  return recover(
+    async (cmd: ExternalJob, ctx: unknown) => {
+      const id = deliveryIdOf(ctx);
+      if (id === undefined)
+        throw new Error("external work needs a logged invocation");
+      await enqueue({ id, cmd }); // Await only the external queue's durable acknowledgement.
+      return owed();
+    },
+    // The queue stores the id with the job in one write and ignores the id after that.
+    { _tag: "receipt", key: (cmd) => cmd.key },
+  );
 }
 // After dispatch and stop: await logOwed(store)
 // #endregion external-work
@@ -630,6 +635,9 @@ describe("the check before a wake of an old agent log", () => {
   }
   type Copy = Awaited<ReturnType<typeof copyOf>>;
 
+  // A scripted model and a read that answers from its input: neither reaches
+  // anything outside this test, so asking either again does no harm.
+  const again = { _tag: "repeat" } as const;
   const reading = (ran: (n: number) => void) =>
     tool(
       "read",
@@ -638,6 +646,7 @@ describe("the check before a wake of an old agent log", () => {
         input: z.object({ n: z.number() }),
         ok: z.string(),
         err: [],
+        recovery: again,
       },
       async ({ n }, _ctx, { ok }) => {
         ran(n);
@@ -649,6 +658,7 @@ describe("the check before a wake of an old agent log", () => {
   async function wake(
     { store, compaction }: Copy,
     input: string,
+    onError: (error: unknown) => void = () => {},
   ): Promise<string[]> {
     const asked: string[] = [];
     const wired = defineAgent({
@@ -657,6 +667,7 @@ describe("the check before a wake of an old agent log", () => {
           if (message.role === "user") asked.push(String(message.content));
         return { content: "done", toolCalls: [] };
       },
+      modelRecovery: again,
       tools: [reading((n) => asked.push(`read ${n}`))],
       instructions: "Read two documents, then answer.",
       ...(compaction ? { compaction } : {}),
@@ -665,7 +676,7 @@ describe("the check before a wake of an old agent log", () => {
       ...wired,
       store: store() as never,
       ctx: {},
-      onError: () => {},
+      onError,
     }).ready;
     await rt.idle();
     await rt.stop();
@@ -753,7 +764,8 @@ describe("the check before a wake of an old agent log", () => {
 
     it("is asked for the other request by an unchecked wake", async () => {
       expect(await wake(await copyOf(rewired), "X")).toEqual(["Y"]);
-      expect(await wake(await reborn(8), "X")).toEqual(["read 1", BORN]);
+      // The log already holds this turn's answer to its read, so that is not run again.
+      expect(await wake(await reborn(8), "X")).toEqual([BORN]);
     });
 
     it("wakes from a checkpoint that agrees with it", async () => {
@@ -799,16 +811,19 @@ describe("the check before a wake of an old agent log", () => {
   describe("a tool call logged before 0.41, with no id", () => {
     const owing = () => copyOf("0.40.1/later-call/every-step-active", 6);
 
-    it("is run for nothing by an unchecked wake, which drops its answer", async () => {
+    it("is left owed by an unchecked wake, which runs nothing and says so", async () => {
       const copy = await owing();
-      expect(await wake(copy, BORN)).toEqual(["read 1"]);
-      const log = await copy.store().readLog();
-      expect(log.records.slice(6).map(({ record }) => record)).toMatchObject([
-        { _tag: "message", msg: { _tag: "read_ok" } },
-        { _tag: "receipt" },
-        { _tag: "confirmed" },
+      const before = await copy.bytes();
+      const told: unknown[] = [];
+      expect(await wake(copy, BORN, (error) => told.push(error))).toEqual([]);
+      expect(told).toMatchObject([
+        {
+          _tag: "UnresolvedDeliveryNotice",
+          operation: "read",
+          why: expect.stringContaining("names no turn"),
+        },
       ]);
-      expect(ledgerOf(log).surviving()).toEqual([]);
+      expect(await copy.bytes()).toBe(before);
     });
 
     it.each([
@@ -845,6 +860,7 @@ describe("the check before a wake of an old agent log", () => {
           calls += 1;
           return { content: "done", toolCalls: [] };
         },
+        modelRecovery: again,
         tools: [reading(() => {})],
         instructions: "Read two documents, then answer.",
         ...(compaction ? { compaction } : {}),
@@ -1048,6 +1064,7 @@ describe("the check before a wake of an old agent log", () => {
     ) => {
       const wired = defineAgent({
         model: (messages) => model(JSON.stringify(messages)),
+        modelRecovery: again,
         tools: [reading(() => {})],
         instructions: "Read four documents, then answer.",
         compaction: { keepTurns, compactWhen: ({ turns }) => turns >= 4 },
@@ -1057,7 +1074,14 @@ describe("the check before a wake of an old agent log", () => {
         message: anything<never>(),
         command: anything<never>(),
       });
-      return run(wired.machine, { ...wired, store, ctx: {} }).ready;
+      return run(wired.machine, {
+        ...wired,
+        store,
+        ctx: {},
+        onError: (error) => {
+          throw error;
+        },
+      }).ready;
     };
     let n = 0;
     let lost = () => {};

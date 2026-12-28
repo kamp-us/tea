@@ -319,7 +319,7 @@ function acceptsOf(
 
 Recommended for:
 
-- [Inspect which Msgs a named phase accepts, with no State in hand](../README.md#accepted-in-a-phase)
+- [Check which Msgs a named phase accepts, with no State in hand](../README.md#accepted-in-a-phase)
 
 <a id="AnyCmdDef"></a>
 
@@ -960,7 +960,7 @@ function defineMachine<
 Recommended for:
 
 - [Existing code keeps a lifecycle in a status field or booleans, and each writer guards its own moves](../README.md#lifecycle)
-- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
+- [One current request: replies arrive out of order and an old answer overwrites newer state; ignore late answers](../README.md#late-answers)
 
 <a id="defineManagedResource"></a>
 
@@ -1164,7 +1164,7 @@ class DrainTimeoutNotice extends RuntimeDiscardNotice {
 
 ```ts
 class DriveFailedError<S> extends Error {
-  constructor(state: S);
+  constructor(state: S, owed?: Error);
   readonly _tag: "DriveFailedError";
   readonly name: "DriveFailedError";
   readonly state: S;
@@ -1177,7 +1177,7 @@ class DriveFailedError<S> extends Error {
 
 ```ts
 class DriveStalledError<S> extends Error {
-  constructor(state: S);
+  constructor(state: S, owed?: Error);
   readonly _tag: "DriveStalledError";
   readonly name: "DriveStalledError";
   readonly state: S;
@@ -1794,7 +1794,7 @@ interface Identity<S, M> {
 
 Recommended for:
 
-- [One current request at a time: replies arrive out of order and an older answer overwrites newer state; ignore late answers](../README.md#late-answers)
+- [One current request: replies arrive out of order and an old answer overwrites newer state; ignore late answers](../README.md#late-answers)
 
 <a id="IdentityDropNotice"></a>
 

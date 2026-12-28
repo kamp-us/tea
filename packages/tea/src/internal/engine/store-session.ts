@@ -3,6 +3,12 @@ import type { DeliveryId } from "../../pure/core";
 import type { LoggedStore, LogMessage, Store } from "../../runtime-types";
 import { isLoggedStore, StoreRefusedError } from "../../runtime-types";
 import { viewOf } from "../persistence/durable-log/format";
+import { MessageRefusedError } from "../persistence/durable-log/refusals";
+
+const jsonOf = (msg: unknown): unknown => {
+  const bytes = JSON.stringify(msg);
+  return bytes === undefined ? undefined : JSON.parse(bytes);
+};
 
 /** A failed durable mutation, carried to the engine edge with its original cause. */
 export class LogWriteFailure {
@@ -33,6 +39,7 @@ export function storeSession<S, M, C>(
   const write = <T>(
     use: (store: LoggedStore<S, M, C>) => Promise<T>,
     keeps: () => boolean = () => false,
+    refusable = false,
   ): Promise<T> => {
     const next = tail.then(async () => {
       if (failed) throw failed;
@@ -41,6 +48,7 @@ export function storeSession<S, M, C>(
       try {
         return await use(logged);
       } catch (cause) {
+        if (refusable && cause instanceof MessageRefusedError) throw cause;
         // Only a failed mutation poisons (ADR 0038). This session is the store's one writer,
         // so what the log kept before the call is what the call found.
         const failure = new LogWriteFailure(cause, kept);
@@ -81,12 +89,19 @@ export function storeSession<S, M, C>(
         () => tail.then(() => view.admitted(inputId)),
         "durable log could not be read",
       ),
+    /** What the log would hand back for this Msg. It writes and reads nothing. */
+    retained: (msg: M): unknown =>
+      view.retained === undefined ? jsonOf(msg) : view.retained(msg),
     write,
-    /** Admit a message. A refused repeat of one the log keeps wrote nothing, and fails alone. */
-    append: (message: LogMessage<M>) =>
+    /**
+     * Admit a message. A refused repeat of one the log keeps wrote nothing, and fails alone.
+     * `refusable`: so does a {@link MessageRefusedError}, which came before any write.
+     */
+    append: (message: LogMessage<M>, refusable = false) =>
       write(
         (store) => store.appendMessage(message),
         () => view.keeps?.(message) ?? false,
+        refusable,
       ),
     poisoned: () => failed,
   };
@@ -94,6 +109,34 @@ export function storeSession<S, M, C>(
 
 /** Invocation-local failure signal used by engine adapters for interrupted work. */
 export const handlerFailed: unique symbol = Symbol("tea.handlerFailed");
+
+/** Invocation-local signal of a cell whose detached work ended in `owed()`. */
+export const handlerOwed: unique symbol = Symbol("tea.handlerOwed");
+
+/**
+ * Set on the ctx of a handler called again to read back the receiver's first
+ * outcome (`receipt`). What it gives is evidence about the earlier send, so a cell
+ * that would settle a throw as a failure lets the throw through instead. A shared
+ * symbol: the tool's cell can come from another installed copy than the engine.
+ */
+export const readsReceipt: unique symbol = Symbol.for(
+  "@kampus/tea:reads-receipt",
+) as never;
+
+/** Whether this call reads a receipt back; see {@link readsReceipt}. */
+export function isReadingReceipt(ctx: unknown): boolean {
+  return typeof ctx === "object" && ctx !== null && readsReceipt in ctx;
+}
+
+/** End this invocation as `owed()` does, for work its cell did not return. */
+export function oweHandler(ctx: unknown): void {
+  const owe =
+    typeof ctx === "object" && ctx !== null
+      ? (ctx as { [handlerOwed]?: () => void })[handlerOwed]
+      : undefined;
+  if (owe === undefined) throw new Error("Owed requires a logged invocation");
+  owe();
+}
 
 /** Mark an interrupted handler without turning it into successful void. */
 export function failHandler(ctx: unknown): void {

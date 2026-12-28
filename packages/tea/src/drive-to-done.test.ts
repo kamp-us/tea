@@ -17,7 +17,7 @@ import {
 } from "./index";
 import { memoryJournal, memoryStore } from "./mem";
 import { eventSourcedStore } from "./persistence";
-import { driveToDone, run } from "./promise";
+import { driveToDone, recover, run } from "./promise";
 
 // ───────────────────────────────────────────────────────────────────────────
 // `driveToDone` (#57): one call from `start` to the terminal State, with the
@@ -854,27 +854,31 @@ describe("driveToDone — typed rejections (#57)", () => {
 
     it("rejects the same way on a store that keeps a log", async () => {
       const heard = sink();
-      const probe = instrument(
-        run(toy, {
-          ctx: undefined,
-          store: eventSourcedStore(memoryJournal(), {
-            state: z.object({
-              phase: z.enum(["idle", "first", "second", "done", "halted"]),
-            }),
-            message: z.object({
-              _tag: z.enum(["start", "advance", "finish", "halt"]),
-            }),
-            command: z.object({ _tag: z.enum(["first", "second", "third"]) }),
+      const handle = run(toy, {
+        ctx: undefined,
+        store: eventSourcedStore(memoryJournal(), {
+          state: z.object({
+            phase: z.enum(["idle", "first", "second", "done", "halted"]),
           }),
-          interpret: {
-            ...noop,
-            second: async () => {
+          message: z.object({
+            _tag: z.enum(["start", "advance", "finish", "halt"]),
+          }),
+          command: z.object({ _tag: z.enum(["first", "second", "third"]) }),
+        }),
+        // Every cell stays inside this process: none sends anything a restart could repeat.
+        interpret: {
+          first: recover(noop.first, { _tag: "repeat" }),
+          third: recover(noop.third, { _tag: "repeat" }),
+          second: recover(
+            async () => {
               throw boom;
             },
-          },
-          onError: heard.onError,
-        }),
-      );
+            { _tag: "repeat" },
+          ),
+        },
+        onError: heard.onError,
+      });
+      const probe = instrument(handle);
 
       await expect(
         driveToDone(probe.handle, { _tag: "start" }, isDone6),

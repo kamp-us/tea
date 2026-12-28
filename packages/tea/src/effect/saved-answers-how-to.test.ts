@@ -42,7 +42,7 @@ import {
 import { logLedger, logState, logUpdates, type Store } from "../index";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore, type Journal } from "../persistence";
-import { Cmd, run, type Stopped, type StoreFailed } from "./index";
+import { Cmd, recover, run, type Stopped, type StoreFailed } from "./index";
 
 type Batch = readonly [string, ...string[]];
 
@@ -436,7 +436,12 @@ describe.each(cadences)("saved answers over $log", ({
         const live = yield* (yield* run(host, {
           store,
           onError: () => {},
-          interpret: { run_program: () => Effect.succeed(msgs) },
+          // It asks no one for anything, so another call does no harm.
+          interpret: {
+            run_program: recover(() => Effect.succeed(msgs), {
+              _tag: "repeat",
+            }),
+          },
         })).ready;
         live.subscribe(() => {
           const s = live.getState();
@@ -542,13 +547,13 @@ describe.each(cadences)("saved answers over $log", ({
     expect(acts).toEqual(["reserve", "charge", "reserve", "charge"]);
   });
 
-  it("a missing kept answer can be in the Model: a host that trusts `kept` alone acts twice", async () => {
+  it("`kept` finds what the Model holds for this delivery, wherever a checkpoint falls", async () => {
     // Stopped with both answers saved, and the delivery not confirmed.
     const { journal } = await stopped(part(2));
     const store = eventSourcedStore(journal, { ...schemas, ...snapshot });
     const seen: unknown[] = [];
     const { outside, acts } = forgetful();
-    // The wrong host: no answer from `kept`, so do the work.
+    // A host that asks `kept` alone: no answer from it, so do the work.
     const keptOnly = (_cmd: RunProgram, ctx: unknown) =>
       Effect.gen(function* () {
         const answers = Cmd.answers<Msg>(ctx);
@@ -568,22 +573,19 @@ describe.each(cadences)("saved answers over $log", ({
         const live = yield* (yield* run(host, {
           store,
           onError: () => {},
-          interpret: { run_program: keptOnly },
+          // It is wrong here too: `forgetful` keeps no receipt.
+          interpret: {
+            run_program: recover(keptOnly, {
+              _tag: "receipt",
+              key: (cmd) => `r/${cmd.run}`,
+            }),
+          },
         })).ready;
         yield* live.idle();
       }).pipe(Effect.scoped),
     );
-    // The Model has both either way. `kept` drops part 1 when, as the log opens,
-    // a checkpoint lands on the second answer, the third message. By size none
-    // does: nothing was written after the one before it.
-    const checkpointed =
-      checkpoints.includes(3) && snapshot.snapshotEvery !== undefined;
-    expect(seen).toEqual([
-      [1, 2],
-      checkpointed ? undefined : "answered",
-      "answered",
-    ]);
-    expect(acts).toEqual(checkpointed ? ["reserve"] : []);
+    expect(seen).toEqual([[1, 2], "answered", "answered"]);
+    expect(acts).toEqual([]);
   });
 });
 

@@ -81,7 +81,11 @@ the State only at birth and at checkpoints
 A wake reads the latest checkpoint and the records after it, and runs the
 messages applied since the checkpoint through the reducer again, with no
 effects. A delivery logged as owed
-and not yet confirmed is handed to its handler again. Hand `run` the store and
+and not yet confirmed is then treated as its cell declared with `recover`: handed to its
+handler again, looked up at the receiver, or held for a person. A run on such a store
+does not start until every cell says which
+([ADR 0052](https://github.com/kamp-us/tea/blob/main/.decisions/0052-a-logged-operation-declares-its-recovery.md),
+[how-to](../how-to/make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work)). Hand `run` the store and
 nothing else: do not feed the log from `runtime.observe`, and do not append a
 message by hand before you dispatch it.
 
@@ -92,15 +96,16 @@ without effects. They support tests and debugging; a wake does not call them.
 
 An external action and the store write of its result are separate operations.
 If a handler finishes its action and the process dies before the result is
-saved, the restored Model still says the work is pending. Resume attempts it again.
+saved, the restored Model still says the work is pending. On a snapshot store, resume
+attempts it again. On a log store, the cell's declaration decides.
 
 That can mean a repeated API call, row write, or email. Idempotent operations
 leave the same result when repeated. Other operations need a stable key that
 the downstream system can deduplicate.
 
 An agent tool's `callId` survives the restart. A `tool()` handler receives
-`args`, `ctx`, and `{ ok, fail }`; the id is available as `cmd.callId` in an
-interpret wrapper. See [Wrap one tool's interpret cell](../how-to/wrap-one-tool-cell.md).
+`args`, `ctx`, and `{ ok, fail, call }`, and `call` carries the id. A model may reuse a
+`callId`, so build the receiver's key from `call.callId` and `call.id` together.
 TEA does not apply external-effect deduplication automatically.
 [`idempotentEffect`](../reference/tea.md#idempotentEffect) and `appliedEffects`,
 both from `@kampus/tea`, are the helpers; the host supplies the stable key,

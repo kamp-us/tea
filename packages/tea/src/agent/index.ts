@@ -31,7 +31,7 @@ export * from "./compaction";
 export * from "./content";
 export * from "./define-agent";
 export * from "./machine";
-export type { PlainModel } from "./model";
+export type { ModelRecovery, PlainModel } from "./model";
 export type {
   EndedRun,
   RunFailure,

@@ -63,6 +63,17 @@ function value<T>(schema: Schema<T>, raw: unknown): Result<T> {
   return parsed.success ? ok(parsed.data) : { _tag: "payload_rejected" };
 }
 
+/**
+ * The message a log would hand back for `msg`, had it been written: its stored form,
+ * read by the log's own schema. Writes nothing; refused where a write would be.
+ */
+export function retainedMessage<M>(schema: Schema<M>, msg: M): Result<M> {
+  const bytes = JSON.stringify(msg);
+  return bytes === undefined
+    ? { _tag: "payload_rejected" }
+    : value(schema, JSON.parse(bytes));
+}
+
 function timer<M>(raw: unknown, schema: Schema<M>): Result<LoggedTimer<M>> {
   const parsed = object(raw);
   if (parsed._tag !== "ok") return parsed;
@@ -441,6 +452,45 @@ export function frameAnchor(bytes: string): unknown {
   }
 }
 
+/** A frame's record as it was written, not read by any schema. */
+export function frameRecord(
+  bytes: string,
+): Result<Readonly<Record<string, unknown>>> {
+  try {
+    const raw = object(JSON.parse(bytes));
+    return raw._tag === "ok" ? object(raw.value.record) : raw;
+  } catch {
+    return { _tag: "invalid_object" };
+  }
+}
+
+const settledIds = (raw: unknown): Result<StoredAnchor["settled"]> =>
+  array(raw, (raw) => {
+    const entry = object(raw);
+    if (entry._tag !== "ok") return entry;
+    const id = identity(entry.value.id);
+    if (id._tag !== "ok") return id;
+    const seq = integer(entry.value.seq, 1);
+    return seq._tag === "ok" ? ok({ id: id.value, seq: seq.value }) : seq;
+  });
+
+/**
+ * The messages settled before a checkpoint, and the last delivery issued by then. The
+ * Cmds and messages beside them are not read, so a schema that changed since refuses none.
+ */
+export function settledBefore(
+  bytes: string,
+): Result<Pick<StoredAnchor, "high" | "settled">> {
+  const anchor = object(frameAnchor(bytes));
+  if (anchor._tag !== "ok") return anchor;
+  const high = integer(anchor.value.high);
+  if (high._tag !== "ok") return high;
+  const settled = settledIds(anchor.value.settled);
+  return settled._tag === "ok"
+    ? ok({ high: high.value, settled: settled.value })
+    : settled;
+}
+
 export function decodeAnchor<S, M, C>(
   raw: unknown,
   options: EventSourcedOptions<S, M, C>,
@@ -481,14 +531,7 @@ export function decodeAnchor<S, M, C>(
       : event;
   });
   if (owed._tag !== "ok") return owed;
-  const settled = array(a.settled, (raw) => {
-    const entry = object(raw);
-    if (entry._tag !== "ok") return entry;
-    const id = identity(entry.value.id);
-    if (id._tag !== "ok") return id;
-    const seq = integer(entry.value.seq, 1);
-    return seq._tag === "ok" ? ok({ id: id.value, seq: seq.value }) : seq;
-  });
+  const settled = settledIds(a.settled);
   if (settled._tag !== "ok") return settled;
   return ok({
     applied: applied.value,

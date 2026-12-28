@@ -14,7 +14,10 @@ import {
   type Wake,
   wiredFor,
 } from "../agent/fixtures/released-writer-wake";
-import { run } from "./index";
+import { recover, run } from "./index";
+
+/** The fakes only answer: calling one again does no harm. */
+const REPEAT = { _tag: "repeat" } as const;
 
 describe("a call owed by a released writer's log, on the Effect engine", () => {
   const wake: Wake = async ({ store, onError, handed, wired }) => {
@@ -22,27 +25,30 @@ describe("a call owed by a released writer's log, on the Effect engine", () => {
       store,
       onError,
       interpret: {
-        resilient_run: (cmd: { readonly key: string }) => {
+        resilient_run: recover((cmd: { readonly key: string }) => {
           handed.push(cmd);
           return Effect.succeed({
             key: cmd.key,
             purpose: "act",
             output: answer,
           });
-        },
-        read: () => Effect.die("no document is owed"),
-        compact_run: (cmd: { readonly key: string; readonly id: string }) => {
-          handed.push(cmd);
-          const output = { summary: answer.content };
-          return Effect.succeed({
-            _tag: "compact_ok",
-            key: cmd.key,
-            id: cmd.id,
-            result: { key: cmd.key, purpose: cmd.key, output },
-            at: 3,
-          });
-        },
-        tool_rejected: () => Effect.die("no refusal is owed"),
+        }, REPEAT),
+        read: recover(() => Effect.die("no document is owed"), REPEAT),
+        compact_run: recover(
+          (cmd: { readonly key: string; readonly id: string }) => {
+            handed.push(cmd);
+            const output = { summary: answer.content };
+            return Effect.succeed({
+              _tag: "compact_ok",
+              key: cmd.key,
+              id: cmd.id,
+              result: { key: cmd.key, purpose: cmd.key, output },
+              at: 3,
+            });
+          },
+          REPEAT,
+        ),
+        tool_rejected: recover(() => Effect.die("no refusal is owed"), REPEAT),
       },
       subscribe: wired.subscribe,
     };

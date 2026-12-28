@@ -25,10 +25,18 @@ import {
   type MalformedResult,
   type OkOf,
   Outcome,
+  type Owed,
   type Settled,
   type Tagged,
   type TaggedError,
 } from "../index";
+import {
+  declareRecovery,
+  type RecoveryAnswer,
+  type RecoveryChoice,
+  type RecoveryDeclared,
+} from "../internal/engine/recovery";
+import { isReadingReceipt } from "../internal/engine/store-session";
 import { rejectAll, unchecked } from "../internal/schema";
 import { MsgType, type MsgTypeValue } from "../protocol";
 import {
@@ -110,6 +118,8 @@ interface ToolSpec<Args, Ok> {
   readonly input: StandardSchemaV1<unknown, Args>;
   readonly ok: StandardSchemaV1<unknown, Ok>;
   readonly content?: (result: Ok) => readonly ContentPart[];
+  /** What a restart may do ({@link ToolRecovery}); erased, the constructor types it. */
+  readonly recovery?: unknown;
 }
 
 /**
@@ -125,7 +135,7 @@ function definedTool<Name extends string, Args, Ok, E extends Tagged, Ctx>(
   cell: (
     cmd: CmdValue<Name, ToolInput<Args>, Ok, E>,
     ctx: HandlerCtx<Ctx>,
-  ) => Promise<Outcome<Ok, E>>,
+  ) => Promise<Outcome<Ok, E> | Owed>,
 ): ToolDef<Name, Args, Ok, E, Ctx> {
   if (isReservedToolName(name)) {
     throw new Error(
@@ -147,22 +157,29 @@ function definedTool<Name extends string, Args, Ok, E extends Tagged, Ctx>(
       ? thrown
       : { _tag: "thrown", message: describeError(thrown) }) as E;
   // A throw is data here, not a contract breach: `thrown` is one of the tool's
-  // declared tags, so the engine mints it into `<name>_err` like any other.
+  // declared tags, so the engine mints it into `<name>_err` like any other. When
+  // the call reads a receipt back, the first send may have landed and an undeclared
+  // throw does not say, so it goes to the engine, which leaves the call owed.
   const interpret = async (
     cmd: CmdValue<Name, ToolInput<Args>, Ok, E>,
     ctx: HandlerCtx<Ctx>,
-  ): Promise<Outcome<Ok, E>> => {
+  ): Promise<Outcome<Ok, E> | Owed> => {
     try {
       return await cell(cmd, ctx);
     } catch (thrown) {
-      return Outcome.err(asDeclared(thrown));
+      const failure = asDeclared(thrown);
+      if (failure !== thrown && isReadingReceipt(ctx)) throw thrown;
+      return Outcome.err(failure);
     }
   };
   return Object.assign(def, {
     description: spec.description,
     args: spec.input,
     content: spec.content ?? null,
-    interpret,
+    interpret:
+      spec.recovery === undefined
+        ? interpret
+        : (declareRecovery(interpret, spec.recovery) as typeof interpret),
   });
 }
 
@@ -224,18 +241,68 @@ export type ToolConstructors<Ok, E extends Tagged> = {
   readonly fail: ToolFail<Ok, E>;
 };
 
+/** What a handler is handed beside `args` and `ctx`: the constructors and its call. */
+export type ToolSettle<Args, Ok, E extends Tagged> = ToolConstructors<Ok, E> & {
+  /**
+   * The call as its Cmd carries it. `callId` with `id` names this one call, on a
+   * second send too, so they are what a key for the receiver is made of. A model
+   * may reuse a `callId` in another turn or run, which `id` tells apart.
+   */
+  readonly call: ToolInput<Args>;
+};
+
+/**
+ * What a restart may do with a call whose reply never came back, chosen by the
+ * tool's author, who knows its receiver. A run on a store that keeps a log asks for
+ * one on every tool; a run without one ignores it.
+ *
+ *   - `repeat`: calling it again is harmless, as for a read.
+ *   - `receipt`: the receiver takes `key`, the canonical input and its first
+ *     outcome in one atomic write. Send it the same key from the handler's `call`.
+ *   - `query`: `ask` the receiver, for at most `withinMs`. The handler is called
+ *     again only on `cannot_land`.
+ *   - `hold`: never call it again; `check` says what a person looks at.
+ */
+export type ToolRecovery<Args, Ok, E extends Tagged> = RecoveryChoice<
+  ToolInput<Args>,
+  (
+    call: ToolInput<Args>,
+    // biome-ignore lint/suspicious/noExplicitAny: the handler's own `ctx`; annotate it as there
+    ctx: any,
+    signal: AbortSignal,
+  ) => Promise<RecoveryAnswer<Outcome<Ok, E>>>
+>;
+
+/** A tool that declared its {@link ToolRecovery}. */
+export type RecoverableTool<Name extends string> = {
+  readonly interpret: RecoveryDeclared<Name>;
+};
+
+/** The names of the tools in `T` that declared a {@link ToolRecovery}. */
+export type RecoverableToolName<T extends AnyToolDef> = T extends {
+  readonly cmdType: infer Name extends string;
+  readonly interpret: RecoveryDeclared;
+}
+  ? Name
+  : never;
+
 /**
  * A tool's handler: the parsed `args`, the plain `ctx` the host handed `run`,
  * and the typed `{ ok, fail }`, to an outcome over the declared channels — `Ok`
  * is what the `ok` schema parses, `E` the declared `_tag` union. An undeclared
  * tag does not compile. `Ctx` is whatever the handler annotates its `ctx`
  * parameter with; tea does no dependency injection (ADR 0020).
+ *
+ * On a store that keeps a log it may also return `owed()`, for a call that was sent
+ * and whose outcome it does not know: neither `ok` nor `fail` would be true. The
+ * call stays owed: `run` rejects and says what to check, and a restart does what
+ * `recovery` declares.
  */
 export type ToolHandler<Args, Ok, E extends Tagged, Ctx> = (
   args: Args,
   ctx: HandlerCtx<Ctx>,
-  settle: ToolConstructors<Ok, E>,
-) => Promise<Outcome<Ok, E>>;
+  settle: ToolSettle<Args, Ok, E>,
+) => Promise<Outcome<Ok, E> | Owed>;
 
 /**
  * What `tool()` returns: the `Cmd.define`d constructor (so `Settled<typeof t>`
@@ -267,7 +334,7 @@ export type ToolDef<
   readonly interpret: (
     cmd: CmdValue<Name, ToolInput<Args>, Ok, E>,
     ctx: HandlerCtx<Ctx>,
-  ) => Promise<Outcome<Ok, E>>;
+  ) => Promise<Outcome<Ok, E> | Owed>;
   /** Phantom — the ctx the handler reads. Never assigned. */
   readonly __ctx?: Ctx;
 };
@@ -308,6 +375,12 @@ export type AnyToolDef = AnyCmdDef & {
  * as a widened `string` throws — the same declaration-bug refusal
  * `toolRouter` gives a name declared twice.
  *
+ * `recovery` says what a restart may do with a call whose reply never came back; a
+ * run on a store that keeps a log needs it on every tool.
+ * The first time a call runs, a throw settles it. A handler that cannot tell what became
+ * of its request returns `owed()`. When a restart calls a `receipt` tool again, only a
+ * declared failure settles it; any other throw leaves the call owed.
+ *
  * To hand a job to another agent, call its `run(input)` inside the handler.
  */
 export function tool<
@@ -316,6 +389,7 @@ export function tool<
   Ok,
   const Tags extends readonly string[],
   Ctx = unknown,
+  Recovery extends RecoveryChoice<never, never>["_tag"] = never,
 >(
   name: Name & NotReserved<Name>,
   spec: {
@@ -333,19 +407,30 @@ export function tool<
      * failure. Omit → the model reads the outcome as data, as before.
      */
     readonly content?: (result: Ok) => readonly ContentPart[];
+    /**
+     * What a restart may do with a call whose reply never came back. Needed only to
+     * run on a store that keeps a log, which refuses to start without it.
+     */
+    readonly recovery?: ToolRecovery<
+      Args,
+      Ok,
+      TaggedError<Tags[number] | "thrown">
+    > & { readonly _tag: Recovery };
   },
   handler: ToolHandler<Args, Ok, TaggedError<Tags[number]>, Ctx>,
-): ToolDef<Name, Args, Ok, TaggedError<Tags[number] | "thrown">, Ctx> {
+): ToolDef<Name, Args, Ok, TaggedError<Tags[number] | "thrown">, Ctx> &
+  ([Recovery] extends [never] ? unknown : RecoverableTool<Name>) {
   const settle: ToolConstructors<Ok, TaggedError<Tags[number]>> = {
     ok: Outcome.ok,
     fail: Outcome.err,
   };
+  // `spec.recovery` was declared on the cell exactly when `Recovery` names its `_tag`.
   return definedTool<Name, Args, Ok, TaggedError<Tags[number] | "thrown">, Ctx>(
     name,
     spec,
     spec.err,
-    (cmd, ctx) => handler(cmd.args, ctx, settle),
-  );
+    (cmd, ctx) => handler(cmd.args, ctx, { ...settle, call: cmd }),
+  ) as ReturnType<typeof tool<Name, Args, Ok, Tags, Ctx, Recovery>>;
 }
 
 // ===========================================================================
@@ -414,6 +499,11 @@ export type ToolsCtx<T extends AnyToolDef> = UnionToIntersection<
   KnownToolCtx<ToolCtxBoxed<T>>
 >;
 
+/** A table's cells named `Names`, each of which says what a restart may do. */
+export type DeclaredCells<Names extends string> = {
+  readonly [K in Names]: RecoveryDeclared<K>;
+};
+
 /** The settled Msg union a router's handlers return — folded by the agent. */
 export type ToolMsg<T extends AnyToolDef> =
   | Settled<T>
@@ -468,8 +558,12 @@ export interface ToolRouter<T extends AnyToolDef> {
    * edge. `id`, when given, is written on the Cmd ({@link ToolInput}).
    */
   readonly toolOf: (call: ToolCall, id?: string) => ToolCmd<T>;
-  /** One interpret handler per tool plus the `tool_rejected` handler. */
-  readonly interpret: Interpret<ToolMsg<T>, ToolCmd<T>, ToolsCtx<T>>;
+  /**
+   * One interpret handler per tool plus the `tool_rejected` handler, which only
+   * hands back the refusal its Cmd carries, so it is declared `repeat`.
+   */
+  readonly interpret: Interpret<ToolMsg<T>, ToolCmd<T>, ToolsCtx<T>> &
+    DeclaredCells<RecoverableToolName<T> | typeof REJECTED_TYPE>;
   /**
    * The parts the model reads for one settled call: the called tool's
    * `content` over an `ok` result. `null` for a failure, for a tool that
@@ -540,16 +634,15 @@ export function toolRouter<T extends AnyToolDef>(
   };
 
   const handlers: Record<string, unknown> = {
-    [rejected.cmdType]: async (cmd: ToolRejectedCmd) => Outcome.err(cmd.error),
+    [rejected.cmdType]: declareRecovery(
+      async (cmd: ToolRejectedCmd) => Outcome.err(cmd.error),
+      { _tag: "repeat" },
+    ),
   };
   for (const t of tools) handlers[t.cmdType] = t.interpret;
   // Each handler is the def's own typed `interpret`, keyed by the `_tag` it
   // builds; the record is assembled per name, which the mapped type cannot see.
-  const interpret = handlers as unknown as Interpret<
-    ToolMsg<T>,
-    ToolCmd<T>,
-    ToolsCtx<T>
-  >;
+  const interpret = handlers as unknown as ToolRouter<T>["interpret"];
 
   const outcomeOf = (msg: {
     readonly _tag: string;

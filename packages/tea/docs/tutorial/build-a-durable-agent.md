@@ -450,13 +450,16 @@ it leaves a Model still awaiting the call, so boot re-fires the Cmd and your
 handler appends the same line again.
 
 So write handlers you can afford to run twice: make the effect idempotent, or
-key it and skip a call you have already applied. The stable key is the call's
-`callId`, which is the same across the re-fire. A `tool()` handler is not handed
-it — its arguments are `args`, `ctx` and `{ ok, fail }` — so read it as
-`cmd.callId` in a `.with` wrapper around the tool:
-[Wrap one tool's interpret cell](../how-to/wrap-one-tool-cell.md) shows the
-wrapper. tea applies no dedupe to a tool call for you: keep the keys you have
-applied, in State or in your database, and check the key before the call.
+key it and skip a call you have already applied. A `tool()` handler's third
+argument is `{ ok, fail, call }`, and `call` says which call it is. A model may use
+a `callId` again in a later turn, so build the key from both ids:
+`` `${call.id}/${call.callId}` ``. It is the same across the re-fire. tea applies no
+dedupe to a tool call for you: keep the keys you have applied, in State or in your
+database, and check the key before the call.
+
+This Store keeps the latest Model. On a store that keeps a log, the tool says what a
+restart does instead, and nothing is sent twice unless it says so:
+[Say what a restart may do](../how-to/deploy-an-agent-to-a-durable-object.md#say-what-a-restart-may-do).
 
 That is the whole durability story for an agent, and it is the same one the
 [first lesson](./build-your-first-machine.md) showed for a download: the Model is

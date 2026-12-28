@@ -1,7 +1,7 @@
 ---
 id: 0040
 title: A cold wake resumes a running agent, including one lost during compaction
-status: amended-in-part by [0044](0044-agent-ended-status-table.md), [0050](0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md)
+status: amended-in-part by [0044](0044-agent-ended-status-table.md), [0050](0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md), [0052](0052-a-logged-operation-declares-its-recovery.md)
 date: 2026-11-19
 tags: [tea, agent, boot]
 ---
@@ -14,6 +14,10 @@ tags: [tea, agent, boot]
 **The one boot per cold wake is amended by [0050](./0050-an-owed-cmd-is-written-once-and-a-checkpoint-is-due-by-bytes.md#amendments):** a run
 whose log owes a model call with no call id is not booted. The engine refuses the wake before
 `ready`, so no `agent_boot` is dispatched.
+
+**What a wake dispatches is amended by [0052](./0052-a-logged-operation-declares-its-recovery.md), on a store that keeps a log only:**
+when the log still owes work, `defineAgent`'s `run` and `autoBoot` dispatch no `agent_boot`. The engine settles that
+work as its cell declares, which can be to hold it. Every other wake is as decided here.
 
 **What this decides:** `agentIsResumable`, and so `autoBoot` and `createAgentHost`, treat a restored agent whose status is `running` as resumable, the way they already treat a `suspended` one. No status value changes.
 

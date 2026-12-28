@@ -107,8 +107,8 @@ on a tool your driver has not answered does not hold it up. A run that is `idle`
 `done`, `failed` or `cancelled` is left alone. Do not dispatch `agent_boot`
 yourself beside it, or the run boots twice.
 
-With `eventSourcedStore`, the engine reissues owed deliveries from the log.
-The host leaves that recovery to the engine.
+With `eventSourcedStore`, the engine recovers owed deliveries from the log, as the agent
+[declares](#say-what-a-restart-may-do). The host leaves that recovery to the engine.
 
 ```ts
 const host = createAgentHost({
@@ -157,8 +157,9 @@ written since the last one (`snapshotEveryBytes`). The model call it logs leaves
 prompt, the conversation, which the log holds as its messages and each checkpoint holds
 in the State, and your `agentCmd` schema must accept that Cmd with `payload: null`. A run
 lost inside a model call wakes with that call still owed, and `host.runtime()` issues it
-again with the prompt built from the State; a call the State no longer waits on, because
-the run was cancelled or ended meanwhile, is not issued. Nothing in your host appends: do not write the log from
+again, if `modelRecovery` is `repeat`, with the prompt built from the State; a call the State no longer waits on, because
+the run was cancelled or ended meanwhile, is not issued. Nor is one whose policy is `hold`,
+which stays owed and is reported to `onError`. Nothing in your host appends: do not write the log from
 `runtime.observe`, and do not append a message before you dispatch it.
 
 The store is fenced: a run that loads the log takes it. A `reset()` whose
@@ -169,6 +170,71 @@ An object that ran on the removed `doEventSourcedStore` has its old run moved in
 this log once, by [`convertDoLog`](../reference/do.md#convertDoLog) with the same
 options. Do it for every stored run in one pass, before the host builds:
 [Convert every stored run once](./convert-stored-runs-once.md).
+
+### Say what a restart may do
+
+On this store a restart can find a call that was sent and never answered. tea does not
+guess what a second one would do, so the agent says it, and a run with a declaration
+missing is refused before anything is loaded or called:
+
+```ts
+const note = tool(
+  "note",
+  {
+    description: "Save one note.",
+    input: z.object({ text: z.string() }),
+    ok: z.object({ saved: z.string() }),
+    err: [],
+    // The notes service keeps the key, the text and its answer in one write.
+    recovery: { _tag: "receipt", key: (call) => `${call.id}/${call.callId}` },
+  },
+  async ({ text }, _ctx, { ok, call }) =>
+    ok(await notes.save(`${call.id}/${call.callId}`, text)),
+);
+
+const agent = defineAgent({
+  model,
+  // A second call costs money and changes nothing else.
+  modelRecovery: { _tag: "repeat" },
+  tools: [note],
+  instructions,
+});
+```
+
+- `recovery` on a `tool()` takes the four choices of
+  [Make a machine durable](./make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work).
+- `modelRecovery` covers the model call and the compaction summary, which go to the same
+  model. It is `repeat` or `{ _tag: "hold", check }`: your model function is not handed a
+  key, so it has none to look a call up by. A `repeat` calls it again while the run boots, so
+  give its request a time limit.
+- A handler that sent its request and cannot tell what became of it returns `owed()` from
+  `@kampus/tea`. `ok` and `fail` would both be a guess. Throwing is not the same: the first
+  time a call runs, a throw settles it as the tool's `thrown` failure, the model reads it, and
+  the run goes on. So in `note` above, catch an error that can come after the request left
+  and return `owed()`.
+- When a restart calls `note` again to read its receipt, a throw that is not one of the tool's
+  declared errors does not settle the call. The first request may have landed, so the call
+  stays owed under its key. A declared error is the service's answer and settles it. A tool
+  that declares `repeat` throws as it does the first time.
+- A restart calls, asks or holds only for a call the run still waits on, matched by its turn
+  and its `callId`. One that was answered or cancelled is confirmed. A logged call that names
+  no turn, from an old log, is reported and left alone.
+
+A run that waits on a call left owed does not hang, and does not sit out `deadlineMs`: once
+nothing else is at work, `agent.run` rejects with a
+`DriveStalledError` whose message names the call, why it is unresolved and what to check,
+and whose `cause` is the `UnresolvedDeliveryNotice`. If the deadline passes first, while
+another call is still at work, the `DriveFailedError` names the call the same way. When you know the outcome of a tool
+call, dispatch what the tool's `ok` or `err` builder makes with `{ answerTo: delivery }`
+and the run goes on.
+
+A model call or a summary that `hold` keeps has no such answer to dispatch. There are two ways
+on. Cancel the run: dispatch `agentCancelMsg(Date.now())` into the woken run. The next start
+finds it `cancelled` and calls nothing. Or start it once with `modelRecovery` set to `repeat`.
+That is a second call you pay for, so do it only when whoever pays has agreed.
+
+`host.runtime()`, `autoBoot` and `agent.run` all leave owed work to this. An `agent_boot` you
+dispatch yourself does not: it asks for the outstanding call again, held or not.
 
 ### Stop: the run's signal
 

@@ -42,7 +42,15 @@ import {
   type LoopRunner,
   type Postable,
   startLoop,
+  type WokeOwingProbe,
 } from "../internal/engine/loop";
+import {
+  choiceOf,
+  type LoggedCells,
+  type LoopRecovery,
+  refuseUndeclaredRecovery,
+  type StoreLogged,
+} from "../internal/engine/recovery";
 import { failHandler } from "../internal/engine/store-session";
 import { subGateOf } from "../internal/engine/sub-gate";
 import type {
@@ -56,7 +64,7 @@ import type {
   Sub,
   TimerSub,
 } from "../pure/core";
-import { applyCellOrIgnore, Outcome, type Owed, owed } from "../pure/core";
+import { applyCellOrIgnore, isOwed, Outcome, type Owed } from "../pure/core";
 import type {
   CtxArg,
   Runtime,
@@ -303,7 +311,7 @@ export function settleCellExit(
   const result = exit.value as Result.Result<unknown, unknown>;
   if (defined) {
     return Result.isSuccess(result)
-      ? result.success === owed()
+      ? isOwed(result.success)
         ? result.success
         : Outcome.ok(result.success)
       : Outcome.err(result.failure);
@@ -369,9 +377,13 @@ export function run<
   I extends EffectInterpret<M, C> = EffectInterpret<M, C, never>,
   B extends EffectSubscribe<M, U> = EffectSubscribe<M, U, never>,
   E extends { _tag: string } = never,
+  // `true` when the store's own type says it keeps a log.
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
-  opts: EffectRunOptions<S, M, C, U, Ctx, E, I, B>,
+  opts: EffectRunOptions<S, M, C, U, Ctx, E, I, B> & {
+    readonly store?: StoreLogged<Logged>;
+  } & LoggedCells<Logged, NoInfer<C>>,
 ): Effect.Effect<
   EffectBootingRun<S, M, E, CellErrors<C, I>>,
   never,
@@ -380,9 +392,15 @@ export function run<
   return Effect.gen(function* () {
     // A defect, before the run's scope exists, so nothing is loaded or saved.
     // It reads the caller's own `onError`: the loop only ever sees the wrapped one.
-    yield* Effect.sync(() =>
-      refuseFencedRunWithoutSink(opts.store, opts.onError),
-    );
+    yield* Effect.sync(() => {
+      refuseFencedRunWithoutSink(opts.store, opts.onError);
+      refuseUndeclaredRecovery(
+        opts.store,
+        (opts as { interpret?: Readonly<Record<string, unknown>> }).interpret ??
+          {},
+        machine.cmds ?? [],
+      );
+    });
     const services = yield* Effect.context<
       InterpretServices<I> | SubscribeServices<B>
     >();
@@ -442,7 +460,11 @@ function start<
   runEffect: RunEffect,
   fork: ForkEffect,
   closeScope: (exit: Exit.Exit<never, unknown>) => void,
-): Runtime<S, M, E> & LiveWorkProbe & Postable<S, M> & InstalledStateRead<S> {
+): Runtime<S, M, E> &
+  LiveWorkProbe &
+  WokeOwingProbe &
+  Postable<S, M> &
+  InstalledStateRead<S> {
   const interpret = ((opts as { interpret?: unknown }).interpret ??
     {}) as Readonly<Record<string, AnyCell | undefined>>;
   const subscribe = ((opts as { subscribe?: unknown }).subscribe ??
@@ -481,6 +503,23 @@ function start<
     // `Cmd.answers(ctx)` (#1060); elsewhere the ctx passes unchanged.
     return (cmd, ctx, dispatch) =>
       settle(cell, cmd, withAnswers(ctx, dispatch));
+  }
+
+  // The cell's choice, its `ask` run on a fiber the loop's limit interrupts.
+  function recoveryFor(type: string): LoopRecovery | undefined {
+    const choice = choiceOf<(cmd: unknown) => Effect.Effect<unknown, unknown>>(
+      interpret[type],
+    );
+    if (choice?._tag !== "query") return choice;
+    const { ask } = choice;
+    return {
+      ...choice,
+      ask: async (cmd, _ctx, signal) => {
+        const exit = await runEffect(ask(cmd), { signal });
+        if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+        return exit.value;
+      },
+    };
   }
 
   // The Cause the run's own Scope closes with when a Sub fails: the Stream's own
@@ -523,10 +562,12 @@ function start<
     runnerFor,
     gate: subGateOf(opts),
     handlerFor,
+    recoveryFor,
     store: opts.store,
     boot: opts.boot,
     ctx: (opts.ctx ?? {}) as Ctx,
     onError: (error, context) => sink(unwrapped(error), context),
+    unwrapped,
     disposeTimeoutMs: opts.disposeTimeoutMs ?? 5_000,
     idleCap: 100_000,
     // The save marker wraps outermost, around the fence the built-ins add.
@@ -556,6 +597,7 @@ function start<
   };
   return handle as unknown as Runtime<S, M, E> &
     LiveWorkProbe &
+    WokeOwingProbe &
     Postable<S, M> &
     InstalledStateRead<S>;
 }

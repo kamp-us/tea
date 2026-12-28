@@ -14,9 +14,14 @@ import { z } from "zod";
 import {
   type AgentMessage,
   type AgentTurn,
+  type DefinedAgentState,
   defineAgent,
   tool,
 } from "../../agent";
+import type { Cmd, Store } from "../../index";
+import { memoryJournal } from "../../mem";
+import { eventSourcedStore } from "../../persistence";
+import { RecoveryUndeclaredError, recover, run } from "../../promise";
 
 /** What ran, in the order it ran. */
 let log: string[] = [];
@@ -74,6 +79,18 @@ const queued = agent.with({
   },
 });
 // #endregion queued
+
+// #region declared
+const declared = agent.with({
+  interpret: {
+    fetch_rate: (next) =>
+      recover(
+        async (cmd, ctx, dispatch) => inTurn(() => next(cmd, ctx, dispatch)),
+        { _tag: "repeat" }, // fetching a rate changes nothing
+      ),
+  },
+});
+// #endregion declared
 
 // #region traced
 const traced = queued.with({
@@ -191,5 +208,35 @@ describe("docs/how-to/wrap-one-tool-cell.md", () => {
       "timeEnd call-usd_eur",
       "end usd_eur",
     ]);
+  });
+
+  it("on a store that keeps a log, a wrapper says again what a restart may do", async () => {
+    // The model answers from its input alone.
+    const REPEAT = { _tag: "repeat" } as const;
+    const boot = async (wrapped: typeof agent) => {
+      const wired = wrapped.machine("usd_eur");
+      // Typed as a plain store, so the refusal is the one at start.
+      const store: Store<DefinedAgentState<typeof fetchRate>> =
+        eventSourcedStore(memoryJournal(), {
+          state: z.custom<DefinedAgentState<typeof fetchRate>>(),
+          message: z.custom<{ _tag: string }>(),
+          command: z.custom<Cmd>(),
+        });
+      const booting = run(wired.machine, {
+        ...wired,
+        ctx: {},
+        store,
+        interpret: {
+          ...wired.interpret,
+          resilient_run: recover(wired.interpret.resilient_run, REPEAT),
+          compact_run: recover(wired.interpret.compact_run, REPEAT),
+        },
+        onError: () => {},
+      });
+      await (await booting.ready).stop();
+    };
+    await expect(boot(queued)).rejects.toThrow(RecoveryUndeclaredError);
+    await expect(boot(queued)).rejects.toThrow('"fetch_rate"');
+    await boot(declared);
   });
 });

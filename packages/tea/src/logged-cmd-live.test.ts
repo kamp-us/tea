@@ -23,7 +23,10 @@ import {
 } from "./index";
 import { memoryJournal } from "./mem";
 import { eventSourcedStore } from "./persistence";
-import { run } from "./promise";
+import { recover, run } from "./promise";
+
+// The handler counts its calls and leaves the Cmd owed. It sends nothing.
+const REPEAT = { _tag: "repeat" } as const;
 
 vi.mock("./pure/core", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./pure/core")>()),
@@ -70,10 +73,10 @@ describe("a Cmd that restore gives no Cmd for, right after the step that issued 
     const rt = await run(machine, {
       store: eventSourcedStore(journal, options),
       interpret: {
-        lost: async () => {
+        lost: recover(async () => {
           handled.calls += 1;
           return owed();
-        },
+        }, REPEAT),
       },
       onError: () => {},
     }).ready;
@@ -123,10 +126,10 @@ describe("a Cmd that restore gives no Cmd for, right after the step that issued 
         },
       ),
       interpret: {
-        lost: async () => {
+        lost: recover(async () => {
           handled.calls += 1;
           return owed();
-        },
+        }, REPEAT),
       },
       onError: () => {},
     }).ready;

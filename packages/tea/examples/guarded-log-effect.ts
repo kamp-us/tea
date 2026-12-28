@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { type LoggedStore, logState, StoreConflictError } from "@kampus/tea";
-import { Cmd, type EffectRun, Machine, run } from "@kampus/tea/effect";
+import { Cmd, type EffectRun, Machine, recover, run } from "@kampus/tea/effect";
 import { memoryJournal } from "@kampus/tea/mem";
 import {
   eventSourcedStore,
@@ -140,7 +140,8 @@ const drive = <A>(
       Effect.gen(function* () {
         const booting = yield* run(machine, {
           store,
-          interpret: { work },
+          // It only computes an answer, so a wake may call it again.
+          interpret: { work: recover(work, { _tag: "repeat" }) },
           onError,
         });
         const live = yield* booting.ready;

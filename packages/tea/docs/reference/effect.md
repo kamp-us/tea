@@ -8,7 +8,7 @@ Tier: `stable`
 import { … } from "@kampus/tea/effect";
 ```
 
-## Exports (29)
+## Exports (35)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -31,6 +31,11 @@ import { … } from "@kampus/tea/effect";
 | [`InterpretServices`](#InterpretServices) | Type | stable | The services every cell of an `interpret` map reads. |
 | [`Machine`](#Machine) | Type | stable | A core tea machine, with the same init, update and engine contracts. |
 | [`Machine`](#Machine) | Variable | stable | Build a tea machine with readonly `model` and `msg` schema references for explicit host decoding. |
+| [`recover`](#recover) | Function | stable | The Effect engine's `recover`: the Promise engine's, with `ask` an Effect. |
+| [`RecoveryAnswer`](#RecoveryAnswer) | Type | stable | What the receiver's own answer establishes about an earlier send. |
+| [`RecoveryChoice`](#RecoveryChoice) | Type | stable | The declared choice for one operation. |
+| [`RecoveryDeclared`](#RecoveryDeclared) | Interface | stable | An interpret cell that says how operation `Op` recovers. |
+| [`RecoveryUndeclaredError`](#RecoveryUndeclaredError) | Class | stable | A run on a store that keeps a log has a cell that does not say how it recovers. |
 | [`run`](#run) | Function | stable | Run `machine` on the Effect engine. |
 | [`runIn`](#runIn) | Function | stable | Turn the caller's `ManagedRuntime` into the `run` that `useMachine` takes: `useMachine(machine, { run: runIn(appRuntime), ctx, interpret })`. |
 | [`spawn`](#spawn) | Function | stable | Start a child in a scope forked from `parentScope` and enrol it in the host's table, as one uninterruptible step. |
@@ -41,6 +46,7 @@ import { … } from "@kampus/tea/effect";
 | [`SubFailed`](#SubFailed) | Class | stable | A Sub failed with an error it did not map to a Msg, and that stopped the run before it reached a terminal State. |
 | [`SubscribeServices`](#SubscribeServices) | Type | stable | The services every runner of a `subscribe` map reads. |
 | [`TellAnswer`](#TellAnswer) | Type | stable | What a ready run's `send` answers, at once, about the Msg it was handed, the same on both engines. |
+| [`UnresolvedDeliveryNotice`](#UnresolvedDeliveryNotice) | Class | stable | Reported to `onError` under `"interpret"`, and warned about by the default sink: a restart found this operation owed and could not settle it. |
 
 ## Declarations
 
@@ -517,6 +523,88 @@ const Machine: {
 }
 ```
 
+<a id="recover"></a>
+
+### `recover`
+
+```ts
+function recover<
+  C,
+  Literal extends string | number | boolean,
+  A extends string | number | boolean | void | {} | { readonly [field: string]: Returned<Literal> } | readonly Returned<Literal>[] | null | undefined,
+  E,
+  R,
+  const Choice extends RecoveryChoice<C, (cmd: C) => Effect<RecoveryAnswer<SettledAnswer<C, A>>, unknown, unknown>>,
+>(
+  handler: (cmd: C, ctx?: unknown) => Effect<A, E, R>,
+  choice: Choice,
+): ((cmd: C, ctx?: unknown) => Effect<NoInfer<A>, E, R | AskServices<Choice>>) & RecoveryDeclared<never>
+```
+
+<a id="RecoveryAnswer"></a>
+
+### `RecoveryAnswer`
+
+```ts
+type RecoveryAnswer<A> =
+  | { readonly _tag: "settled"; readonly answer: A }
+  | { readonly _tag: "cannot_land" }
+  | {
+    readonly _tag: "unknown";
+    readonly why: string;
+  }
+```
+
+<a id="RecoveryChoice"></a>
+
+### `RecoveryChoice`
+
+```ts
+type RecoveryChoice<C, Ask> =
+  | { readonly _tag: "repeat" }
+  | {
+    readonly _tag: "receipt";
+    readonly key: (cmd: C) => string;
+  }
+  | {
+    readonly _tag: "query";
+    readonly ask: Ask;
+    readonly key: (cmd: C) => string;
+    readonly withinMs: number;
+  }
+  | {
+    readonly _tag: "hold";
+    readonly check: string;
+    readonly key: (cmd: C) => string;
+  }
+```
+
+<a id="RecoveryDeclared"></a>
+
+### `RecoveryDeclared`
+
+```ts
+interface RecoveryDeclared<Op extends string = string> {
+  readonly "[recoveryChoice]": RecoveryChoice<never, never> & {
+    /** The operation, for the compiler's message. Never set. */
+    readonly op?: Op;
+  };
+}
+```
+
+<a id="RecoveryUndeclaredError"></a>
+
+### `RecoveryUndeclaredError`
+
+```ts
+class RecoveryUndeclaredError extends Error {
+  constructor(operations: readonly string[]);
+  readonly _tag: "RecoveryUndeclaredError";
+  readonly name: "RecoveryUndeclaredError";
+  readonly operations: readonly string[];
+}
+```
+
 <a id="run"></a>
 
 ### `run`
@@ -531,9 +619,10 @@ function run<
   I extends EffectInterpret<M, C, unknown> = EffectInterpret<M, C, never>,
   B extends EffectSubscribe<M, U, unknown> = EffectSubscribe<M, U, never>,
   E extends { _tag: string } = never,
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
-  opts: EffectRunOptions<S, M, C, U, Ctx, E, I, B>,
+  opts: EffectRunOptions<S, M, C, U, Ctx, E, I, B> & { readonly store?: StoreLogged<Logged> } & LoggedCells<Logged, NoInfer<C>>,
 ): Effect<EffectBootingRun<S, M, E, CellErrors<C, I>>, never, Scope | InterpretServices<I> | SubscribeServices<B>>
 ```
 
@@ -651,4 +740,29 @@ type SubscribeServices<B> = { [K in keyof B]-?: ServicesOfRunner<NonNullable<B[K
 
 ```ts
 type TellAnswer = "no_cell" | "queued" | "stopped"
+```
+
+<a id="UnresolvedDeliveryNotice"></a>
+
+### `UnresolvedDeliveryNotice`
+
+```ts
+class UnresolvedDeliveryNotice extends RuntimeDiscardNotice {
+  constructor(
+    operation: string,
+    delivery: number,
+    key: string | undefined,
+    why: string,
+    nextCheck: string,
+    options?: ErrorOptions,
+  );
+  readonly _tag: "UnresolvedDeliveryNotice";
+  readonly delivery: number;
+  /** The operation's business key; `undefined` for a `repeat`, which has none. */
+  readonly key: string | undefined;
+  readonly name: "UnresolvedDeliveryNotice";
+  readonly nextCheck: string;
+  readonly operation: string;
+  readonly why: string;
+}
 ```

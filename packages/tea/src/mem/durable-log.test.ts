@@ -25,7 +25,10 @@ import {
   storedLogs,
 } from "../internal/persistence/durable-store.fixture";
 import { wokenState } from "../internal/persistence/state-of.fixture";
-import { run } from "../promise";
+import { recover, run } from "../promise";
+
+// These uploads send nothing: they do nothing, or note the handout the test counts.
+const REPEAT = { _tag: "repeat" } as const;
 
 const input = (id: string) =>
   ({
@@ -210,7 +213,7 @@ test("schema transformations supply canonical admitted messages to the reducer",
   };
   const live = await run(machine(), {
     store: durableStore(disk, transformed),
-    interpret: { upload: async () => {} },
+    interpret: { upload: recover(async () => {}, REPEAT) },
   }).ready;
   await live.dispatch({ _tag: "picked", file: " a.png " });
   expect(live.getState().files).toEqual(["a.png"]);
@@ -222,7 +225,7 @@ test("invalid derived checkpoint State falls back to committed records; malforme
   const store = durableStore(disk, { ...options, snapshotEvery: 1 });
   const live = await run(machine(), {
     store,
-    interpret: { upload: async () => {} },
+    interpret: { upload: recover(async () => {}, REPEAT) },
   }).ready;
   await live.dispatch({ _tag: "picked", file: "one" });
   await live.stop();
@@ -351,18 +354,23 @@ test("valid delivered payload is identical live and after wake for the same deli
       activation === 0 ? disk : copyStorage(disk),
       typed,
     );
-    await expect(
-      run(program, {
-        store,
-        onError: () => {},
-        interpret: {
-          upload: async (cmd, ctx) => {
-            handouts.push({ id: deliveryIdOf(ctx), cmd });
-            throw interrupted;
-          },
-        },
-      }).ready,
-    ).rejects.toBe(interrupted);
+    const reports: unknown[] = [];
+    const { ready } = run(program, {
+      store,
+      onError: (error) => void reports.push(error),
+      interpret: {
+        upload: recover(async (cmd, ctx) => {
+          handouts.push({ id: deliveryIdOf(ctx), cmd });
+          throw interrupted;
+        }, REPEAT),
+      },
+    });
+    // The first send's throw ends the boot; a wake's is reported, still owed.
+    if (activation === 0) await expect(ready).rejects.toBe(interrupted);
+    else {
+      await (await ready).idle();
+      expect(reports).toMatchObject([{ delivery: 1, cause: interrupted }]);
+    }
   }
   expect(handouts).toEqual([
     { id: 1, cmd: { _tag: "upload", value: "hello" } },

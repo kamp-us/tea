@@ -8,7 +8,7 @@ import {
   type LogStep,
   type Settled,
 } from "../../index";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import { detachWorkOf, OutcomeContractError } from "../../pure/core";
 import {
   type Driver,
@@ -23,6 +23,14 @@ import {
   createStorage,
   durableStore,
 } from "./durable-store.fixture";
+
+// The harness's receiver takes the file name together with the upload, once.
+const BY_FILE = {
+  _tag: "receipt",
+  key: ({ file }: { file: string }) => file,
+} as const;
+// The other uploads send nothing: they answer into the log, or note their handout.
+const REPEAT = { _tag: "repeat" } as const;
 
 test("detached invalid own-outcome callback stays owed without an admitted answer", async () => {
   const upload = Cmd.define("upload", {
@@ -60,9 +68,9 @@ test("detached invalid own-outcome callback stays owed without an admitted answe
       errors.push(error);
     },
     interpret: {
-      upload: async (cmd, ctx, dispatch) => {
+      upload: recover(async (cmd, ctx, dispatch) => {
         detachWorkOf(ctx)(blocked.then(() => dispatch?.(upload.ok(cmd, 1))));
-      },
+      }, REPEAT),
     },
   }).ready;
   release();
@@ -83,10 +91,10 @@ test("detached invalid own-outcome callback stays owed without an admitted answe
     store: durableStore(copyStorage(disk), options),
     onError: () => {},
     interpret: {
-      upload: async (_, ctx) => {
+      upload: recover(async (_, ctx) => {
         retried = deliveryIdOf(ctx);
         throw lost;
-      },
+      }, REPEAT),
     },
   }).ready;
   expect(retried).toBe(1);
@@ -99,9 +107,9 @@ const droppingAnswers: Driver = async (store, upload) =>
     store,
     onError: () => {},
     interpret: {
-      upload: async (cmd) => {
+      upload: recover(async (cmd) => {
         await upload(cmd);
-      },
+      }, BY_FILE),
     },
   }).ready;
 
@@ -129,7 +137,7 @@ test("crash harness rejects a driver dropping a committed completion step", asyn
     const live = await run(machine(), {
       store: dropping,
       onError: () => {},
-      interpret: { upload },
+      interpret: { upload: recover(upload, BY_FILE) },
     }).ready;
     return {
       dispatch: (msg, opts) => live.dispatch(msg, opts),

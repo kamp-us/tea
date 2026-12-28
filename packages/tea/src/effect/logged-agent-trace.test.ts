@@ -13,7 +13,9 @@ import { memoryJournal } from "../mem";
 import { type AgentEventSource, traceAgent } from "../otel";
 import { eventSourcedStore } from "../persistence";
 import { run } from "../promise";
-import { run as runEffect } from "./index";
+import { recover, run as runEffect } from "./index";
+
+const REPEAT = { _tag: "repeat" } as const;
 
 const START = 1;
 
@@ -27,6 +29,8 @@ it.each([
   const agent = defineAgent({
     instructions: "Answer the question.",
     tools: [],
+    // The model answers a constant.
+    modelRecovery: REPEAT,
     model: async () => answer,
   });
   const wired = agent.machine("hello");
@@ -85,14 +89,23 @@ it.each([
           const handle = yield* runEffect(wired.machine, {
             ...options,
             interpret: {
-              resilient_run: (cmd) =>
-                Effect.succeed({
-                  key: cmd.key,
-                  purpose: "act" as const,
-                  output: answer,
-                }),
-              compact_run: () => Effect.die("unexpected compaction"),
-              tool_rejected: () => Effect.die("unexpected tool call"),
+              resilient_run: recover(
+                (cmd) =>
+                  Effect.succeed({
+                    key: cmd.key,
+                    purpose: "act" as const,
+                    output: answer,
+                  }),
+                REPEAT,
+              ),
+              compact_run: recover(
+                () => Effect.die("unexpected compaction"),
+                REPEAT,
+              ),
+              tool_rejected: recover(
+                () => Effect.die("unexpected tool call"),
+                REPEAT,
+              ),
             },
             subscribe: { deadline: () => Stream.never },
           });

@@ -111,7 +111,10 @@ const count = (tally: Tally, key: string) =>
 /** What goes wrong with one request on its way to the receiver. */
 type Fault = "lost on the way" | "reply lost" | "process dies before the reply";
 
-/** Stands in for two services outside this process. Swap in your real clients. */
+/**
+ * Stands in for two services outside this process. Swap in your real clients, and
+ * have each check its reply: one that is no receipt is no reply, so give `null`.
+ */
 const receivers = {
   /** Writes, and gives the receipt, or `null` when no reply came back. */
   async send(key: string, fault?: Fault): Promise<string | null> {
@@ -120,7 +123,11 @@ const receivers = {
     if (fault === "process dies before the reply") process.exit(1);
     return fault === "reply lost" ? null : `receipt-${key}`;
   },
-  /** The notes service can be asked about a key. The phone network cannot. */
+  /**
+   * The notes service can be asked about a key. The phone network cannot. `null`
+   * says that no earlier request can land any more: this one is written before
+   * its process can end, or never. A real service has to promise that itself.
+   */
   async findNote(key: string): Promise<string | null> {
     return linesOf("receiver-writes").includes(key) ? `receipt-${key}` : null;
   },
@@ -129,16 +136,10 @@ const receivers = {
 // #endregion receivers
 
 // #region commands
-import {
-  deliveryIdOf,
-  logLedger,
-  logState,
-  logUpdates,
-  owed,
-} from "@kampus/tea";
+import { logLedger, logState, logUpdates, Outcome, owed } from "@kampus/tea";
 import { fileJournal } from "@kampus/tea/node";
 import { eventSourcedStore } from "@kampus/tea/persistence";
-import { run } from "@kampus/tea/promise";
+import { recover, run, UnresolvedDeliveryNotice } from "@kampus/tea/promise";
 
 /** Open the one log. It takes no lock: run one process at a time. */
 function openLog() {
@@ -171,40 +172,45 @@ async function inspect(store: Store, title: string) {
   // State looks the same after a second write, so the receiver's own count decides.
   const twice = writes.filter((key, i) => writes.indexOf(key) !== i);
   if (twice.length > 0) throw new Error(`written twice: ${twice.join(", ")}`);
-  return { state, surviving };
+  return state;
 }
 
 /** Start the run's handler and listener. This is the call that acts. */
-function activate(
-  store: Store,
-  tried: ReadonlySet<number>,
-  faults: Readonly<Record<string, Fault>> = {},
-) {
+function activate(store: Store, faults: Readonly<Record<string, Fault>> = {}) {
   return run(desk, {
     store,
     interpret: {
-      deliver: async ({ key, to }, ctx) => {
-        count("handler-calls", key);
-        const id = deliveryIdOf(ctx);
-        // Owed before this process started: it may already be written.
-        if (id !== undefined && tried.has(id)) {
-          if (to === "phone") {
-            console.log(`  ${key}: cannot be looked up, so not sent again`);
-            return owed();
-          }
-          const receipt = await receivers.findNote(key);
-          if (receipt !== null) {
+      deliver: recover(
+        async ({ key }: ReturnType<typeof deliver>) => {
+          count("handler-calls", key);
+          const receipt = await receivers.send(key, faults[key]);
+          // No reply is not a failure. Leave it owed rather than guess.
+          return receipt === null ? owed() : Outcome.ok(receipt);
+        },
+        {
+          // Owed before this process started: it may already be written, so a
+          // wake asks first, and calls the handler only on `cannot_land`.
+          _tag: "query",
+          key: ({ key }) => key,
+          withinMs: 5_000,
+          ask: async ({ key, to }) => {
+            if (to === "phone")
+              return {
+                _tag: "unknown",
+                why: "cannot be looked up, so not sent again",
+              };
+            const receipt = await receivers.findNote(key);
+            if (receipt === null) {
+              console.log(`  ${key}: not there, so written now`);
+              return { _tag: "cannot_land" };
+            }
             console.log(
               `  ${key}: already written, so only its receipt is kept`,
             );
-            return ctx.ok(receipt);
-          }
-          console.log(`  ${key}: not there, so written now`);
-        }
-        const receipt = await receivers.send(key, faults[key]);
-        // No reply is not a failure. Leave it owed rather than guess.
-        return receipt === null ? owed() : ctx.ok(receipt);
-      },
+            return { _tag: "settled", answer: Outcome.ok(receipt) };
+          },
+        },
+      ),
     },
     subscribe: {
       bell: (sub, _ctx, dispatch) => {
@@ -213,6 +219,14 @@ function activate(
         dispatch({ _tag: "bell_rang" });
         return () => {};
       },
+    },
+    onError: (error) => {
+      if (error instanceof UnresolvedDeliveryNotice) {
+        console.log(`  ${error.key}: ${error.why}`);
+        return;
+      }
+      console.error(error);
+      process.exitCode = 1;
     },
   }).ready;
 }
@@ -223,7 +237,7 @@ const commands: Record<string, () => Promise<void>> = {
     const { store } = openLog();
     if ((await logState(desk, store)) !== null)
       throw new Error(`${dir} already holds a run: use inspect or wake`);
-    const rt = await activate(store, new Set(), {
+    const rt = await activate(store, {
       "note-2": "reply lost",
       "note-3": "lost on the way",
       "text-1": "process dies before the reply",
@@ -258,10 +272,10 @@ const commands: Record<string, () => Promise<void>> = {
   /** Process 3: the first one that acts. */
   async wake() {
     const { journal, store } = openLog();
-    const { state, surviving } = await inspect(store, "before the wake");
+    const state = await inspect(store, "before the wake");
     if (state === null) throw new Error(`${dir} holds no run: use start`);
     console.log("wake:");
-    const rt = await activate(store, new Set(surviving.map((d) => d.id)));
+    const rt = await activate(store);
     await rt.idle(); // let the answers reach the log
     await rt.stop();
     await inspect(store, "after the wake");

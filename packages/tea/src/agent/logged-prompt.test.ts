@@ -26,7 +26,7 @@ import { applyCell, logLedger, logUpdates, StoreRefusedError } from "../index";
 import { memoryJournal, memoryStore } from "../mem";
 import { fileJournal } from "../node";
 import { eventSourcedStore } from "../persistence";
-import { run } from "../promise";
+import { recover, run } from "../promise";
 import { type AnyCmdDef, cmdContractOver } from "../pure/core";
 import {
   expectOwedCallKept,
@@ -96,6 +96,9 @@ async function start(
 
 const begin = { _tag: "agent_start", runId: "run-1", at: 1 } as const;
 
+// Every model here is a function in this file: asked again, it only answers again.
+const REPEAT = { _tag: "repeat" } as const;
+
 const pad = "r".repeat(1_000);
 const read = tool(
   "read",
@@ -104,6 +107,8 @@ const read = tool(
     input: z.object({ n: z.number() }),
     ok: z.string(),
     err: [],
+    // Reading a document changes nothing.
+    recovery: REPEAT,
   },
   async ({ n }, _ctx, { ok }) => ok(`document ${n} ${pad}`),
 );
@@ -139,6 +144,7 @@ describe("the Cmd the log keeps, and the Cmd it rebuilds from the State", () => 
     "a run of tool turns": () =>
       defineAgent({
         model: reader(4),
+        modelRecovery: REPEAT,
         tools: [read],
         instructions: INSTRUCTIONS,
       }).machine("Read them all"),
@@ -150,6 +156,7 @@ describe("the Cmd the log keeps, and the Cmd it rebuilds from the State", () => 
           if (attempts <= 2) throw new Error("429 from the provider");
           return { content: "answered", toolCalls: [] };
         },
+        modelRecovery: REPEAT,
         tools: [read],
         instructions: INSTRUCTIONS,
         retry,
@@ -158,6 +165,7 @@ describe("the Cmd the log keeps, and the Cmd it rebuilds from the State", () => 
     "a finish the caller refuses with a nudge": () =>
       defineAgent({
         model: reader(3),
+        modelRecovery: REPEAT,
         tools: [read],
         instructions: INSTRUCTIONS,
         continueWhen: (state) =>
@@ -177,6 +185,7 @@ describe("the Cmd the log keeps, and the Cmd it rebuilds from the State", () => 
             ? { content: `reading ${call}`, toolCalls: [readCall(call)] }
             : { content: "done", toolCalls: [] };
         },
+        modelRecovery: REPEAT,
         tools: [read],
         instructions: INSTRUCTIONS,
         compaction: { keepTurns: 1, compactWhen: ({ turns }) => turns >= 2 },
@@ -249,6 +258,7 @@ async function written(turns: number, snapshotEvery?: number) {
   const journal = memoryJournal();
   const wired = defineAgent({
     model: reader(turns),
+    modelRecovery: REPEAT,
     tools: [read],
     instructions: INSTRUCTIONS,
   }).machine("Read them all");
@@ -320,6 +330,7 @@ describe("a log written before the prompt was left out of it", () => {
         asked.push(messages);
         return { content: "all read", toolCalls: [] };
       },
+      modelRecovery: REPEAT,
       tools: [read],
       instructions: expected.instructions,
     }).machine(expected.input);
@@ -340,6 +351,7 @@ describe("a call the State no longer waits on", () => {
     const journal = memoryJournal();
     const hung = defineAgent({
       model: () => new Promise<AgentTurn>(() => {}),
+      modelRecovery: REPEAT,
       tools: [read],
       instructions: INSTRUCTIONS,
     }).machine("Read them all");
@@ -369,6 +381,7 @@ describe("a call the State no longer waits on", () => {
         asked += 1;
         return { content: "should not be asked", toolCalls: [] };
       },
+      modelRecovery: REPEAT,
       tools: [read],
       instructions: INSTRUCTIONS,
     }).machine("Read them all");
@@ -392,10 +405,12 @@ describe("a call owed by a released writer's log, on the Promise engine", () => 
           ...Object.fromEntries(
             (["resilient_run", "compact_run"] as const).map((call) => [
               call,
-              (...args: Parameters<Brain>) => {
+              recover((...args: Parameters<Brain>) => {
                 handed.push(args[0]);
-                return (wired.interpret[call] as Brain)(...args);
-              },
+                return (wired.interpret[call] as Brain)(
+                  ...args,
+                ) as Promise<never>;
+              }, REPEAT),
             ]),
           ),
         },
@@ -505,6 +520,7 @@ describe("the request a run answers", () => {
           ? new Promise<AgentTurn>(() => {})
           : { content: "done", toolCalls: [] };
       },
+      modelRecovery: REPEAT,
       tools: [read],
       instructions: INSTRUCTIONS,
     });

@@ -11,7 +11,7 @@ import { type LoggedStore, StoreConflictError } from "../index";
 import { withoutView } from "../internal/persistence/durable-store.fixture";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore, type FencedJournal } from "../persistence";
-import { Cmd, Machine, run } from "./index";
+import { Cmd, Machine, recover, run } from "./index";
 
 const Go = Schema.TaggedStruct("go", { n: Schema.Int });
 const Work = Cmd.make("work", {
@@ -102,11 +102,15 @@ async function drive(
         const booted = yield* run(machine, {
           store,
           interpret: {
-            work: () =>
-              Effect.sync(() => {
-                cellRuns += 1;
-                return {};
-              }),
+            // It only counts its runs.
+            work: recover(
+              () =>
+                Effect.sync(() => {
+                  cellRuns += 1;
+                  return {};
+                }),
+              { _tag: "repeat" },
+            ),
           },
           onError: (error) => errors.push(error),
         });

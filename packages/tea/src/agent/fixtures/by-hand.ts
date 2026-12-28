@@ -37,6 +37,8 @@ const search = tool(
     input: z.object({ q: z.string() }),
     ok: z.string(),
     err: [],
+    // It answers from its argument alone.
+    recovery: { _tag: "repeat" },
   },
   async ({ q }, _ctx, { ok }) => ok(`found:${q}`),
 );

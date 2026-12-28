@@ -56,7 +56,10 @@ export type DurableView<S, M, C> = {
   recoverCurrent?(): Promise<Recovery<S, M, C>>;
   owes(id: DeliveryId): Promise<boolean>;
   answer(id: DeliveryId, inputId: string): Promise<AnswerDecision<C>>;
-  /** The message the log keeps under this input id, inside the repeat window. */
+  /**
+   * The message the log keeps under this input id, inside the repeat window. An answer to a
+   * delivery still owed is found however old it is.
+   */
   admitted(inputId: string): Promise<LogMessage<M> | null>;
   /**
    * Run the store's guard over nothing. Only a guarded store has it: the engine calls it
@@ -69,6 +72,11 @@ export type DurableView<S, M, C> = {
    * failed append is to be read and never answers a caller.
    */
   keeps?(message: LogMessage<M>): boolean;
+  /**
+   * What the log would hand back for this Msg, or `undefined` for one it would refuse. A
+   * store you wrote yourself does not say, so there a Msg stands as its JSON.
+   */
+  retained?(msg: M): M | undefined;
 };
 
 /** Internal capability of a store that keeps a projection. */

@@ -21,6 +21,7 @@ import type {
   JournalRead,
   JournalRefusal,
 } from "../journal";
+import { answeredBy, answerHistory } from "./durable-log/answer-history";
 import {
   type CheckpointMetadata,
   checkpointState,
@@ -33,6 +34,7 @@ import {
   frameAnchor,
   framePointer,
   integer,
+  retainedMessage,
   type StoredAnchor,
 } from "./durable-log/codec";
 
@@ -64,6 +66,7 @@ import {
 import {
   isRefusal,
   type LogRefusal,
+  MessageRefusedError,
   type Result,
   refusalMessage,
 } from "./durable-log/refusals";
@@ -274,7 +277,10 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   };
   const admittedAs = (id: string): Admission<M> | null => {
     const place = readModel.places.get(id);
-    return place === undefined ? null : admissionAt(place.admission);
+    return (
+      (place === undefined ? null : admissionAt(place.admission)) ??
+      history.find(id)
+    );
   };
   const sourceCommitAt = (seq: number | null): SourceCommit<S, M, C> | null => {
     const record = seq === null ? undefined : readModel.rows.get(seq)?.record;
@@ -442,13 +448,25 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     projection = emptyProjection();
     readModel = emptyModel();
     stored = emptyStored();
+    floor = { at: 0, high: 0 };
     checkpoints?.clear();
   };
   const trim = (
     through: number,
     keep: ReadonlySet<number>,
-    settled: StoredAnchor["settled"],
+    { settled, high }: StoredAnchor,
   ): void => {
+    history.dropped(
+      (function* () {
+        for (const { admission } of readModel.places.values()) {
+          const row = admissionAt(admission);
+          if (admission < through && row !== null) yield row;
+        }
+      })(),
+      through,
+      high,
+    );
+    floor = { at: through, high };
     readModel.settled = new Map(settled.map(({ id, seq }) => [id, seq]));
     const gone = (seq: number) => seq < through && !keep.has(seq);
     for (const seq of readModel.rows.keys())
@@ -465,6 +483,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
   };
   const install = (a: DecodedAnchor<M, C>, version: number): void => {
     projection = requireVerb(installAnchor<S, M, C>(a, version));
+    floor = { at: version + 1, high: a.high };
     readModel.appliedCount = a.applied;
     readModel.settled = new Map(a.settled.map(({ id, seq }) => [id, seq]));
     a.pending.forEach((admission, i) => {
@@ -507,6 +526,25 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     if (result._tag !== "read") edge(result);
     return result as JournalRead;
   };
+  /** The checkpoint this view starts at, or 0 for one that holds the log from its birth. */
+  let floor = { at: 0, high: 0 };
+  const history = answerHistory<M>({
+    journal,
+    read: (after, limit) =>
+      inspect(async () => {
+        const result = await journal.read(key, after, limit);
+        if (result._tag !== "read") return edge(result);
+        return result.entries;
+      }),
+    decode: (entry) => {
+      const { row } = requireValue(decodeFrame(entry.record, options));
+      if (row.record._tag !== "message" || row.seq !== entry.seq)
+        throw new Error(`The log's frame ${entry.seq} is out of order`);
+      return { seq: row.seq, record: row.record };
+    },
+    floor: () => floor,
+    owed: () => new Set(projection.owed.map(({ id }) => id)),
+  });
   const read = async (): Promise<void> => {
     if (loaded) return;
     try {
@@ -665,6 +703,11 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
         });
       return reply;
     };
+    const requireFrame = <T>(result: Result<T>): T => {
+      if (result._tag !== "ok" && input._tag === "append_message")
+        throw new MessageRefusedError(refusalMessage(result));
+      return requireValue(result);
+    };
     let writeStarted = false;
     let uncertain = true;
     let batch: [string, ...string[]] | undefined;
@@ -680,7 +723,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
           newest = seq;
           stamped = storedAnchor(write.checkpoint.anchor);
         }
-        return requireValue(
+        return requireFrame(
           encodeFrame(
             write.record,
             seq,
@@ -724,7 +767,7 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
         checkpointWanted = false;
         checkpointAt = newest;
         if (recovery === "anchored")
-          trim(newest, new Set(checkpoint.anchor.pending), stamped.settled);
+          trim(newest, new Set(checkpoint.anchor.pending), stamped);
       }
       return prepareResponse(written);
     } catch (error) {
@@ -735,19 +778,54 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
     }
   };
 
+  /**
+   * Run `use` over all the log keeps for the delivery this id answers. The one owner of an
+   * answer behind a checkpoint: every read, decision and write that meets one goes through
+   * here, whoever looked before. `use` runs first over what is in view, and only an answer
+   * it does not find there (`missing`) is looked for further back.
+   */
+  const recalling = async <T>(
+    inputId: string,
+    use: () => Promise<T>,
+    missing: (found: T) => boolean,
+  ): Promise<T> => {
+    const found = await use();
+    const delivery = missing(found) ? answeredBy(inputId) : undefined;
+    if (delivery === undefined || !history.lost(delivery)) return found;
+    await history.load(delivery);
+    return use();
+  };
   // Keep these reads in the same serial slot as mutations, so preview and write share the index.
+  const reads = durableViewOf<S, M, C>((use) =>
+    serial(async () => {
+      await read();
+      return use({
+        projection,
+        admitted: (id) => admittedAs(id)?.record ?? null,
+      });
+    }),
+  );
   const view: DurableView<S, M, C> = {
-    ...durableViewOf<S, M, C>((use) =>
-      serial(async () => {
-        await read();
-        return use({
-          projection,
-          admitted: (id) => admittedAs(id)?.record ?? null,
-        });
-      }),
-    ),
+    ...reads,
+    admitted: (inputId) =>
+      recalling(
+        inputId,
+        () => reads.admitted(inputId),
+        (found) => found === null,
+      ),
+    // Still owed as far as the view goes: a first reply behind a checkpoint decides otherwise.
+    answer: (id, inputId) =>
+      recalling(
+        inputId,
+        () => reads.answer(id, inputId),
+        (decision) => decision._tag === "owed",
+      ),
     // Inspect in a fresh anchored view without invalidating the writer's fence.
     // The guard runs once, here, and in the writer's slot, so it never overlaps itself.
+    retained: (msg) => {
+      const read = retainedMessage(options.message, msg);
+      return read._tag === "ok" ? structuredClone(read.value) : undefined;
+    },
     recoverCurrent: () =>
       inspect(() =>
         createLogStore(journal, { ...options, guard: undefined }).store[
@@ -802,6 +880,16 @@ export function createLogStore<S, M extends { _tag: string }, C extends Cmd>(
       );
     },
     async appendMessage(message) {
+      // An answer meets the first one, however old that is, before anything is written.
+      if (answeredBy(message.id) !== undefined)
+        await recalling(
+          message.id,
+          async () => {
+            if (!loaded) await serial(read);
+            return admittedAs(message.id);
+          },
+          (found) => found === null,
+        );
       return serial(() => mutate({ _tag: "append_message", message }));
     },
     async commitStep(step) {

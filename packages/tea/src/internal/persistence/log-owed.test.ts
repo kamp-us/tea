@@ -28,7 +28,7 @@ import {
   type FencedJournal,
   type LogGuard,
 } from "../../persistence/index";
-import { run } from "../../promise";
+import { recover, run } from "../../promise";
 import type { Journal } from "../journal";
 import { withoutView } from "./durable-store.fixture";
 
@@ -78,12 +78,18 @@ const machine = defineMachine({
   },
 });
 
+// Every handler here only answers from its Cmd or notes it in memory.
+const REPEAT = { _tag: "repeat" } as const;
+
 /** Boots the machine over the journal; it answers the work numbered by a multiple of `every` and owes the rest. */
 const boot = (journal: Journal, every: number) =>
   run(machine, {
     store: eventSourcedStore(journal, options),
     interpret: {
-      work: async (cmd, { ok }) => (cmd.n % every === 0 ? ok("done") : owed()),
+      work: recover(
+        async (cmd, { ok }) => (cmd.n % every === 0 ? ok("done") : owed()),
+        REPEAT,
+      ),
     },
     onError: (error) => {
       throw error;
@@ -228,14 +234,14 @@ function printing(snapshotEvery = 3) {
     run(printer, {
       store,
       interpret: {
-        print: async (cmd, { ok }) => {
+        print: recover(async (cmd, { ok }) => {
           handed.push(cmd);
           return finishes(cmd.page) ? ok("printed") : owed();
-        },
-        notify: async (cmd) => {
+        }, REPEAT),
+        notify: recover(async (cmd) => {
           handed.push(cmd);
           return owed();
-        },
+        }, REPEAT),
       },
       onError: () => {},
     }).ready;

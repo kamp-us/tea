@@ -31,8 +31,8 @@ import {
   type JournalEntry,
   type LogGuard,
 } from "../persistence";
-import { run as runPromise } from "../promise";
-import { Cmd, run as runEffect } from "./index";
+import { recover as recoverPromise, run as runPromise } from "../promise";
+import { Cmd, recover, run as runEffect } from "./index";
 
 const work = CoreCmd.define("work", {
   input: z.object({ n: z.number() }),
@@ -40,6 +40,8 @@ const work = CoreCmd.define("work", {
   err: [],
 });
 type Work = ReturnType<typeof work>;
+/** Every cell here only counts its calls and answers: calling it again does no harm. */
+const REPEAT = { _tag: "repeat" } as const;
 type Model = readonly number[];
 type Msg =
   | { readonly _tag: "go"; readonly n: number }
@@ -107,12 +109,12 @@ const engines: Record<"promise" | "effect", Boot> = {
       store,
       onError,
       interpret: {
-        work: async (cmd, { ok }, dispatch) => {
+        work: recoverPromise(async (cmd, { ok }, dispatch) => {
           const answer = await cell(cmd, {
             save: async (msg, part) => dispatch?.(msg, part),
           });
           return typeof answer === "number" ? ok(answer) : answer;
-        },
+        }, REPEAT),
       },
     }).ready;
     return {
@@ -129,16 +131,19 @@ const engines: Record<"promise" | "effect", Boot> = {
         store,
         onError,
         interpret: {
-          work: (cmd: Work, ctx: unknown) =>
-            Effect.promise(() =>
-              cell(cmd, {
-                save: (msg, part) => {
-                  const answers = Cmd.answers<Msg>(ctx);
-                  if (answers === undefined) throw new Error("no log");
-                  return Effect.runPromise(answers.save(msg, part));
-                },
-              }),
-            ),
+          work: recover(
+            (cmd: Work, ctx: unknown) =>
+              Effect.promise(() =>
+                cell(cmd, {
+                  save: (msg, part) => {
+                    const answers = Cmd.answers<Msg>(ctx);
+                    if (answers === undefined) throw new Error("no log");
+                    return Effect.runPromise(answers.save(msg, part));
+                  },
+                }),
+              ),
+            REPEAT,
+          ),
         },
       }).pipe(Scope.provide(scope)),
     );
@@ -1336,7 +1341,7 @@ it("an answer sent by position is never sent again at the next position", async 
       store: open(journal, held.guard),
       onError: () => {},
       interpret: {
-        work: async (_cmd, { ok }, dispatch) => {
+        work: recoverPromise(async (_cmd, { ok }, dispatch) => {
           if (restarted) held.at.owner = "nobody";
           const first = await failure(Promise.resolve(dispatch?.(step(1))));
           held.at.owner = "A";
@@ -1345,7 +1350,7 @@ it("an answer sent by position is never sent again at the next position", async 
           await dispatch?.(step(2));
           if (!restarted) throw new Error("the activation ended here");
           return ok(9);
-        },
+        }, REPEAT),
       },
     }).ready;
   const before = await start();
@@ -1504,8 +1509,11 @@ describe.each(
           onError: () => {},
           disposeTimeoutMs: 20,
           interpret: {
-            job: async (cmd, { ok }, dispatch) =>
-              ok(await cell(cmd, async () => dispatch?.(part, 1))),
+            job: recoverPromise(
+              async (cmd, { ok }, dispatch) =>
+                ok(await cell(cmd, async () => dispatch?.(part, 1))),
+              REPEAT,
+            ),
           },
         }).ready;
         return {
@@ -1521,13 +1529,16 @@ describe.each(
           onError: () => {},
           disposeTimeoutMs: 20,
           interpret: {
-            job: (cmd: Job, ctx: unknown) =>
-              Effect.promise(() =>
-                cell(cmd, async () => {
-                  const answers = Cmd.answers<In>(ctx);
-                  if (answers) await Effect.runPromise(answers.save(part, 1));
-                }),
-              ),
+            job: recover(
+              (cmd: Job, ctx: unknown) =>
+                Effect.promise(() =>
+                  cell(cmd, async () => {
+                    const answers = Cmd.answers<In>(ctx);
+                    if (answers) await Effect.runPromise(answers.save(part, 1));
+                  }),
+                ),
+              REPEAT,
+            ),
           },
         }).pipe(Scope.provide(scope)),
       );

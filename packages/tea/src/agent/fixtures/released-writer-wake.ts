@@ -36,10 +36,14 @@ const LOST = {
   summary: { _tag: "compact_run", id: "run-1:2:$compact:0", under: "summary/" },
 } as const;
 
+/** The fakes only answer: asking the model or reading a document again does no harm. */
+const REPEAT = { _tag: "repeat" } as const;
+
 /** The agent the writers ran, on the build under test. */
 export const wiredFor = (input = INPUT, lost: Lost = "turn") =>
   defineAgent({
     model: async () => answer,
+    modelRecovery: REPEAT,
     tools: [
       tool(
         "read",
@@ -48,6 +52,7 @@ export const wiredFor = (input = INPUT, lost: Lost = "turn") =>
           input: z.object({ n: z.number() }),
           ok: z.string(),
           err: [],
+          recovery: REPEAT,
         },
         async ({ n }, _ctx, { ok }) => ok(`document ${n}`),
       ),

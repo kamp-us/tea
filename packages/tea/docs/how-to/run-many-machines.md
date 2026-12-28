@@ -192,7 +192,7 @@ export const program = Effect.gen(function* () {
   yield* Deferred.await(heardA);
   const state = parentRun.getState();
 
-  // Stops worker "b", then the parent, which stops before it hears of "b".
+  // Stops worker "b", then the parent, which may stop before it hears of "b".
   yield* Scope.close(parentScope, Exit.void);
   return state;
 });
@@ -201,9 +201,10 @@ export const program = Effect.gen(function* () {
 
 Wait for the parent to have the notice before you close its scope. `stopWorker`
 returns when the worker has stopped, and `notify` runs on a fiber of its own after
-that. Close `parentScope` right away and the parent stops first: the notice is
-answered `"stopped"`, and the parent never lists the worker. `parentRun.idle()` is
-not that wait, because it can finish before the notice is on the line.
+that. Close `parentScope` right away and the parent may stop first. The notice is
+then answered `"stopped"`, and the parent never lists the worker. It may also arrive
+in time, so do not count on either. `parentRun.idle()` is not that wait, because it can
+finish before the notice is on the line.
 
 The parent is not a worker. If the parent's own Sub fails, or its reducer
 throws, only the parent's run stops. `parentScope` stays open, because you opened it, so the workers keep

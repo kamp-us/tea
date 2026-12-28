@@ -14,6 +14,7 @@ import {
   refuseFencedRunWithoutSink,
 } from "../internal/engine/builtins";
 import {
+  alreadyHandedOut,
   type DriveFailureProbe,
   type DriveWatch,
   driveFailure,
@@ -21,9 +22,17 @@ import {
   type LoopHandler,
   type LoopRunner,
   liveWork,
+  onlyGuards,
   startLoop,
   type TellAnswer,
 } from "../internal/engine/loop";
+import {
+  choiceOf,
+  type LoggedCells,
+  type LoopRecovery,
+  refuseUndeclaredRecovery,
+  type StoreLogged,
+} from "../internal/engine/recovery";
 import { subGateOf } from "../internal/engine/sub-gate";
 import { tellRun } from "../internal/engine/tell";
 import type {
@@ -263,7 +272,8 @@ export interface Run<
  *
  * Throws at once, before anything is loaded, when the store is fenced at runtime
  * and no `onError` was passed, even when the store is typed plain `Store<S>`
- * (ADR 0031).
+ * (ADR 0031), and when the store keeps a log and a Cmd handler does not say how
+ * it recovers (see `recover`).
  */
 export function run<
   S,
@@ -272,9 +282,13 @@ export function run<
   U extends Sub,
   Ctx,
   E extends { _tag: string } = never,
+  // `true` when the store's own type says it keeps a log.
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
-  opts: PromiseRunOptions<S, M, C, U, Ctx, E>,
+  opts: PromiseRunOptions<S, M, C, U, Ctx, E> & {
+    readonly store?: StoreLogged<Logged>;
+  } & LoggedCells<Logged, NoInfer<C>>,
 ): BootingRun<S, M, E> {
   // Thrown here, before the loop starts, so nothing is loaded or saved.
   refuseFencedRunWithoutSink(opts.store, opts.onError);
@@ -284,6 +298,10 @@ export function run<
   // for a miswired consumer.
   const interpretMap = ((opts as { interpret?: Interpret<M, C, Ctx> })
     .interpret ?? {}) as Readonly<Record<string, LoopHandler<M> | undefined>>;
+
+  // `cancellation` on a log store is refused below, whatever the cells declare.
+  if (opts.cancellation === undefined)
+    refuseUndeclaredRecovery(opts.store, interpretMap, machine.cmds ?? []);
 
   // The runner for a Sub type: the one handed to `run` in `subscribe`, else
   // the engine's built-in of that name (#270 — a user entry overrides a
@@ -313,6 +331,9 @@ export function run<
     runnerFor,
     gate: subGateOf(opts),
     handlerFor: (type) => interpretMap[type],
+    // The Promise engine's `ask` is already the form the loop calls.
+    recoveryFor: (type): LoopRecovery | undefined =>
+      choiceOf(interpretMap[type]),
     store: opts.store,
     boot: opts.boot,
     // `ctx` is conditionally optional (see `CtxArg`); default the nullish case
@@ -359,6 +380,11 @@ function isStalled(runtime: object): boolean {
   if (probe === undefined) return false;
   const live = probe();
   return live.subs === 0 && live.cmds === 0;
+}
+
+/** The Cmd handlers in flight, or `undefined` when the handle cannot say. */
+function liveCmds(runtime: object): number | undefined {
+  return (runtime as Partial<LiveWorkProbe>)[liveWork]?.().cmds;
 }
 
 /**
@@ -435,7 +461,7 @@ export type DriveToDoneOptions<
  *
  * Rejections are typed, never silent:
  *   - `DriveFailedError<S>` when `opts.failed` marks the final State — the State
- *     rides on `error.state`.
+ *     rides on `error.state`. An operation a logged run still owed then is its `cause`.
  *   - `DriveStalledError<S>` when `start`'s follow-up chain quiesces on a State
  *     that is neither terminal nor `failed` and the runtime has no live Sub and
  *     no Cmd in flight — nothing inside it can deliver another transition, so
@@ -447,6 +473,10 @@ export type DriveToDoneOptions<
  *     not count as live; a machine that depends on one declares it as a Sub. A
  *     stall that a Cmd handler's failure left rejects with that failure instead
  *     (the bullet after next).
+ *     An operation a logged run left owed (its handler returned `owed()`, or a
+ *     restart could not settle it) is named in the message, with its key and
+ *     what to check next, and is the error's `cause`. It ends the drive whenever
+ *     it leaves the run with nothing live, also after that first check.
  *   - `QuiescenceTimeoutError` when `start`'s follow-up chain never settles —
  *     the SAME cap `dispatch` and `idle()` already reject on (invariant 6), not a
  *     second clock. A livelocking machine surfaces as its own failure class.
@@ -513,6 +543,7 @@ export async function driveToDone<
   const settles = (state: S): boolean => isTerminal(state) || failed(state);
   let detach: (() => void) | undefined;
   let unlisten: (() => void) | undefined;
+  let unlook: (() => void) | undefined;
   let watch: DriveWatch | undefined;
   // What the drive rejected with, and what `dispatch(start)` rejected with. A
   // dispatch failure the drive did not reject with has no caller left; once the
@@ -539,7 +570,7 @@ export async function driveToDone<
     // The one exit check every branch below shares: a State the caller's
     // `failed` predicate marks rejects, wherever the drive reached it.
     const outcome = (state: S): S => {
-      if (failed(state)) throw new DriveFailedError(state);
+      if (failed(state)) throw new DriveFailedError(state, watch?.owed(true));
       return state;
     };
     if (settles(booted)) return outcome(booted);
@@ -602,11 +633,20 @@ export async function driveToDone<
     // quiescence cap) surface here instead of floating as an unhandled rejection
     // while the terminal await parks forever.
     const msg = typeof start === "function" ? start(booted) : start;
-    const dispatched = runtime.dispatch(msg);
+    const dispatched = Object.is(msg, alreadyHandedOut)
+      ? runtime.idle()
+      : runtime.dispatch(msg);
     dispatched.catch((error: unknown) => {
       dispatchFailure = { error };
       hearLateDispatchFailure();
     });
+    const nothingComing = (state: S): boolean =>
+      isStalled(runtime) ||
+      (watch?.owed() !== undefined &&
+        liveCmds(runtime) === 0 &&
+        (opts as { [onlyGuards]?: (state: S) => boolean })[onlyGuards]?.(
+          state,
+        ) === true);
     const started = dispatched.then(() => {
       // Quiesced. A settling State already went through the observer, so
       // `terminal` is resolved; otherwise the wait is legitimate only while the
@@ -616,12 +656,32 @@ export async function driveToDone<
       // way: a stall rejects with the first, and anything else sends them all
       // to `onError`.
       const parked = runtime.getState();
-      const stalled = !settles(parked) && isStalled(runtime);
+      const stalled = !settles(parked) && nothingComing(parked);
       const cause = watch?.release(stalled);
       if (stalled) {
-        throw cause === undefined ? new DriveStalledError(parked) : cause.error;
+        throw cause === undefined
+          ? new DriveStalledError(parked, watch?.owed())
+          : cause.error;
       }
-      return terminal;
+      // An operation left owed later leaves nothing coming either, and no failure
+      // says so: check again each time.
+      const leftOwed = new Promise<never>((_resolve, reject) => {
+        const check = () => {
+          const at = runtime.getState();
+          if (!over && !settles(at) && nothingComing(at))
+            reject(new DriveStalledError(at, watch?.owed()));
+        };
+        const look = () => {
+          runtime.idle().then(check, reject);
+        };
+        watch?.onOwed(look);
+        // What was still live then may end without settling the run.
+        if (!over)
+          unlook = runtime.observe(() => {
+            if (watch?.owed() !== undefined) look();
+          });
+      });
+      return Promise.race([terminal, leftOwed]);
     });
     // `cancelFailed` rides the race for the mid-run abort: `started` cannot
     // carry the cancel's rejection, having usually resolved long before the
@@ -634,6 +694,7 @@ export async function driveToDone<
     throw error;
   } finally {
     detach?.();
+    unlook?.();
     // The abort listener outlives this call unless it is removed: a signal a
     // caller reuses across runs would otherwise accumulate one dispatch per run
     // it has already finished.

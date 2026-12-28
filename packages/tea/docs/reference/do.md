@@ -159,7 +159,8 @@ interface AgentHost<R, Frame, M extends Tagged = AgentMachineMsg, D = never> {
    * the booted handle; subsequent calls return the cached handle. The single
    * assembly every consumer used to hand-roll in `getRuntime()`.
    *
-   * Logged stores reissue their owed deliveries through the engine. With a
+   * On a logged store the engine settles what is owed as each cell declares:
+   * it sends it again, asks the receiver, or holds it. With a
    * snapshot, the call resolves once `agent_boot` is queued, not when the work it
    * re-fired is done. That work can wait on a tool whose result a driver has not
    * posted yet, and the driver reaches the run through this call, so waiting for

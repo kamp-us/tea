@@ -1,29 +1,52 @@
 # Import once with a saved answer
 
 On the Effect engine with a log store, save an import's result as the delivery's
-answer part 1, and read it before importing again. If the process then ends before
-the log confirms the work, the next wake skips the import.
-[`Cmd.answers`](../reference/effect.md#Cmd) reads and saves the parts:
+answer part 1, and declare that a restart never sends the import again. If the process
+then ends before the log confirms the work, the next wake does not import a second time.
+[`Cmd.answers`](../reference/effect.md#Cmd) reads and saves the parts, and
+[`recover`](./make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work) declares it:
 
 ```ts
-import_notes_once: (cmd: Command, ctx?: unknown) =>
+type Importer = (
+  cmd: Command,
+  ctx?: unknown,
+) => Effect.Effect<Msg | undefined, never, Notebook>;
+
+/** Import, and put the notes on the log as answer part 1. */
+const importOnce: Importer = (cmd, ctx) =>
   Effect.gen(function* () {
     const answers = yield* answersOf(ctx);
-    if ((yield* answers.kept(1)) !== undefined) return;
-    // A missing part is no permission to import. A live step has just issued
-    // this Cmd from State; on a wake, ask whether State still waits for it.
-    if (waking() && !(yield* awaited(log, cmd, ctx))) return;
+    // `hold` never calls this again. The check is for the day the notebook
+    // keeps each request, and you declare a `receipt` instead.
+    if ((yield* answers.kept(1)) !== undefined) return undefined;
     const result = yield* importNow(cmd);
     // A refusal is an ordinary answer: part 1 only ever holds the notes.
     if (result._tag !== "notes_imported") return result;
     yield* answers.save(result, 1);
-  }),
+    return undefined;
+  });
+
+/** As the older host did: import, and return an ordinary answer. */
+const importAnswered: Importer = (cmd) => importNow(cmd);
+
+/** The notebook keeps no request, so a second one makes the notes again. */
+const neverAgain = {
+  _tag: "hold",
+  key: (cmd: Command) => cmd.importId,
+  check: "look in the notebook for this import's notes, then settle it",
+} as const;
+
+const cells = {
+  import_notes: recover(importAnswered, neverAgain),
+  import_notes_once: recover(importOnce, neverAgain),
+};
 ```
 
-**The limit:** if the process ends after the notebook imports and before the log
-keeps part 1, the next wake imports again. Closing that gap needs the notebook to
-recognize a repeated request, for example by `importId`
-([Effects are at-least-once](../explanation/durability-model.md#effects-are-at-least-once)).
+**The limit:** if the process ends before the log keeps part 1, nobody can tell from the
+log whether the notebook made the notes. The import stays owed, `onError` hears of it on
+every open, and [a person settles it](#settle-an-import-nobody-answered). To have a wake
+settle it instead, the notebook has to keep each request with its sources and first
+result, and refuse the same request with other sources. Then declare a `receipt`.
 
 **Before you open a log an older host wrote,**
 [audit it](#audit-an-older-log-before-opening-it).
@@ -48,36 +71,46 @@ Without an installed copy, set `version` to the exact release you are reading ab
 must ship the program. The run uses a stub notebook and temporary journal files, prints what it measured and
 ends with `import-once: all checks passed`.
 
-## Ask State when part 1 is missing
+## Close what the log already answers
 
-A missing part 1 does not permit an import. A checkpoint can drop an answer whose
-delivery is still owed: one more message applied after it is enough when every step
-takes a checkpoint.
-
-- **On a live step,** `update` has just issued this Cmd from State, and nobody has
-  run it before. Import without reading history.
-- **On a wake,** import only if State still waits for this very delivery.
-
-`open` sets `waking`. It is true until `ready` resolves, which is after all the work
-the log owed has run:
+`hold` hands no owed import out again, so an import that only lost its confirmation stays
+owed too. `open` closes that one. Once `ready` resolves, and `idle` after it, every answer
+on the log is in State. For each delivery that the wake left owed, `open` asks whether
+State still waits for it:
 
 ```ts
-/** Open the log and settle what it still owes, then take new Msgs. */
+/** Open the log and close what it already answers, then take new Msgs. */
 const open = (
   log: Log,
   onError: (error: unknown) => void,
   on = machine,
-  cellsOf = cells,
+  interpret = cells,
 ) =>
   Effect.gen(function* () {
+    // What the wake found owed. None of it has been sent again.
+    const held: UnresolvedDeliveryNotice[] = [];
     let waking = true;
     const booting = yield* run(on, {
       store: log,
-      interpret: cellsOf(log, () => waking),
-      onError,
+      interpret,
+      onError: (error) => {
+        if (waking && error instanceof UnresolvedDeliveryNotice)
+          held.push(error);
+        else onError(error);
+      },
     });
     const runtime = yield* booting.ready;
     waking = false;
+    // Once every answer on the log is in State, State can say which of these
+    // only lost their confirmation. The others are for a person.
+    if (held.length > 0) yield* runtime.idle();
+    for (const notice of held)
+      if (yield* awaited(log, notice.key, notice.delivery)) onError(notice);
+      else
+        yield* Effect.tryPromise({
+          try: () => log.confirmEffect(notice.delivery),
+          catch: (cause) => ({ _tag: "Unconfirmed", cause }) as const,
+        });
     return runtime;
   });
 
@@ -94,28 +127,31 @@ const send = (runtime: Effect.Success<ReturnType<typeof open>>, msg: Msg) =>
   });
 ```
 
-`awaited` asks State. It reads the whole journal, so it runs only on a wake, for work
-the log still owes:
+`awaited` asks State. It reads the whole journal, so it runs only for what a wake left owed:
 
 ```ts
 /** Whether the import still waits for this very delivery. Reads the journal. */
-const awaited = (log: Log, { importId }: Command, ctx: unknown) =>
+const awaited = (log: Log, importId: string | undefined, delivery: number) =>
   Effect.tryPromise({
     try: async () => {
       const s = await logState(machine, log);
+      if (importId === undefined) return true;
       if (statusOf(s, importId) !== "pending") return false;
       // A refused request and its correction can both be owed. The newest counts.
       const owed = logLedger(await log.readLog()).surviving();
       const newest = owed.filter((o) => o.effect.importId === importId).at(-1);
-      return newest?.id === deliveryIdOf(ctx);
+      return newest?.id === delivery;
     },
     catch: unread,
   });
 ```
 
 Checking only that State has no notes yet is not enough. A request can be refused
-and corrected before the refusal is confirmed. The wake then hands out both
-deliveries, and State does not have the first one's notes when the second runs.
+and corrected before the refusal is confirmed. Both deliveries are then owed while
+State is pending, and only the newest one is still awaited.
+
+**A request that was logged and not yet applied is different.** It owed nothing when the
+process ended, so nobody sent its import. The wake applies it, and imports once.
 
 **A pending import is not an edit queue.** Until its answer arrives, a new request for
 the same `importId` is ignored, even with other `sources`, and it is not kept for later.
@@ -125,7 +161,20 @@ After recovery, read the import from State. A saved answer says the log holds th
 result, not that the machine applied it.
 
 An older log can still owe an `import_notes`, whose ordinary answer has no part number.
-Keep that Cmd's cell, and always ask `awaited` there.
+Keep that Cmd's cell, and declare the same `hold` there.
+
+## Settle an import nobody answered
+
+When State still waits, `onError` gets an `UnresolvedDeliveryNotice`. Its `key` is the
+`importId`, and its `nextCheck` says to look in the notebook. Make sure the old process has
+stopped and nothing it sent is still on its way. Then `send` what you found:
+
+- **The notebook has the notes:** `notes_imported`, with those notes.
+- **It never got the request, or refused it:** `import_rejected`, with a `source`. Request the
+  import again afterwards.
+- **You cannot tell:** leave it owed.
+
+State then waits for the delivery no longer, and the next `open` closes it.
 
 ## Refuse an import id State cannot hold
 
@@ -190,8 +239,8 @@ never taken for an import or for a note's text.
 
 - **Opening the log fails:** `open` fails with `StoreFailed` whose `operation` is
   `"load"`. Nothing was written.
-- **A read inside the cell fails:** the log is already open, so `open` fails with the
-  cell's own error, here `StateUnread`.
+- **A read in `awaited` fails:** the log is already open, so `open` fails with
+  `StateUnread`.
 
 Either way the notebook is not called and the import stays owed. Open the same
 journal again to recover.

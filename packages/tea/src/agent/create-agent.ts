@@ -88,6 +88,7 @@ import {
   settleErr,
   settleOk,
 } from "../internal/call-slice";
+import { type AsksFor, asksFor } from "../internal/engine/recovery";
 import {
   type deadline,
   deadlinesSub,
@@ -131,7 +132,13 @@ import {
   type AgentTimerMsg,
   agentEvents,
 } from "./machine";
-import { type AgentModel, brainHandler, compactHandler } from "./model";
+import {
+  type AgentModel,
+  brainHandler,
+  compactHandler,
+  type ModelRecovery,
+  modelCell,
+} from "./model";
 import { createMonitoredRun } from "./run";
 import {
   isAwaitingRetry,
@@ -141,6 +148,8 @@ import {
 } from "./status-table";
 import type {
   AnyToolDef,
+  DeclaredCells,
+  RecoverableToolName,
   ToolCmd,
   ToolMsg,
   ToolResult,
@@ -227,6 +236,8 @@ export interface AgentConfigCore<T extends AnyToolDef, D = never> {
    * `llm` failure, not a throw.
    */
   readonly model: AgentModel;
+  /** What a restart may do with a model call whose answer never came back. */
+  readonly modelRecovery?: ModelRecovery;
   /**
    * The system prompt, stored ON THE MODEL at `init` (`AgentState.instructions`)
    * rather than closed over — so a replay reproduces the exact prompt that ran,
@@ -394,7 +405,8 @@ export type AgentToMachine<T extends AnyToolDef, D = never> = (opts?: {
     AgentMachineMsg | ToolMsg<T>,
     AgentCmd<ToolCmd<T>>,
     ToolsCtx<T>
-  >;
+  > &
+    DeclaredCells<RecoverableToolName<T> | "tool_rejected">;
   readonly subscribe: Subscribe<
     AgentMachineMsg | ToolMsg<T>,
     deadline.Subs,
@@ -563,7 +575,10 @@ export function createAgent<T extends AnyToolDef, D = never>(
   // The one handler that invokes the model: the config's `model` around the
   // brain call's parse, returning the outcome the engine mints into
   // `resilient_run_ok` / `resilient_run_err` (ADR 0021).
-  const invokeBrain = brainHandler(config.model);
+  const invokeBrain = modelCell(
+    brainHandler(config.model),
+    config.modelRecovery,
+  );
 
   type State = AgentStateOf<R, D>;
 
@@ -1561,6 +1576,30 @@ export function createAgent<T extends AnyToolDef, D = never>(
     }
   }
 
+  /**
+   * Whether this Model still waits on an owed tool call, by its turn and its `callId`.
+   * The two model calls answer for themselves (`brainRun`). A Cmd that carries no id is addressed to no turn, and its
+   * answer would be dropped, so nothing here can say it is done or send it again. PURE.
+   */
+  function asksForCmd(
+    cmd: {
+      readonly _tag: string;
+      readonly id?: string;
+      readonly callId?: string;
+    },
+    s: State,
+  ): boolean {
+    if (!config.tools.defs.some((d) => d.cmdType === cmd._tag)) return true;
+    if (cmd.id === undefined)
+      throw new Error(
+        `"${cmd._tag}"${cmd.callId === undefined ? "" : ` for call "${cmd.callId}"`} names no turn, so no State can say whether it is still wanted. It was not sent`,
+      );
+    return (
+      awaitedId(s) === cmd.id &&
+      s.tools.running.some(({ callId }) => callId === cmd.callId)
+    );
+  }
+
   // === Subs ================================================================
 
   /**
@@ -1661,7 +1700,10 @@ export function createAgent<T extends AnyToolDef, D = never>(
     // it changes.
     const toolCellsInterpret =
       concurrency > 1 ? fanOutInterpret<T>(tools.interpret) : tools.interpret;
-    const summarize = compactHandler(config.model, opts?.clock ?? Date.now);
+    const summarize = modelCell(
+      compactHandler(config.model, opts?.clock ?? Date.now),
+      config.modelRecovery,
+    );
     const nonBrainInterpret = {
       ...toolCellsInterpret,
       [MsgType.CompactRun]: summarize,
@@ -1776,7 +1818,9 @@ export function createAgent<T extends AnyToolDef, D = never>(
     // cannot relate the two mapped types, so the checked table is handed over
     // unrelated here.
     return {
-      machine: defineMachine(machine),
+      machine: Object.defineProperty(defineMachine(machine), asksFor, {
+        value: asksForCmd satisfies AsksFor<State>,
+      }),
       interpret: interpret as never,
       subscribe: { deadline: subscribeDeadline },
       // One projector per machine: it keeps the set of outboxes it has already

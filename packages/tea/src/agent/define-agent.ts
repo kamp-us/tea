@@ -10,10 +10,21 @@
  */
 
 import type { Machine, Subscribe } from "../index";
+import { deadlines } from "../internal/call-slice";
+import {
+  alreadyHandedOut,
+  bootHasWork,
+  onlyGuards,
+} from "../internal/engine/loop";
+import {
+  carryRecovery,
+  type RecoveryDeclared,
+  type StoreLogged,
+} from "../internal/engine/recovery";
 import type { deadline } from "../internal/resilience/deadline";
 import { driveToDone, run } from "../promise";
 import { MsgType } from "../protocol";
-import { cmdEdgeOf, type Interpret } from "../pure/core";
+import { cmdEdgeOf, type Interpret, isOwed } from "../pure/core";
 import type { RetryPolicy } from "../retry-backoff";
 import {
   type BootingRuntime,
@@ -42,11 +53,13 @@ import {
   agentBootMsg,
   agentCancelMsg,
 } from "./machine";
-import type { PlainModel } from "./model";
-import type { EndedRun } from "./run";
+import type { ModelRecovery, PlainModel } from "./model";
+import { type EndedRun, watchedSince } from "./run";
 import { isMidRun, isSettled } from "./status-table";
 import {
   type AnyToolDef,
+  type DeclaredCells,
+  type RecoverableToolName,
   type ToolCmd,
   type ToolFailureOf,
   type ToolMsg,
@@ -177,6 +190,21 @@ export type DefinedAgentInterpret<T extends AnyToolDef> = Interpret<
   DefinedAgentCtx<T>
 >;
 
+/**
+ * The cells an agent built from `T` with the model policy `Recovery` declares: its
+ * tools with a `recovery`, the router's `tool_rejected`, and with a policy both
+ * model calls. A run on a store that keeps a log needs them all.
+ */
+export type DeclaredAgentCell<
+  T extends AnyToolDef,
+  Recovery extends ModelRecovery | undefined = undefined,
+> =
+  | RecoverableToolName<T>
+  | "tool_rejected"
+  | ([Recovery] extends [undefined]
+      ? never
+      : typeof MsgType.ResilientRun | typeof MsgType.CompactRun);
+
 /** The wired machine `defineAgent` builds per `input`. */
 export type DefinedAgentMachine<T extends AnyToolDef, D = never> = Machine<
   DefinedAgentState<T, D>,
@@ -197,9 +225,13 @@ export type DefinedAgentMachine<T extends AnyToolDef, D = never> = Machine<
  * `events` holds the state of one run, so build one `machine(input)` per run
  * and do not share it between two.
  */
-export type DefinedAgentWired<T extends AnyToolDef, D = never> = {
+export type DefinedAgentWired<
+  T extends AnyToolDef,
+  D = never,
+  Declared extends string = never,
+> = {
   readonly machine: DefinedAgentMachine<T, D>;
-  readonly interpret: DefinedAgentInterpret<T>;
+  readonly interpret: DefinedAgentInterpret<T> & DeclaredCells<Declared>;
   readonly subscribe: Subscribe<
     DefinedAgentMsg<T>,
     deadline.Subs,
@@ -242,6 +274,13 @@ export interface DefineAgentConfig<T extends AnyToolDef, D = never> {
    * turn is the run's `llm` failure, not a throw.
    */
   readonly model: PlainModel<AgentMessage, AgentTurn>;
+  /**
+   * What a restart may do with a model call whose answer never came back, for the
+   * turn's call and the compaction summary alike. Needed only to run on a store
+   * that keeps a log, which refuses to start without it. `{ _tag: "repeat" }` calls
+   * the model again, and can pay for the lost call twice.
+   */
+  readonly modelRecovery?: ModelRecovery;
   /** The `tool()`s the model may call. */
   readonly tools: readonly T[];
   /**
@@ -570,6 +609,32 @@ export type DefinedAgentRunOptions<T extends AnyToolDef, D = never> = CtxArg<
   };
 
 /**
+ * {@link DefinedAgentRunOptions}, asking of a store whose type says it keeps a log what
+ * `run` asks of its `interpret`: that every cell of the agent is `Declared`. A store
+ * typed plain `Store`, or tools whose names are only `string`, are checked at start.
+ */
+type LoggedRunOptions<
+  T extends AnyToolDef,
+  D,
+  Declared extends string,
+  Logged extends boolean,
+> = DefinedAgentRunOptions<T, D> & {
+  readonly store?: StoreLogged<Logged>;
+} & ([boolean] extends [Logged]
+    ? unknown
+    : [Logged] extends [true]
+      ? string extends DefinedAgentCmd<T>["_tag"]
+        ? unknown
+        : [Exclude<DefinedAgentCmd<T>["_tag"], Declared>] extends [never]
+          ? unknown
+          : {
+              readonly store: RecoveryDeclared<
+                Exclude<DefinedAgentCmd<T>["_tag"], Declared>
+              >;
+            }
+      : unknown);
+
+/**
  * One decorator per interpret cell you name: it receives the cell the agent
  * wired (`next`) and returns the cell that runs in its place. Every key is
  * optional and a cell nobody names is passed through by REFERENCE, so an
@@ -582,9 +647,10 @@ export type DefinedAgentRunOptions<T extends AnyToolDef, D = never> = CtxArg<
  * what `next` returned is what keeps the fold, and therefore a replay,
  * identical to the unwrapped run's.
  */
-export type InterpretOverlay<T extends AnyToolDef> = CellWrappers<
-  DefinedAgentInterpret<T>
->;
+export type InterpretOverlay<
+  T extends AnyToolDef,
+  Declared extends string = never,
+> = CellWrappers<DefinedAgentInterpret<T>, Declared>;
 
 /**
  * The decorator table over an interpret table `I`. Written over a bare type
@@ -592,20 +658,39 @@ export type InterpretOverlay<T extends AnyToolDef> = CellWrappers<
  * mapped type to `DefinedAgentInterpret<T>` inline leaves TypeScript indexing
  * an unreduced generic mapped type, which it refuses.
  */
-type CellWrappers<I> = {
-  readonly [K in keyof I]?: (next: I[K]) => I[K];
+type CellWrappers<I, Declared extends string> = {
+  readonly [K in keyof I]?: (
+    next: I[K] & (K extends Declared ? RecoveryDeclared<K> : unknown),
+  ) => I[K];
 };
+
+/** The declared cells left once the wrappers `W` are on: a wrapper's own cell counts. */
+type DeclaredAfter<Declared extends string, W> =
+  | Exclude<Declared, keyof W>
+  | {
+      [K in keyof W & string]: W[K] extends (next: never) => RecoveryDeclared
+        ? K
+        : never;
+    }[keyof W & string];
 
 /**
  * What `defineAgent(cfg).with(...)` takes — the one documented wrap point over
  * the machine the lid built.
  */
-export interface DefinedAgentOverlay<T extends AnyToolDef> {
-  readonly interpret: InterpretOverlay<T>;
+export interface DefinedAgentOverlay<
+  T extends AnyToolDef,
+  Declared extends string = never,
+> {
+  readonly interpret: InterpretOverlay<T, Declared>;
 }
 
 /** What `defineAgent` returns. */
-export interface DefinedAgent<T extends AnyToolDef, D = never> {
+export interface DefinedAgent<
+  T extends AnyToolDef,
+  D = never,
+  // The cells that say what a restart may do ({@link DeclaredAgentCell}).
+  Declared extends string = never,
+> {
   /**
    * Run `input` to its terminal Model. Resolves on `run.phase: "done"`; a
    * failed run rejects with `DriveFailedError` carrying the failed Model.
@@ -628,18 +713,21 @@ export interface DefinedAgent<T extends AnyToolDef, D = never> {
    * slice is narrowed to the ENDED phases, so `(await agent.run(i)).run.runId`
    * reads without a guard against an `idle` arm this promise cannot produce.
    */
-  readonly run: (
+  readonly run: <
+    // `true` when the store's own type says it keeps a log.
+    Logged extends boolean = boolean,
+  >(
     input: string,
     ...opts: [Record<never, never>] extends [DefinedAgentCtx<T>]
-      ? [opts?: DefinedAgentRunOptions<T, D>]
-      : [opts: DefinedAgentRunOptions<T, D>]
+      ? [opts?: LoggedRunOptions<T, D, Declared, Logged>]
+      : [opts: LoggedRunOptions<T, D, Declared, Logged>]
   ) => Promise<DefinedAgentResolvedState<T, D>>;
   /**
    * The machine `run` drives for `input` and the interpret table it runs under
    * — the way down to the raw kernel. Its compaction settle is stamped with
    * `Date.now` at the settle, not with the clock a raw `run` is given.
    */
-  readonly machine: (input: string) => DefinedAgentWired<T, D>;
+  readonly machine: (input: string) => DefinedAgentWired<T, D, Declared>;
   /**
    * Wrap ONE interpret cell of the machine this agent builds and get back a NEW
    * defined agent that runs the wrapped table. The agent it is called on is untouched, and so is every cell
@@ -663,11 +751,21 @@ export interface DefinedAgent<T extends AnyToolDef, D = never> {
    * different agent.
    *
    * `with` composes — `agent.with(a).with(b)` puts `b`'s wrapper OUTSIDE `a`'s,
-   * so `b` is entered first and `a`'s cell is what its `next` calls. Naming a
+   * so `b` is entered first and `a`'s cell is what its `next` calls.
+   *
+   * A wrapper is a new cell, so it does not say what a restart may do, whatever the
+   * cell it wraps says: only you know whether it adds an effect of its own. To run
+   * on a store that keeps a log, return `recover(cell, choice)`, or `next` itself.
+   *
+   * Naming a
    * cell the machine has none of throws at `machine(input)`, where the table it
    * is checked against exists.
    */
-  readonly with: (overlay: DefinedAgentOverlay<T>) => DefinedAgent<T, D>;
+  readonly with: <const W extends InterpretOverlay<T, Declared>>(overlay: {
+    readonly interpret: W & {
+      readonly [K in Exclude<keyof W, keyof DefinedAgentInterpret<T>>]: never;
+    };
+  }) => DefinedAgent<T, D, DeclaredAfter<Declared, W>>;
 }
 
 // ===========================================================================
@@ -689,16 +787,27 @@ export interface DefinedAgent<T extends AnyToolDef, D = never> {
  * wraps one interpret cell of the machine this built and hands back another
  * defined agent.
  */
-export function defineAgent<T extends AnyToolDef, D = never>(
-  config: DefineAgentConfig<T, D> & DomainRequired<D, ToolResult<T>>,
-): DefinedAgent<T, D> {
+export function defineAgent<
+  T extends AnyToolDef,
+  D = never,
+  const Recovery extends ModelRecovery | undefined = undefined,
+>(
+  config: DefineAgentConfig<T, D> &
+    DomainRequired<D, ToolResult<T>> & { readonly modelRecovery?: Recovery },
+): DefinedAgent<T, D, DeclaredAgentCell<T, Recovery>> {
   const router = toolRouter(config.tools);
   const { onToolError } = config;
   // No hook → the router is the plain one, so an omitted `onToolError` leaves
   // the interpret table the router always built.
   const tools =
     onToolError === undefined ? router : withToolErrorHook(router, onToolError);
-  return definedAgent(config, tools, []);
+  // `createAgent` puts the config's policy on both model cells, and the router each
+  // tool's own, so the cells declare what the type says they do.
+  return definedAgent(config, tools, []) as unknown as DefinedAgent<
+    T,
+    D,
+    DeclaredAgentCell<T, Recovery>
+  >;
 }
 
 /**
@@ -730,6 +839,9 @@ function definedAgent<T extends AnyToolDef, D = never>(
       instructions: config.instructions,
       payloadOf: promptOf,
       tools,
+      ...(config.modelRecovery === undefined
+        ? {}
+        : { modelRecovery: config.modelRecovery }),
       // The BRAIN-call ladder (#146). Forwarded only when set, so an omitted
       // lid option leaves `AgentConfigCore.retry` unset and the brain call
       // unbackedoff, byte for byte as before.
@@ -773,35 +885,57 @@ function definedAgent<T extends AnyToolDef, D = never>(
     // TS defers `run`'s conditional `InterpretArg` and cannot relate the two, so
     // the options are read at `run`'s own parameter type.
     const signal = opts.signal;
+    const logged = opts.store !== undefined && isLoggedStore(opts.store);
+    const { deadlineMs } = config;
+    const openedAt = clock();
+    const arm: typeof wired.subscribe.deadline =
+      logged && deadlineMs !== undefined
+        ? (sub, ...rest) =>
+            wired.subscribe.deadline(
+              { ...sub, deps: watchedSince(sub.deps, openedAt, deadlineMs) },
+              ...rest,
+            )
+        : wired.subscribe.deadline;
     const handle = run(wired.machine, {
       ...opts,
       cancellation:
-        signal === undefined ||
-        (opts.store !== undefined && isLoggedStore(opts.store))
+        signal === undefined || logged
           ? undefined
           : { signal, cancel: () => agentCancelMsg(clock()) },
       interpret: wired.interpret,
-      subscribe: wired.subscribe,
+      subscribe: { deadline: arm },
       terminal: isSettled,
       events: onEvent === undefined ? undefined : wired.events,
     } as unknown as RunOptionsOf<T, D>);
     if (onEvent !== undefined) forwardEvents(handle, onEvent);
     const begin = (booted: DefinedAgentState<T, D>) => {
       const at = clock();
-      return isMidRun(booted)
-        ? agentBootMsg(at)
-        : startMsg(opts.runId ?? crypto.randomUUID(), at);
+      if (isMidRun(booted))
+        // The log's boot already handed out, or holds, what this run waits on.
+        // `agent_boot` would issue it a second time, past what its cell declares.
+        return bootHasWork(handle)
+          ? (alreadyHandedOut as never)
+          : agentBootMsg(at);
+      return startMsg(opts.runId ?? crypto.randomUUID(), at);
+    };
+    // The run's own deadline can only fail it. A retry's timer calls the model.
+    const waits = {
+      [onlyGuards]: (s: DefinedAgentState<T, D>) =>
+        deadlines(s.resilience).length + deadlines(s.compaction).length === 0,
     };
     // Written as two calls rather than one with a conditional spread: the
     // cancellation option is a PAIR, and a conditional spread widens it back to
     // two independent optionals — the signal-with-no-cancel the union exists to
     // refuse.
     if (signal === undefined) {
-      return ended(driveToDone(handle, begin, isSettled, { failed: isFailed }));
+      return ended(
+        driveToDone(handle, begin, isSettled, { failed: isFailed, ...waits }),
+      );
     }
     return ended(
       driveToDone(handle, begin, isSettled, {
         failed: isFailed,
+        ...waits,
         signal,
         cancel: () => agentCancelMsg(clock()),
       }),
@@ -811,7 +945,10 @@ function definedAgent<T extends AnyToolDef, D = never>(
     machine,
     run: drive,
     with: (overlay) =>
-      definedAgent(config, tools, [...overlays, overlay.interpret]),
+      definedAgent(config, tools, [
+        ...overlays,
+        overlay.interpret as InterpretOverlay<T>,
+      ]) as never,
   };
 }
 
@@ -852,7 +989,7 @@ function overlaid<T extends AnyToolDef, D = never>(
       cells[type] = wrap(cell);
     }
   }
-  return { ...wired, interpret: cells as DefinedAgentInterpret<T> };
+  return { ...wired, interpret: cells as typeof wired.interpret };
 }
 
 // ===========================================================================
@@ -1169,8 +1306,9 @@ function withToolErrorHook<T extends AnyToolDef>(
   const handlers = router.interpret as unknown as Record<string, Handler>;
   const wrapped: Record<string, Handler> = {};
   for (const [type, handler] of Object.entries(handlers)) {
-    wrapped[type] = async (cmd, ctx) => {
+    const hooked: Handler = async (cmd, ctx) => {
       const returned = await handler(cmd, ctx);
+      if (isOwed(returned)) return returned;
       // The cell returns an outcome (ADR 0021); minting it here only READS
       // it. The engine mints the returned outcome itself, once, for the fold.
       const msg = cmdEdgeOf(ctx)(cmd, returned);
@@ -1187,6 +1325,8 @@ function withToolErrorHook<T extends AnyToolDef>(
       }
       return returned;
     };
+    // The hook only reads the failure, so what a restart may do is the tool's.
+    wrapped[type] = carryRecovery(hooked, handler);
   }
   return {
     ...router,

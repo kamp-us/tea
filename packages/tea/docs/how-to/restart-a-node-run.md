@@ -172,7 +172,10 @@ const count = (tally: Tally, key: string) =>
 /** What goes wrong with one request on its way to the receiver. */
 type Fault = "lost on the way" | "reply lost" | "process dies before the reply";
 
-/** Stands in for two services outside this process. Swap in your real clients. */
+/**
+ * Stands in for two services outside this process. Swap in your real clients, and
+ * have each check its reply: one that is no receipt is no reply, so give `null`.
+ */
 const receivers = {
   /** Writes, and gives the receipt, or `null` when no reply came back. */
   async send(key: string, fault?: Fault): Promise<string | null> {
@@ -181,7 +184,11 @@ const receivers = {
     if (fault === "process dies before the reply") process.exit(1);
     return fault === "reply lost" ? null : `receipt-${key}`;
   },
-  /** The notes service can be asked about a key. The phone network cannot. */
+  /**
+   * The notes service can be asked about a key. The phone network cannot. `null`
+   * says that no earlier request can land any more: this one is written before
+   * its process can end, or never. A real service has to promise that itself.
+   */
   async findNote(key: string): Promise<string | null> {
     return linesOf("receiver-writes").includes(key) ? `receipt-${key}` : null;
   },
@@ -190,21 +197,14 @@ const receivers = {
 
 ## 3. Read, then act
 
-`inspect` and `wake` read the same log through the same machine. `wake` takes the
-ids that were owed before it started from `logLedger`, so you keep no second list
-of pending work.
+`inspect` and `wake` read the same log through the same machine. The log already holds
+what is owed, so you keep no second list of pending work.
 
 ```ts
-import {
-  deliveryIdOf,
-  logLedger,
-  logState,
-  logUpdates,
-  owed,
-} from "@kampus/tea";
+import { logLedger, logState, logUpdates, Outcome, owed } from "@kampus/tea";
 import { fileJournal } from "@kampus/tea/node";
 import { eventSourcedStore } from "@kampus/tea/persistence";
-import { run } from "@kampus/tea/promise";
+import { recover, run, UnresolvedDeliveryNotice } from "@kampus/tea/promise";
 
 /** Open the one log. It takes no lock: run one process at a time. */
 function openLog() {
@@ -237,40 +237,45 @@ async function inspect(store: Store, title: string) {
   // State looks the same after a second write, so the receiver's own count decides.
   const twice = writes.filter((key, i) => writes.indexOf(key) !== i);
   if (twice.length > 0) throw new Error(`written twice: ${twice.join(", ")}`);
-  return { state, surviving };
+  return state;
 }
 
 /** Start the run's handler and listener. This is the call that acts. */
-function activate(
-  store: Store,
-  tried: ReadonlySet<number>,
-  faults: Readonly<Record<string, Fault>> = {},
-) {
+function activate(store: Store, faults: Readonly<Record<string, Fault>> = {}) {
   return run(desk, {
     store,
     interpret: {
-      deliver: async ({ key, to }, ctx) => {
-        count("handler-calls", key);
-        const id = deliveryIdOf(ctx);
-        // Owed before this process started: it may already be written.
-        if (id !== undefined && tried.has(id)) {
-          if (to === "phone") {
-            console.log(`  ${key}: cannot be looked up, so not sent again`);
-            return owed();
-          }
-          const receipt = await receivers.findNote(key);
-          if (receipt !== null) {
+      deliver: recover(
+        async ({ key }: ReturnType<typeof deliver>) => {
+          count("handler-calls", key);
+          const receipt = await receivers.send(key, faults[key]);
+          // No reply is not a failure. Leave it owed rather than guess.
+          return receipt === null ? owed() : Outcome.ok(receipt);
+        },
+        {
+          // Owed before this process started: it may already be written, so a
+          // wake asks first, and calls the handler only on `cannot_land`.
+          _tag: "query",
+          key: ({ key }) => key,
+          withinMs: 5_000,
+          ask: async ({ key, to }) => {
+            if (to === "phone")
+              return {
+                _tag: "unknown",
+                why: "cannot be looked up, so not sent again",
+              };
+            const receipt = await receivers.findNote(key);
+            if (receipt === null) {
+              console.log(`  ${key}: not there, so written now`);
+              return { _tag: "cannot_land" };
+            }
             console.log(
               `  ${key}: already written, so only its receipt is kept`,
             );
-            return ctx.ok(receipt);
-          }
-          console.log(`  ${key}: not there, so written now`);
-        }
-        const receipt = await receivers.send(key, faults[key]);
-        // No reply is not a failure. Leave it owed rather than guess.
-        return receipt === null ? owed() : ctx.ok(receipt);
-      },
+            return { _tag: "settled", answer: Outcome.ok(receipt) };
+          },
+        },
+      ),
     },
     subscribe: {
       bell: (sub, _ctx, dispatch) => {
@@ -279,6 +284,14 @@ function activate(
         dispatch({ _tag: "bell_rang" });
         return () => {};
       },
+    },
+    onError: (error) => {
+      if (error instanceof UnresolvedDeliveryNotice) {
+        console.log(`  ${error.key}: ${error.why}`);
+        return;
+      }
+      console.error(error);
+      process.exitCode = 1;
     },
   }).ready;
 }
@@ -289,7 +302,7 @@ const commands: Record<string, () => Promise<void>> = {
     const { store } = openLog();
     if ((await logState(desk, store)) !== null)
       throw new Error(`${dir} already holds a run: use inspect or wake`);
-    const rt = await activate(store, new Set(), {
+    const rt = await activate(store, {
       "note-2": "reply lost",
       "note-3": "lost on the way",
       "text-1": "process dies before the reply",
@@ -324,10 +337,10 @@ const commands: Record<string, () => Promise<void>> = {
   /** Process 3: the first one that acts. */
   async wake() {
     const { journal, store } = openLog();
-    const { state, surviving } = await inspect(store, "before the wake");
+    const state = await inspect(store, "before the wake");
     if (state === null) throw new Error(`${dir} holds no run: use start`);
     console.log("wake:");
-    const rt = await activate(store, new Set(surviving.map((d) => d.id)));
+    const rt = await activate(store);
     await rt.idle(); // let the answers reach the log
     await rt.stop();
     await inspect(store, "after the wake");
@@ -346,19 +359,34 @@ although its receipt is already logged. `loggedCmd.restore` in step 1 catches
 that: `run` applies every logged answer first, then asks `restore` about each owed
 request, and `null` confirms it without calling the handler.
 
-With no receipt, the handler cannot tell "never sent" from "sent, and the reply was
-lost". It decides by what the receiver can tell it:
+With no receipt, the log cannot tell "never sent" from "sent, and the reply was
+lost". So the cell declares a
+[`query`](./make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work): a wake
+calls `ask`, not the handler, and goes by what the receiver can tell it:
 
 | What the log holds | What the receiver says | What the wake does |
 | --- | --- | --- |
 | Confirmed | Not asked | Nothing |
 | Owed, receipt logged | Not asked | Confirms it, calls no handler |
 | Owed, no receipt | It has the key | Keeps that receipt, writes nothing |
-| Owed, no receipt | It does not have the key | Writes it |
+| Owed, no receipt | It does not have the key, and no earlier request can still land | Calls the handler, which writes it |
 | Owed, no receipt | It cannot be asked | Leaves it owed, writes nothing |
 
-The lookup only helps if the first request is no longer on its way. If yours can
-still arrive late, use a receiver that refuses a repeated key itself.
+**"Not found" is not enough on its own.** Here a request is written before its process can
+end, or never, so a missing key can no longer land. If yours can still arrive late, answer
+`unknown`, or use a receiver that keeps each key with its first reply and
+declare a `receipt`.
+
+**Check your receiver's replies.** This stub gives a receipt or `null`, and nothing else. In
+a real client, treat a reply you cannot read as no reply: give `null` from `send`, and answer
+`unknown` from `ask`. The request then stays owed under its `key`. If the handler returned it
+instead, `deliver_err` would settle the request with no receipt, although the write
+may have landed.
+
+**A request that was logged and not yet applied is not owed.** The process can die after
+`customer_asked` reaches the log and before the step that issues its `deliver`. `inspect`
+does not list it, and nobody has sent it. The wake applies it and calls the handler once, as
+a first send, without asking the receiver. So even a text is sent then.
 
 ## 4. Run it in three processes
 
@@ -423,14 +451,13 @@ wake:
 after the wake:
   state     {"open":true,"rings":2,"receipts":{"note-1":"receipt-note-1","note-2":"receipt-note-2","note-3":"receipt-note-3","text-1":null}}
   owed      text-1
-  so far    4 commands, 7 handler calls, 2 listener starts, 4 receiver writes
+  so far    4 commands, 5 handler calls, 2 listener starts, 4 receiver writes
 ```
 
 - The bell's listener starts promptly, before any owed work is handed out. Its
-  first Msg is folded after the handlers already handed out, so it is in State
-  while `text-1` is still owed.
-- Three handler calls made one receiver write, for `note-3`.
-- `text-1` stays owed. Every later wake calls its handler again and sends nothing.
+  first Msg is folded while `text-1` is still owed.
+- One handler call made one receiver write, for `note-3`. The other two were only asked about.
+- `text-1` stays owed, and `onError` hears why. Every later wake asks again and sends nothing.
   Once a person has checked the phone, record the answer as
   [Hand long work to an external owner](./make-durable.md#6-hand-long-work-to-an-external-owner)
   shows, with `{ answerTo: id }`.
@@ -459,7 +486,7 @@ passing it straight to `run` is refused:
 ```
 
 ```text
-restart.ts(171,5): error TS2322: Type 'Journal' is not assignable to type 'Store<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | UnfencedStore<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | undefined'.
+restart.ts(168,5): error TS2322: Type 'Journal' is not assignable to type 'Store<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | UnfencedStore<{ open: boolean; rings: number; receipts: Record<string, string | null>; }> | undefined'.
 ```
 
 Wrap it as `openLog` does: `eventSourcedStore(journal, { state, message, command })`.

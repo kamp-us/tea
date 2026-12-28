@@ -4,7 +4,7 @@ import {
   type Driver,
   machine,
 } from "../internal/persistence/durable-host.fixture";
-import { run } from "./index";
+import { recover, run } from "./index";
 
 async function settle<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
   const exit = await Effect.runPromiseExit(effect);
@@ -18,7 +18,11 @@ const effectDriver: Driver = async (store, upload) => {
       store,
       onError: () => {},
       interpret: {
-        upload: (cmd) => Effect.promise(() => upload(cmd)),
+        upload: recover((cmd) => Effect.promise(() => upload(cmd)), {
+          // The harness's receiver takes the file name together with the upload, once.
+          _tag: "receipt",
+          key: ({ file }) => file,
+        }),
       },
     }).pipe(Scope.provide(scope)),
   );

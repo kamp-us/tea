@@ -44,6 +44,7 @@ import type {
   Sub,
 } from "../index";
 import { defaultOnError, sinkOrDefault } from "../internal/engine/loop";
+import type { LoggedCells, StoreLogged } from "../internal/engine/recovery";
 import { subGate } from "../internal/engine/sub-gate";
 import { MountedRun } from "./mounted-run";
 import { type SendTarget, senderOf } from "./send";
@@ -137,12 +138,18 @@ export function useMachine<
   U extends Sub,
   Ctx,
   F extends HandlerFamily = PromiseHandlers,
+  // `true` when the store's own type says it keeps a log.
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
   // Everything but the family is checked against the machine, not inferred from
   // it. The family is read off the `run` that is handed in, which is the one
   // member inference may look at.
-  opts: NoInfer<UseMachineOpts<S, M, C, U, Ctx, F>> & FamilyOfRun<F>,
+  opts: NoInfer<UseMachineOpts<S, M, C, U, Ctx, F>> &
+    FamilyOfRun<F> & { readonly store?: StoreLogged<Logged> } & LoggedCells<
+      Logged,
+      NoInfer<C>
+    >,
 ): [S, (msg: M) => void] {
   // Deps are literal: machine, engine, ctx and store identity. NOT `[opts]`
   // (would rebuild every render — callers pass fresh objects). We pass
@@ -238,14 +245,21 @@ type LatestHandlers = {
 /**
  * A handler table whose every cell is looked up on `current()` at the moment it
  * is read, so `run` — which reads a cell per Cmd / per Sub start — always sees
- * the latest render's handler without the runtime being rebuilt.
+ * the latest render's handler without the runtime being rebuilt. It lists the
+ * latest render's keys too, so `run` can ask about each cell before it starts.
  */
 function latestTable(current: () => object | undefined): object {
+  const cell = (type: PropertyKey): unknown =>
+    (current() as Record<PropertyKey, unknown> | undefined)?.[type];
   return new Proxy(
     {},
     {
-      get: (_target, type) =>
-        (current() as Record<PropertyKey, unknown> | undefined)?.[type],
+      get: (_target, type) => cell(type),
+      ownKeys: () => Reflect.ownKeys(current() ?? {}),
+      getOwnPropertyDescriptor: (_target, type) =>
+        Object.hasOwn(current() ?? {}, type)
+          ? { configurable: true, enumerable: true, value: cell(type) }
+          : undefined,
     },
   );
 }

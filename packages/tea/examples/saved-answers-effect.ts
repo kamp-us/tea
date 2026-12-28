@@ -5,7 +5,13 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { defineMachine, type LoggedStore, logState } from "@kampus/tea";
-import { Cmd, run, StoreFailed } from "@kampus/tea/effect";
+import {
+  Cmd,
+  recover,
+  run,
+  StoreFailed,
+  UnresolvedDeliveryNotice,
+} from "@kampus/tea/effect";
 import { memoryJournal } from "@kampus/tea/mem";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
 import { Effect } from "effect";
@@ -174,7 +180,11 @@ export const host = defineMachine({
   },
 });
 
-/** The services outside. `key` names one operation, for a receiver to record. */
+/**
+ * The services outside. `key` names one operation. Each service writes the key,
+ * what was asked and its first reply together, a failure too. It gives that reply
+ * again for the same question, and refuses the key for any other.
+ */
 export type Outside = {
   readonly [T in Tool]: (
     input: Tools[T]["input"],
@@ -253,79 +263,87 @@ const modelOf = (store: LoggedStore<Model, Msg, RunProgram>, wanted: Request) =>
 // #endregion identity
 
 // #region cell
+const finished = (exit: Exit): Msg => ({ _tag: "finished", exit });
+
 /** The host's one handler: run `program`, saving each answer as it comes. */
-export const programCell =
-  <In, Out, Err>(
-    program: Program<In, Out, Err>,
-    store: LoggedStore<Model, Msg, RunProgram>,
-    outside: Outside,
-    request: Request,
-  ) =>
-  (cmd: RunProgram, ctx: unknown) =>
-    Effect.gen(function* () {
-      const answers = Cmd.answers<Msg>(ctx);
-      if (answers === undefined)
-        return yield* refuse("run_program needs a logged run");
+export const programCell = <In, Out, Err>(
+  program: Program<In, Out, Err>,
+  store: LoggedStore<Model, Msg, RunProgram>,
+  outside: Outside,
+  request: Request,
+) =>
+  recover(
+    (cmd: RunProgram, ctx: unknown) =>
+      Effect.gen(function* () {
+        const answers = Cmd.answers<Msg>(ctx);
+        if (answers === undefined)
+          return yield* refuse("run_program needs a logged run");
 
-      // Every answer an earlier attempt saved is applied before a delivery is
-      // handed out again, so this Model has them all.
-      const model = yield* modelOf(store, request).pipe(Effect.orDie);
-      // `finished` is applied and only its confirmation was lost.
-      if (model?._tag !== "working" || model.run !== cmd.run) return;
-      if (model.answers.some(({ part }, i) => part !== i + 1))
-        return yield* refuse("the Model has a missing or repeated part");
+        // Every answer an earlier attempt saved is applied before a delivery is
+        // handed out again, so this Model has them all.
+        const model = yield* modelOf(store, request).pipe(Effect.orDie);
+        // `finished` is applied and only its confirmation was lost. The same end
+        // again is what confirms it.
+        if (model?._tag === "done" && model.run === cmd.run)
+          return finished(model.exit);
+        if (model?._tag !== "working" || model.run !== cmd.run) return;
+        if (model.answers.some(({ part }, i) => part !== i + 1))
+          return yield* refuse("the Model has a missing or repeated part");
 
-      let parts = 0;
-      const call: Call = (tool, raw) =>
-        Effect.gen(function* () {
-          const part = ++parts;
-          const contract = contracts[tool];
-          const input = canonical(contract.input, raw);
-          // `kept` can lose an answer a checkpoint has covered, so its
-          // `undefined` is no proof the work is undone. Ask the Model too.
-          const kept = yield* answers.kept(part);
-          const saved =
-            kept?._tag === "answered" ? kept : model.answers[part - 1];
-          if (saved !== undefined) {
-            if (saved.tool !== tool || !isDeepStrictEqual(saved.input, input))
-              return yield* refuse(
-                `part ${part} was ${saved.tool} ${JSON.stringify(saved.input)}, not ${tool} ${JSON.stringify(input)}`,
-              );
-            return yield* replyOf(tool, saved.exit);
-          }
-          const act = outside[tool](
-            contract.input.parse(input),
-            keyOf(request.runId, cmd.run, part),
+        let parts = 0;
+        const call: Call = (tool, raw) =>
+          Effect.gen(function* () {
+            const part = ++parts;
+            const contract = contracts[tool];
+            const input = canonical(contract.input, raw);
+            // `kept` finds only what was saved for this delivery, so its
+            // `undefined` is no proof the work is undone. Ask the Model too.
+            const kept = yield* answers.kept(part);
+            const saved =
+              kept?._tag === "answered" ? kept : model.answers[part - 1];
+            if (saved !== undefined) {
+              if (saved.tool !== tool || !isDeepStrictEqual(saved.input, input))
+                return yield* refuse(
+                  `part ${part} was ${saved.tool} ${JSON.stringify(saved.input)}, not ${tool} ${JSON.stringify(input)}`,
+                );
+              return yield* replyOf(tool, saved.exit);
+            }
+            const act = outside[tool](
+              contract.input.parse(input),
+              keyOf(request.runId, cmd.run, part),
+            );
+            const save = (exit: Exit) =>
+              answers.save({ _tag: "answered", part, tool, input, exit }, part);
+            // Parsed before the save, both ways: a reply its schema rejects would
+            // leave a log no one can read.
+            return yield* act.pipe(
+              Effect.map((value) => contract.ok.parse(value)),
+              Effect.mapError((error) => contract.err.parse(error)),
+              Effect.tap((value) => save({ _tag: "ok", value })),
+              Effect.tapError((error) => save({ _tag: "err", error })),
+            );
+          });
+
+        const end = yield* program
+          .steps(program.input.parse(request.input), call)
+          .pipe(
+            Effect.match({
+              onSuccess: (value) =>
+                finished({ _tag: "ok", value: program.ok.parse(value) }),
+              onFailure: (error) =>
+                finished({ _tag: "err", error: program.err.parse(error) }),
+            }),
           );
-          const save = (exit: Exit) =>
-            answers.save({ _tag: "answered", part, tool, input, exit }, part);
-          // Parsed before the save, both ways: a reply its schema rejects would
-          // leave a log no one can read.
-          return yield* act.pipe(
-            Effect.map((value) => contract.ok.parse(value)),
-            Effect.mapError((error) => contract.err.parse(error)),
-            Effect.tap((value) => save({ _tag: "ok", value })),
-            Effect.tapError((error) => save({ _tag: "err", error })),
+        if (parts < model.answers.length)
+          return yield* refuse(
+            `the program ended after ${parts} of ${model.answers.length} saved parts`,
           );
-        });
-
-      const finished = (exit: Exit): Msg => ({ _tag: "finished", exit });
-      const end = yield* program
-        .steps(program.input.parse(request.input), call)
-        .pipe(
-          Effect.match({
-            onSuccess: (value) =>
-              finished({ _tag: "ok", value: program.ok.parse(value) }),
-            onFailure: (error) =>
-              finished({ _tag: "err", error: program.err.parse(error) }),
-          }),
-        );
-      if (parts < model.answers.length)
-        return yield* refuse(
-          `the program ended after ${parts} of ${model.answers.length} saved parts`,
-        );
-      return end;
-    });
+        return end;
+      }),
+    // Every call goes out under `keyOf`, which starts with this key, and a
+    // restart sends it again only to a service that keeps what `Outside` says.
+    { _tag: "receipt", key: (cmd) => `${request.runId}/${cmd.run}` },
+  );
 // #endregion cell
 
 /** Open a log for `request`, and carry on with a delivery it still owes. */
@@ -338,9 +356,13 @@ export const openLog = <In, Out, Err>(
   Effect.gen(function* () {
     // Before `run`, which carries on with owed work as soon as it opens.
     yield* modelOf(store, request);
+    let owed: UnresolvedDeliveryNotice | undefined;
     const handle = yield* run(host, {
       store,
-      onError: () => {}, // `ready` and `dispatch` fail with it as well
+      // `ready` and `dispatch` fail with anything else as well.
+      onError: (error) => {
+        if (error instanceof UnresolvedDeliveryNotice) owed = error;
+      },
       interpret: {
         run_program: programCell(program, store, outside, request),
       },
@@ -352,7 +374,9 @@ export const openLog = <In, Out, Err>(
       yield* live.idle();
       const model = live.getState();
       if (model._tag !== "done")
-        return yield* refuse("the program did not end");
+        return yield* owed === undefined
+          ? refuse("the program did not end")
+          : Effect.die(owed.cause ?? owed); // Why the wake left it owed.
       return model.exit._tag === "ok"
         ? program.ok.parse(model.exit.value)
         : yield* Effect.fail(program.err.parse(model.exit.error));

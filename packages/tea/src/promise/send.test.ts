@@ -28,7 +28,7 @@ import {
 import { memoryJournal, memoryStore } from "../mem";
 import { eventSourcedStore } from "../persistence";
 import { RuntimeDiscardedError } from "../runtime-types";
-import { type Run, run, type TellAnswer } from "./index";
+import { type Run, recover, run, type TellAnswer } from "./index";
 
 const ROUNDS = 100;
 const LIMIT_MS = 10_000;
@@ -267,7 +267,8 @@ describe("send on the Promise engine", { timeout: 2 * LIMIT_MS }, () => {
     const heard: { error: unknown; phase: RuntimeErrorPhase }[] = [];
     const runtime = await run(line, {
       ...(logged ? { store } : {}),
-      interpret: { wait: async () => {} },
+      // It does nothing, so a wake may call it again.
+      interpret: { wait: recover(async () => {}, { _tag: "repeat" }) },
       onError: (error, { phase }) => void heard.push({ error, phase }),
     }).ready;
     const applied: string[] = [];

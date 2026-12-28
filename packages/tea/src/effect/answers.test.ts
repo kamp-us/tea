@@ -14,7 +14,7 @@ import { memoryJournal, memoryStore } from "../mem";
 import { eventSourcedStore, type Journal } from "../persistence";
 import { deliveryId } from "../pure/core";
 import { withAnswers } from "./answers";
-import { Cmd, run } from "./index";
+import { Cmd, recover, run } from "./index";
 
 type Model =
   | { readonly _tag: "idle" }
@@ -74,7 +74,8 @@ async function boot(journal: Journal, work: Cell) {
     run(machine, {
       store: eventSourcedStore(journal, schemas),
       onError: () => {},
-      interpret: { work },
+      // The cell reads its kept answers back before it does any outside work again.
+      interpret: { work: recover(work, { _tag: "repeat" }) },
     }).pipe(Scope.provide(scope)),
   );
   const live = await settle(booting.ready);

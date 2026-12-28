@@ -21,9 +21,16 @@ import {
   type Transitions,
 } from "../index";
 import { eventSourcedStore } from "../persistence/index";
-import { run } from "../promise/index";
+import { recover, run } from "../promise/index";
 import golden from "./fixtures/recording-bytes.main.json";
 import { convertDoLog, doJournal } from "./index";
+
+// Neither cell sends anything: the tests read which Cmds a boot hands out.
+const REPEAT = { _tag: "repeat" } as const;
+const SILENT = {
+  notify: recover(async () => {}, REPEAT),
+  hello: recover(async () => {}, REPEAT),
+};
 
 // The machine the fixture was written with (`fixtures/recording-bytes-scenario.ts`).
 const model = z.object({
@@ -247,7 +254,10 @@ async function bootNew(
     onError: (error) => {
       throw error;
     },
-    interpret: { notify: handled, hello: handled },
+    interpret: {
+      notify: recover(handled, REPEAT),
+      hello: recover(handled, REPEAT),
+    },
   }).ready;
   const state = rt.getState();
   await rt.stop();
@@ -392,7 +402,7 @@ describe("convertDoLog — a recording across a restart", () => {
       onError: (error) => {
         throw error;
       },
-      interpret: { notify: async () => {}, hello: async () => {} },
+      interpret: SILENT,
     }).ready;
     expect(rt.getState()).toEqual(foldMsgs(counter, fresh, msgs));
     expect(rt.getState()).not.toEqual(foldMsgs(changed, fresh, msgs));
@@ -428,7 +438,7 @@ describe("convertDoLog — a recording across a restart", () => {
       onError: (error) => {
         throw error;
       },
-      interpret: { notify: async () => {}, hello: async () => {} },
+      interpret: SILENT,
     }).ready;
     expect(rt.getState()).toEqual(foldMsgs(counter, fresh, msgs));
     await rt.dispatch({ _tag: "reset" });
@@ -799,7 +809,7 @@ describe("convertDoLog — a long recording whose every step differs under today
       onError: (error) => {
         throw error;
       },
-      interpret: { notify: async () => {}, hello: async () => {} },
+      interpret: SILENT,
     }).ready;
     await rt.dispatch({ _tag: "inc", by: 5 });
     expect(rt.getState().count).toBe(recorded.count + 6);
@@ -946,7 +956,7 @@ describe("convertDoLog — source and destination boundaries", () => {
       onError: (error) => {
         throw error;
       },
-      interpret: { hello: async () => {}, notify: async () => {} },
+      interpret: SILENT,
     }).ready;
     if (dispatched) await runtime.dispatch({ _tag: "inc", by: 1 });
     await runtime.stop();

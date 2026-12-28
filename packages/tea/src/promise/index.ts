@@ -9,4 +9,5 @@
  * imports no engine. `src/entry-points.import-graph.test.ts` holds that line.
  */
 
+export * from "./recover";
 export * from "./run";

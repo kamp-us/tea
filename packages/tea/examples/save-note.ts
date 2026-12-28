@@ -1,6 +1,6 @@
 import { Cmd, defineMachine, type OnError, Outcome } from "@kampus/tea";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
-import { run } from "@kampus/tea/promise";
+import { recover, run } from "@kampus/tea/promise";
 import { z } from "zod";
 
 // One entry per request, kept after its answer: this is what a wake reads to
@@ -122,7 +122,8 @@ export const saveOutcome = (reply: SaveReply) =>
     : Outcome.ok({ note: reply });
 
 /**
- * `saveOnce` answers a repeated `requestId` with the note it already made.
+ * Your notes service. It writes the `requestId`, the text and its first reply
+ * together, gives that reply again for the same text, and throws on another text.
  * If it throws, `onError` hears of it and the save stays owed for the next wake.
  */
 export const openNotebook = (
@@ -135,6 +136,10 @@ export const openNotebook = (
     store: notebookStore(journal),
     onError,
     interpret: {
-      save: async (cmd) => saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
+      save: recover(
+        async (cmd: SaveCmd) =>
+          saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
+        { _tag: "receipt", key: (cmd) => cmd.requestId },
+      ),
     },
   }).ready;

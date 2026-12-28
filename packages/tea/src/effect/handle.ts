@@ -19,6 +19,8 @@ import {
   type Postable,
   post,
   type TellAnswer,
+  type WokeOwingProbe,
+  wokeOwing,
 } from "../internal/engine/loop";
 import { tellRun } from "../internal/engine/tell";
 import type { Cmd, Port } from "../pure/core";
@@ -237,6 +239,7 @@ export function effectHandle<
   loop: Runtime<S, M, E> &
     LiveWorkProbe &
     Postable<S, M> &
+    WokeOwingProbe &
     InstalledStateRead<S>,
 ): EffectBootingRun<S, M, E, Err> &
   LiveWorkProbe &
@@ -244,8 +247,10 @@ export function effectHandle<
   InstalledStateRead<S> {
   const booting: Omit<EffectRun<S, M, E, Err>, "send"> &
     LiveWorkProbe &
+    WokeOwingProbe &
     InstalledStateRead<S> = {
     [liveWork]: loop[liveWork],
+    [wokeOwing]: loop[wokeOwing],
     [post]: loop[post],
     [installedState]: loop[installedState],
     dispatch: (msg, opts) => settled(() => loop.dispatch(msg, opts)),

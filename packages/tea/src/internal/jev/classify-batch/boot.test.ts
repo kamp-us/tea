@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { defineMachine } from "../../../index";
 import { memoryJournal, memoryStore } from "../../../mem";
 import { eventSourcedStore } from "../../../persistence/index";
-import { run, type TellAnswer } from "../../../promise";
+import { recover, run, type TellAnswer } from "../../../promise";
 import type { JevHttpReply } from "../ask";
 import {
   type ClassifyBatchCmd,
@@ -271,14 +271,20 @@ describe("a plain Store host that boots the classifier", () => {
       run(machine, {
         store: eventSourcedStore(journal, options),
         interpret: {
-          resilient_run: async (cmd: ClassifyBatchCmd<Line>) => {
-            asked.push(cmd.key);
-            if (stall) await new Promise(() => {});
-            return classify.decode(
-              cmd.input,
-              okFor(Object.keys(cmd.input.questions)),
-            );
-          },
+          resilient_run: recover(
+            async (cmd: ClassifyBatchCmd<Line>) => {
+              asked.push(cmd.key);
+              if (stall) await new Promise(() => {});
+              return classify.decode(
+                cmd.input,
+                okFor(Object.keys(cmd.input.questions)),
+              );
+            },
+            {
+              // Asking Jev again changes nothing outside; it costs a second call.
+              _tag: "repeat",
+            },
+          ),
         },
         subscribe: classify.subscribers(),
         onError: () => {},

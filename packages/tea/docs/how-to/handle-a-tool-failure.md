@@ -46,7 +46,8 @@ const lookup = tool(
 ```
 
 The handler takes three arguments and no others: the parsed `args`, the `ctx`
-you handed `run`, and the settle pair. `ok(value)` is parsed against
+you handed `run`, and `{ ok, fail, call }`. `call` is the call itself, for a key a
+receiver can look it up by. `ok(value)` is parsed against
 `ok`; `fail(error)` takes the tagged value itself — `_tag` must be one of the
 literals in `err`, and every other field on the object rides along as **detail**.
 Here that detail is `key`, so the model is told which key was missing rather than

@@ -35,8 +35,8 @@ import {
   type FencedJournal,
   type LogGuard,
 } from "../persistence";
-import { run as runPromise } from "../promise";
-import { run as runEffect } from "./index";
+import { recover as recoverPromise, run as runPromise } from "../promise";
+import { recover, run as runEffect } from "./index";
 
 const anything = <T>(): Schema<T> => ({
   safeParse: (raw: unknown) => ({ success: true, data: raw as T }),
@@ -51,11 +51,15 @@ type Call = {
 };
 type Msg = { readonly _tag: string };
 
+/** The fakes only answer: asking the model or reading a document again does no harm. */
+const REPEAT = { _tag: "repeat" } as const;
+
 const wiredFor = (lost: Lost) =>
   defineAgent({
     model: async (): Promise<AgentTurn> => {
       throw new Error("the handlers below answer");
     },
+    modelRecovery: REPEAT,
     tools: [
       tool(
         "read",
@@ -64,6 +68,7 @@ const wiredFor = (lost: Lost) =>
           input: z.object({ n: z.number() }),
           ok: z.string(),
           err: [],
+          recovery: REPEAT,
         },
         async (_args, _ctx, { ok }) => ok("unused"),
       ),
@@ -222,10 +227,15 @@ async function boot(
         ...common,
         interpret: {
           ...wired.interpret,
-          resilient_run: async (cmd: Call, { ok }: { ok(v: unknown): Msg }) =>
-            ok(turn(cmd)),
-          compact_run: async (cmd: Call) => summary(cmd),
-          read: async (cmd: Call) => read(cmd),
+          resilient_run: recoverPromise(
+            async (cmd: Call, { ok }: { ok(v: unknown): Msg }) => ok(turn(cmd)),
+            REPEAT,
+          ),
+          compact_run: recoverPromise(
+            async (cmd: Call) => summary(cmd),
+            REPEAT,
+          ),
+          read: recoverPromise(async (cmd: Call) => read(cmd), REPEAT),
         },
       } as never,
     ).ready;
@@ -243,10 +253,19 @@ async function boot(
       {
         ...common,
         interpret: {
-          resilient_run: (cmd: Call) => Effect.sync(() => turn(cmd)),
-          compact_run: (cmd: Call) => Effect.sync(() => summary(cmd)),
-          read: (cmd: Call) => Effect.sync(() => read(cmd)),
-          tool_rejected: () => Effect.die("no refusal is owed"),
+          resilient_run: recover(
+            (cmd: Call) => Effect.sync(() => turn(cmd)),
+            REPEAT,
+          ),
+          compact_run: recover(
+            (cmd: Call) => Effect.sync(() => summary(cmd)),
+            REPEAT,
+          ),
+          read: recover((cmd: Call) => Effect.sync(() => read(cmd)), REPEAT),
+          tool_rejected: recover(
+            () => Effect.die("no refusal is owed"),
+            REPEAT,
+          ),
         },
         subscribe: wired.subscribe,
       } as never,

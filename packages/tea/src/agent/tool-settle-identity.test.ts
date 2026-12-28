@@ -8,7 +8,7 @@ import {
 } from "../index";
 import { memoryJournal } from "../mem";
 import { eventSourcedStore } from "../persistence";
-import { run as runMachine } from "../promise";
+import { recover, run as runMachine } from "../promise";
 import { createAgent } from "./create-agent";
 import {
   answer,
@@ -155,7 +155,12 @@ it("refuses to replay a pre-upgrade three-tool turn and names its first unaddres
       runMachine(machine, {
         store: open(),
         ctx: {},
-        interpret,
+        interpret: {
+          ...interpret,
+          // The model answers a constant.
+          resilient_run: recover(interpret.resilient_run, { _tag: "repeat" }),
+          compact_run: recover(interpret.compact_run, { _tag: "repeat" }),
+        },
         subscribe,
         onError: () => {},
       }).ready,
@@ -425,13 +430,16 @@ it.each([
       ...tools,
       interpret: {
         ...tools.interpret,
-        search: async (cmd, ctx, dispatch) => {
-          if (cmd.callId === "call_0" && cmd.args.q !== `${runCount - 1}:0`)
-            await slow;
-          const outcome = await tools.interpret.search(cmd, ctx, dispatch);
-          finished.push(cmd.args.q);
-          return outcome;
-        },
+        search: recover(
+          async (cmd, ctx, dispatch) => {
+            if (cmd.callId === "call_0" && cmd.args.q !== `${runCount - 1}:0`)
+              await slow;
+            const outcome = await tools.interpret.search(cmd, ctx, dispatch);
+            finished.push(cmd.args.q);
+            return outcome;
+          },
+          { _tag: "repeat" },
+        ),
       },
     },
     toolConcurrency: 3,

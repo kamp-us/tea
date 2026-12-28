@@ -47,6 +47,7 @@ import { run as runPromise } from "../promise";
 import { RuntimeDiscardedError } from "../runtime-types";
 import {
   type EffectRun,
+  recover,
   run,
   runIn,
   spawn,
@@ -413,7 +414,8 @@ describe("send on the Effect engine", { timeout: 20_000 }, () => {
       Effect.gen(function* () {
         const runtime = yield* (yield* run(line, {
           ...(logged ? { store } : {}),
-          interpret: { wait: () => Effect.void },
+          // It does nothing, so a wake may call it again.
+          interpret: { wait: recover(() => Effect.void, { _tag: "repeat" }) },
           onError: (error, { phase }) => void heard.push({ error, phase }),
         })).ready;
         const applied: string[] = [];

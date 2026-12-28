@@ -8,7 +8,7 @@ Tier: `stable`
 import { … } from "@kampus/tea/promise";
 ```
 
-## Exports (7)
+## Exports (13)
 
 | Symbol | Kind | Tier | Summary |
 | --- | --- | --- | --- |
@@ -16,9 +16,15 @@ import { … } from "@kampus/tea/promise";
 | [`driveToDone`](#driveToDone) | Function | stable | Drive a machine from `start` to its terminal State in one call, then tear the runtime down. |
 | [`DriveToDoneOptions`](#DriveToDoneOptions) | Type | stable | Options for `driveToDone`. |
 | [`PromiseRunOptions`](#PromiseRunOptions) | Type | stable | The options of the Promise engine's `run`. |
+| [`recover`](#recover) | Function | stable | Say, on the cell, what a restart may do with this operation when no reply came back. |
+| [`RecoveryAnswer`](#RecoveryAnswer) | Type | stable | What the receiver's own answer establishes about an earlier send. |
+| [`RecoveryChoice`](#RecoveryChoice) | Type | stable | The declared choice for one operation. |
+| [`RecoveryDeclared`](#RecoveryDeclared) | Interface | stable | An interpret cell that says how operation `Op` recovers. |
+| [`RecoveryUndeclaredError`](#RecoveryUndeclaredError) | Class | stable | A run on a store that keeps a log has a cell that does not say how it recovers. |
 | [`run`](#run) | Function | stable | Start a machine on the Promise engine and return its runtime. |
 | [`Run`](#Run) | Interface | stable | What a BootingRun's `ready` resolves to: a booted Runtime with `send`, which puts a Msg on this run's line without waiting for it. |
 | [`TellAnswer`](#TellAnswer) | Type | stable | What a ready run's `send` answers, at once, about the Msg it was handed, the same on both engines. |
+| [`UnresolvedDeliveryNotice`](#UnresolvedDeliveryNotice) | Class | stable | Reported to `onError` under `"interpret"`, and warned about by the default sink: a restart found this operation owed and could not settle it. |
 
 ## Declarations
 
@@ -201,6 +207,96 @@ type PromiseRunOptions<
 }
 ```
 
+<a id="recover"></a>
+
+### `recover`
+
+```ts
+function recover<
+  C,
+  Ctx,
+  Literal extends string | number | boolean,
+  A extends string | number | boolean | void | {} | { readonly [field: string]: Returned<Literal> } | readonly Returned<Literal>[] | null | undefined,
+  D,
+  const Choice extends RecoveryChoice<C, (
+    cmd: C,
+    ctx: Ctx,
+    signal: AbortSignal,
+  ) => Promise<RecoveryAnswer<SettledAnswer<C, A>>>>,
+>(
+  handler: (cmd: C, ctx: Ctx, dispatch?: D) => Promise<A>,
+  choice: Choice,
+): ((cmd: C, ctx: Ctx, dispatch?: D) => Promise<NoInfer<A>>) & RecoveryDeclared<never>
+```
+
+Recommended for:
+
+- [A log store refuses a run: an operation does not say what a restart may do](../README.md#recovery)
+
+<a id="RecoveryAnswer"></a>
+
+### `RecoveryAnswer`
+
+```ts
+type RecoveryAnswer<A> =
+  | { readonly _tag: "settled"; readonly answer: A }
+  | { readonly _tag: "cannot_land" }
+  | {
+    readonly _tag: "unknown";
+    readonly why: string;
+  }
+```
+
+<a id="RecoveryChoice"></a>
+
+### `RecoveryChoice`
+
+```ts
+type RecoveryChoice<C, Ask> =
+  | { readonly _tag: "repeat" }
+  | {
+    readonly _tag: "receipt";
+    readonly key: (cmd: C) => string;
+  }
+  | {
+    readonly _tag: "query";
+    readonly ask: Ask;
+    readonly key: (cmd: C) => string;
+    readonly withinMs: number;
+  }
+  | {
+    readonly _tag: "hold";
+    readonly check: string;
+    readonly key: (cmd: C) => string;
+  }
+```
+
+<a id="RecoveryDeclared"></a>
+
+### `RecoveryDeclared`
+
+```ts
+interface RecoveryDeclared<Op extends string = string> {
+  readonly "[recoveryChoice]": RecoveryChoice<never, never> & {
+    /** The operation, for the compiler's message. Never set. */
+    readonly op?: Op;
+  };
+}
+```
+
+<a id="RecoveryUndeclaredError"></a>
+
+### `RecoveryUndeclaredError`
+
+```ts
+class RecoveryUndeclaredError extends Error {
+  constructor(operations: readonly string[]);
+  readonly _tag: "RecoveryUndeclaredError";
+  readonly name: "RecoveryUndeclaredError";
+  readonly operations: readonly string[];
+}
+```
+
 <a id="run"></a>
 
 ### `run`
@@ -213,9 +309,10 @@ function run<
   U extends Sub,
   Ctx,
   E extends { _tag: string } = never,
+  Logged extends boolean = boolean,
 >(
   machine: Machine<S, M, C, U, Ctx>,
-  opts: PromiseRunOptions<S, M, C, U, Ctx, E>,
+  opts: PromiseRunOptions<S, M, C, U, Ctx, E> & { readonly store?: StoreLogged<Logged> } & LoggedCells<Logged, NoInfer<C>>,
 ): BootingRun<S, M, E>
 ```
 
@@ -273,4 +370,29 @@ interface Run<S, M extends { _tag: string }, E extends { _tag: string } = never>
 
 ```ts
 type TellAnswer = "no_cell" | "queued" | "stopped"
+```
+
+<a id="UnresolvedDeliveryNotice"></a>
+
+### `UnresolvedDeliveryNotice`
+
+```ts
+class UnresolvedDeliveryNotice extends RuntimeDiscardNotice {
+  constructor(
+    operation: string,
+    delivery: number,
+    key: string | undefined,
+    why: string,
+    nextCheck: string,
+    options?: ErrorOptions,
+  );
+  readonly _tag: "UnresolvedDeliveryNotice";
+  readonly delivery: number;
+  /** The operation's business key; `undefined` for a `repeat`, which has none. */
+  readonly key: string | undefined;
+  readonly name: "UnresolvedDeliveryNotice";
+  readonly nextCheck: string;
+  readonly operation: string;
+  readonly why: string;
+}
 ```

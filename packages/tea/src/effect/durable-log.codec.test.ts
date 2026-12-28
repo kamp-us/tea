@@ -3,7 +3,10 @@ import {
   type CodecDriver,
   codecContract,
 } from "../internal/persistence/durable-codec.fixture";
-import { run } from "./index";
+import { recover, run } from "./index";
+
+// `see` only shows the test the Cmd as the store decoded it.
+const REPEAT = { _tag: "repeat" } as const;
 
 async function settle<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
   const exit = await Effect.runPromiseExit(effect);
@@ -16,7 +19,7 @@ const driver: CodecDriver = async (program, store, see) => {
     run(program, {
       store,
       onError: () => {},
-      interpret: { see: (cmd) => Effect.sync(() => see(cmd)) },
+      interpret: { see: recover((cmd) => Effect.sync(() => see(cmd)), REPEAT) },
     }).pipe(Scope.provide(scope)),
   );
   const live = await settle(booting.ready).catch(async (error) => {

@@ -23,7 +23,11 @@ import {
 } from "@kampus/tea";
 import { memoryJournal } from "@kampus/tea/mem";
 import type { Journal } from "@kampus/tea/persistence";
-import { run as runPromise } from "@kampus/tea/promise";
+import {
+  recover as recoverPromise,
+  run as runPromise,
+  UnresolvedDeliveryNotice,
+} from "@kampus/tea/promise";
 import { Effect, Exit, Scope } from "effect";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -36,7 +40,7 @@ import {
   save,
   saveOutcome,
 } from "../../examples/save-note";
-import { run as runEffect } from "./index";
+import { recover as recoverEffect, run as runEffect } from "./index";
 
 type Store = ReturnType<typeof notebookStore>;
 type Handler = (cmd: SaveCmd, id: DeliveryId | undefined) => Promise<SaveReply>;
@@ -47,6 +51,12 @@ type Live = {
 };
 type Open = (store: Store, handle: Handler, onError?: OnError) => Promise<Live>;
 
+/** Every cell here makes the page's choice: `receiver` below keeps its law. */
+const receipt = {
+  _tag: "receipt",
+  key: (cmd: SaveCmd) => cmd.requestId,
+} as const;
+
 const requested = (requestId: string, text: string) =>
   ({ _tag: "user_requested_save", requestId, text }) as const;
 
@@ -55,8 +65,11 @@ const openPromise: Open = async (store, handle, onError) => {
     store,
     ...(onError && { onError }),
     interpret: {
-      save: async (cmd, ctx) =>
-        saveOutcome(await handle(cmd, deliveryIdOf(ctx))),
+      save: recoverPromise(
+        async (cmd: SaveCmd, ctx) =>
+          saveOutcome(await handle(cmd, deliveryIdOf(ctx))),
+        receipt,
+      ),
     },
   }).ready;
   return {
@@ -73,15 +86,18 @@ const openEffect: Open = async (store, handle, onError) => {
       store,
       ...(onError && { onError }),
       interpret: {
-        save: (cmd, ctx) =>
-          Effect.promise(() => handle(cmd, deliveryIdOf(ctx))).pipe(
-            Effect.map(saveOutcome),
-            Effect.flatMap((outcome) =>
-              outcome._tag === "Ok"
-                ? Effect.succeed(outcome.value)
-                : Effect.fail(outcome.error),
+        save: recoverEffect(
+          (cmd: SaveCmd, ctx) =>
+            Effect.promise(() => handle(cmd, deliveryIdOf(ctx))).pipe(
+              Effect.map(saveOutcome),
+              Effect.flatMap((outcome) =>
+                outcome._tag === "Ok"
+                  ? Effect.succeed(outcome.value)
+                  : Effect.fail(outcome.error),
+              ),
             ),
-          ),
+          receipt,
+        ),
       },
     }).pipe(Scope.provide(scope)),
   );
@@ -96,12 +112,19 @@ const openEffect: Open = async (store, handle, onError) => {
   };
 };
 
-/** The remote notebook: a request id it has seen answers with the note it already made. */
+/**
+ * The remote notebook: a request id it has seen answers with the note it already made,
+ * and is refused for another text.
+ */
 function receiver(stored: Iterable<readonly [string, number]> = []) {
   const notes = new Map(stored);
+  const texts = new Map([...notes].map(([id]) => [id, "milk"]));
   return {
     notes,
-    save: (requestId: string): number => {
+    save: (requestId: string, text = "milk"): number => {
+      if ((texts.get(requestId) ?? text) !== text)
+        throw new Error(`${requestId} was used for ${texts.get(requestId)}`);
+      texts.set(requestId, text);
       const note = notes.get(requestId) ?? 7 + notes.size;
       notes.set(requestId, note);
       return note;
@@ -223,7 +246,7 @@ async function wake(
     notebookStore(journal, snapshotEvery),
     async (cmd, id) => {
       calls.push([id, cmd.requestId]);
-      return remote.save(cmd.requestId);
+      return remote.save(cmd.requestId, cmd.text);
     },
   );
   return {
@@ -282,7 +305,7 @@ async function savedMilk(open: Open, snapshotEvery: number) {
   const { journal, batches } = recordingJournal();
   const remote = receiver();
   const live = await open(notebookStore(journal, snapshotEvery), async (cmd) =>
-    remote.save(cmd.requestId),
+    remote.save(cmd.requestId, cmd.text),
   );
   await live.request("milk-1", "milk");
   await live.stop();
@@ -458,7 +481,7 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
       async (cmd) => {
         if (cmd.requestId === "milk-1") await milk1.opened;
         if (cmd.requestId === "milk-2") await milk2.opened;
-        return remote.save(cmd.requestId);
+        return remote.save(cmd.requestId, cmd.text);
       },
     );
     const sent = ["milk-1", "milk-2"].map((id) => first.request(id, "milk"));
@@ -513,22 +536,24 @@ describe.each(cases)("$engine, waking from $log", ({ open, snapshotEvery }) => {
       { requestId: "milk-1", state, retired: true },
       { requestId: "milk-2", state, retired: false },
     ]);
+    // The request for eggs was only admitted, so this is its first send, and first sends
+    // go out before any repeat.
     expect(await woken.settle()).toEqual({
       calls: [
-        [2, "milk-2"],
         [3, "eggs-1"],
+        [2, "milk-2"],
       ],
       notes: [
         ["milk-1", 7],
-        ["milk-2", 8],
-        ["eggs-1", 9],
+        ["eggs-1", 8],
+        ["milk-2", 9],
       ],
       applied: [
         ["milk-1", 7],
-        ["milk-2", 8],
-        ["eggs-1", 9],
+        ["eggs-1", 8],
+        ["milk-2", 9],
       ],
-      confirmed: [1, 2, 3],
+      confirmed: [1, 3, 2],
       surviving: [],
     });
   });
@@ -759,8 +784,11 @@ describe.each(logs)("examples/save-note.ts, reopening from $log", ({
         : await runPromise(notebook, {
             store: notebookStore(live, snapshotEvery),
             interpret: {
-              save: async (cmd) =>
-                saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
+              save: recoverPromise(
+                async (cmd: SaveCmd) =>
+                  saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
+                receipt,
+              ),
             },
           }).ready;
     await first.dispatch(requested("milk-1", "milk"));
@@ -810,10 +838,19 @@ it("examples/save-note.ts reports each throw after the write, then recovers on a
 
   // The wake fails the same way, and the host's callback hears it.
   const second = await openNotebook(journal, saveOnce, onError);
+  await second.idle();
   await second.stop();
   expect(onError.mock.calls).toEqual([
-    [failure, expect.objectContaining({ phase: "interpret" })],
+    [
+      expect.any(UnresolvedDeliveryNotice),
+      expect.objectContaining({ phase: "interpret" }),
+    ],
   ]);
+  expect(onError.mock.calls[0]?.[0]).toMatchObject({
+    operation: "save",
+    key: "milk-1",
+    cause: failure,
+  });
   expect(second.getState().requests).toEqual({ "request:milk-1": saving() });
   expect((await readLog(journal)).surviving).toEqual([[1, "milk-1"]]);
 

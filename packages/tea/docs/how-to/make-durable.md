@@ -5,7 +5,8 @@ Choose the storage seam your database already supports:
 - **It can append a batch atomically and read records in order:** write a
   [`Journal`](../reference/persistence.md#Journal) and pass it to
   [`eventSourcedStore`](../reference/persistence.md#eventSourcedStore). This gives
-  `run` a crash-safe log; owed work survives and is re-delivered on recovery.
+  `run` a crash-safe log; owed work survives a restart, which
+  settles it as each cell [declares](#8-say-what-a-restart-may-do-with-unanswered-work).
   A plain journal requires one active writer per stream. For competing writers,
   supply a `FencedJournal` and `{ fenced: true }` to `eventSourcedStore`.
   On a Durable Object you write none: `doJournal(ctx.storage)` from
@@ -14,7 +15,7 @@ Choose the storage seam your database already supports:
   with `convertDoLog`: see [step 7](#7-move-a-durable-object-off-the-old-log).
   Steps [5](#5-end-each-call-and-return-the-next-alarm) and
   [6](#6-hand-long-work-to-an-external-owner) show the logged path across calls, and
-  step [8](#8-retire-a-save-the-log-already-answers) recovers a write cut off around its reply.
+  step [9](#9-retire-a-save-the-log-already-answers) recovers a write cut off around its reply.
 - **It only keeps the latest State:** give `run` a persistent `Store`. This
   saves the Model before running commands and loads it on the next boot, with
   no event log. Keep pending work in the Model so a resume handler can
@@ -23,7 +24,7 @@ Choose the storage seam your database already supports:
 The machine saved here is the download from
 [Build and replay your first machine](../tutorial/build-your-first-machine.md).
 The blocks in steps 1–7 are one file, in order, and this is its top
-(step 8 is a file of its own):
+(steps 8 and 9 are files of their own):
 
 ```ts
 import { defineMachine } from "@kampus/tea";
@@ -261,7 +262,8 @@ Use the [executable per-call recipe](https://github.com/kamp-us/tea/blob/main/pa
 1. Keep absolute deadlines in State. Give the feature one `deadlinesFor` selector,
    and use it in both `deadline.subs(deadlinesFor)` and the host.
 2. Open a fresh journal handle over the same retained storage for every call.
-   Boot on `eventSourcedStore`. The recipe's `deadline.subscribeWith(() => () => {})`
+   Boot on `eventSourcedStore`, with each cell of `interpret` declared as in
+   [step 8](#8-say-what-a-restart-may-do-with-unanswered-work). The recipe's `deadline.subscribeWith(() => () => {})`
    backing starts no in-isolate timer because the host owns the external alarm.
 3. Select deadlines due at the host's current epoch time, and send their existing
    `deadline.exceeded(id, atMs)` messages with stable caller ids. Send the call's
@@ -292,10 +294,14 @@ the count does not. Set `snapshotEveryBytes` to `Number.MAX_SAFE_INTEGER` to tur
 Every frame says where
 the newest checkpoint is, so a wake reads the newest record, then the checkpoint and the
 records after it, and runs the messages applied since the checkpoint through `update`,
-with no Cmd and no Sub. While a run goes on, the store holds only those records plus
-pending admissions. `readLog()` reads the whole journal on every call, O(history). A
-log whose frames name no usable checkpoint is read whole; its next checkpoint bounds
-every wake after it.
+with no Cmd and no Sub. While a run goes on, the store holds those records plus pending
+admissions. It can also hold two things from before the newest checkpoint: progress and
+answers saved for work still owed, and, once it has looked for such an answer, short notes
+on the checkpoints it passed. `snapshotEvery` and `snapshotEveryBytes` do not limit this
+extra data. When a checkpoint is written, the store drops the answers of work no longer
+owed, and drops the notes if it then follows no owed work. Separately, `readLog()` reads
+the whole journal on every call, O(history). A log whose frames name no usable
+checkpoint is read whole; its next checkpoint bounds every wake after it.
 
 A step also writes each Cmd it owes, so a Cmd that carries what the State already holds
 writes it again on every step
@@ -344,9 +350,13 @@ process dies before the model answers. The host then wakes the log with `machine
 | no checkpoint, call logged with its prompt (0.41, 0.42) | `"Second"`, and the turns after it `"Third"` |
 | the start of `B` is admitted and not yet applied | `"Third"` |
 
-Before 0.41 a tool call had no id either. A wake that hands one out runs the tool, cannot
-match the answer to the run, drops it with an `IdentityDropNotice` and confirms the call, so
-the run stays `running` and owes nothing, even for the right input.
+Before 0.41 a tool call had no id either, so no State can say whether the run still waits
+for it. A wake never runs that tool. It leaves the call owed and reports it to `onError` as an
+`UnresolvedDeliveryNotice`, and the run stays `running`, even for the right input.
+
+The check below decides which input a wake may use. It does not say that a call may be sent
+again: that is what each tool and the model
+[declare](#8-say-what-a-restart-may-do-with-unanswered-work).
 
 Tea does not refuse the wake for any of this. The automatic refusal above is only
 for a model call already owed with no call id. Before this version wakes a log an older one
@@ -604,7 +614,11 @@ Use the [executable handler recipe](https://github.com/kamp-us/tea/blob/main/pac
    [`logOwed(store)`](#list-what-a-run-still-owes) for the still-owed Cmds and ids.
    Close the journal; this invocation has ended without producing a result Msg.
 3. On a later activation, the handler receives each surviving Cmd with the same
-   id. The external receiver uses that id to ignore an already accepted handoff.
+   id. The external receiver uses that id to ignore an already accepted handoff,
+   which is why the recipe's cell declares `receipt`
+   ([step 8](#8-say-what-a-restart-may-do-with-unanswered-work)). While it still
+   returns `owed()`, each such activation reports the job to `onError` as an
+   `UnresolvedDeliveryNotice`, so give `run` an `onError` that expects it.
 4. In the call that receives the worker's reply, use that Cmd's `ok(cmd, value, at)`
    or `err(cmd, declaredError, at)` builder. Dispatch the built Msg with
    `{ answerTo: id }`. Do not combine `answerTo` with a caller `id`.
@@ -703,20 +717,135 @@ from the last step written. The old cells are deleted once every step is in the
 new log. A log holding a marker the old store wrote in place of an oversized
 step answers `refused` and is left as it is: that step's Msg is gone.
 
-## 8. Retire a save the log already answers
+## 8. Say what a restart may do with unanswered work
+
+A process can stop after a handler sent a request and before the log kept its answer. On
+the next start the log knows the work is owed, and nothing more: the request may have
+landed or not. Only you know what the receiver does with a second one, so a run on a log
+store needs a declaration on every cell of `interpret`. Without one, `run` does not
+compile, and where the store's type was widened or the caller is JavaScript it is refused
+at start with a `RecoveryUndeclaredError`, before anything is loaded or sent. A run on
+any other store needs no declaration.
+
+`recover(handler, choice)` puts it on the cell. Import it from the engine `run` comes
+from, `@kampus/tea/promise` or `@kampus/tea/effect`:
+
+```ts
+import { Cmd, Outcome } from "@kampus/tea";
+import { recover } from "@kampus/tea/promise";
+import { z } from "zod";
+
+const chargeCard = Cmd.define("charge_card", {
+  input: z.object({ order: z.string(), cents: z.number() }),
+  ok: z.object({ receipt: z.string() }),
+  err: ["declined"],
+});
+
+/**
+ * Your payment service. It writes the order, the amount and its first answer
+ * together, returns that answer again, and throws on another amount.
+ */
+interface Payments {
+  charge(
+    order: string,
+    cents: number,
+  ): Promise<{ receipt: string } | "declined">;
+}
+
+const chargeCell = (payments: Payments) =>
+  recover(
+    async (cmd: ReturnType<typeof chargeCard>) => {
+      const answer = await payments.charge(cmd.order, cmd.cents);
+      return answer === "declined"
+        ? Outcome.err({ _tag: "declined" } as const)
+        : Outcome.ok(answer);
+    },
+    { _tag: "receipt", key: (cmd) => cmd.order },
+  );
+```
+
+Pick the choice from what the receiver does, not from what you hope:
+
+| The receiver | Choice | On a restart |
+| --- | --- | --- |
+| does the same thing however often it is asked, such as a read | `{ _tag: "repeat" }` | the handler is called again; if the log already keeps an answer it returned, that first answer stands, nothing is sent, and the work is reported as still owed |
+| writes your key, the input and its first outcome in one step, returns that outcome for the same input, and refuses another input under the key | `{ _tag: "receipt", key }` | the handler is called again with the same key |
+| can say what became of a key | `{ _tag: "query", key, withinMs, ask }` | `ask` runs, for at most `withinMs` |
+| does none of these | `{ _tag: "hold", key, check }` | nothing is sent; `check` tells a person where to look |
+
+`key` is the operation's own business key, read off the Cmd. The delivery id is not one:
+it names a place on this run's log, and the receiver does not know it. A key that throws, is
+empty or is not a string sends nothing: a first call fails its dispatch, and on a restart the
+work is reported as still owed.
+
+`ask` answers one of three things:
+
+- `{ _tag: "settled", answer }`: the receiver returned the first outcome it recorded. A
+  refusal is an outcome too. The answer is checked by the Cmd's own schemas, once, as a
+  handler's answer is. One they refuse proves neither success nor failure, so the
+  work stays owed.
+- `{ _tag: "cannot_land" }`: the receiver has closed the earlier attempt off, so it can no
+  longer take effect. Only this calls the handler again. "Not found" is not this, because
+  a request still in flight is not found either.
+- `{ _tag: "unknown", why }`: anything else.
+
+`withinMs` is a finite number of milliseconds, at most 2,147,483,647. An answer that
+arrives after it is not used. It limits `ask` and nothing else. A `repeat` or `receipt`
+handler is called again while the run boots, so give its request a time limit of its own,
+such as `AbortSignal.timeout`. One that never returns keeps `ready` from resolving, and
+until it does the run reports nothing about the work behind it and reaches no deadline.
+
+What a `receipt` cell gives on the second call is read the same way, as evidence about the
+first. The first time a handler runs, a value its schema refuses settles `malformed_result`,
+as it always has. On the second call that value, a throw, or nothing from a `Cmd.define`d
+cell says nothing about the first one, so the work stays owed. A hand-written cell that
+returns nothing or `[]` says there is no result, and is done.
+
+The log may already keep an answer to the work, if the process stopped just after it was
+written. The first answer always stands. The two are compared whole, as your store's `message`
+schema keeps them: a longer list or one more field it keeps is another answer, and a field it
+drops is no difference. Its age does not matter: for work older than the newest checkpoint, a
+wake reads two records for each checkpoint since the work was issued, and then the answer. If
+they cannot be read, nothing is sent and the work is reported as still owed. On `receipt` and `query`, one that contradicts it is not
+folded, and the work stays owed. On `repeat`, and after `cannot_land`, there is nothing to
+compare before the send, so the work is not sent over an answer its handler returned.
+
+An answer the cell dispatches itself is compared the same way on a `receipt`: with the one
+kept under the same `part`, or in the same place when it has none. A hand-written cell that
+dispatches progress before it answers gives the same progress back, or its work stays owed;
+after a `Cmd.define`d cell's progress, only its outcome is compared. Two things are not seen. An
+answer under a `part` is not found again under another part, or with none, because that would
+mean reading the whole log. And a `repeat` that dispatches something else keeps the first Msg
+and is done: it said that another call does no harm.
+
+A handler that throws on a restart does not end the run or its boot. Its error is the
+notice's `cause`, and new work goes on. One that returns `owed()` is reported too. The first time a handler runs, a throw does what it
+did before.
+
+Work that stays owed is reported to `onError` as an `UnresolvedDeliveryNotice` with its
+`operation`, `delivery`, `key`, `why` and `nextCheck`. As long as no handler called again
+hangs, the rest of the run goes on, and a later start tries again. When you have found out what happened, answer it as in step 6:
+dispatch the Msg the Cmd's `ok` or `err` builder makes with `{ answerTo: delivery }`.
+
+A function wrapped around a declared cell does not carry the declaration. Call `recover`
+on the outermost one. An agent takes the same choices on its tools and its model:
+[Deploy an agent to a Durable Object](./deploy-an-agent-to-a-durable-object.md#say-what-a-restart-may-do).
+
+## 9. Retire a save the log already answers
 
 A process can die between a remote write and the log's record that the write is
-finished. On the next wake the delivery is still owed, so by default its handler
-runs again, even when the log already holds the reply. A `Cmd.define`d def can stop
-that repeat with `loggedCmd.restore`: it answers `null` when the State shows that
-this request was answered.
+finished. On the next wake the delivery is still owed, so tea settles it as its cell
+declares ([step 8](#8-say-what-a-restart-may-do-with-unanswered-work)): on a `receipt`, as
+here, the handler runs again, even when the log already holds the reply. A `Cmd.define`d
+def can stop that repeat with `loggedCmd.restore`: it answers `null` when the State shows
+that this request was answered.
 
 This notebook saves a note through a remote service. The block is a file of its own:
 
 ```ts
 import { Cmd, defineMachine, type OnError, Outcome } from "@kampus/tea";
 import { eventSourcedStore, type Journal } from "@kampus/tea/persistence";
-import { run } from "@kampus/tea/promise";
+import { recover, run } from "@kampus/tea/promise";
 import { z } from "zod";
 
 // One entry per request, kept after its answer: this is what a wake reads to
@@ -838,7 +967,8 @@ export const saveOutcome = (reply: SaveReply) =>
     : Outcome.ok({ note: reply });
 
 /**
- * `saveOnce` answers a repeated `requestId` with the note it already made.
+ * Your notes service. It writes the `requestId`, the text and its first reply
+ * together, gives that reply again for the same text, and throws on another text.
  * If it throws, `onError` hears of it and the save stays owed for the next wake.
  */
 export const openNotebook = (
@@ -851,7 +981,11 @@ export const openNotebook = (
     store: notebookStore(journal),
     onError,
     interpret: {
-      save: async (cmd) => saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
+      save: recover(
+        async (cmd: SaveCmd) =>
+          saveOutcome(await saveOnce(cmd.requestId, cmd.text)),
+        { _tag: "receipt", key: (cmd) => cmd.requestId },
+      ),
     },
   }).ready;
 ```
@@ -859,15 +993,20 @@ export const openNotebook = (
 `openNotebook` boots on any `Journal`. Send
 `{ _tag: "user_requested_save", requestId: "milk-1", text: "milk" }` and the State
 records the note the service made. The Effect engine runs the same `notebook` and
-`notebookStore`; its `save` handler succeeds with `{ note }`.
+`notebookStore`; its `save` handler succeeds with `{ note }`, and takes the same choice
+from that engine's `recover`.
 
 A wake does this, in order:
 
 1. It reads the newest checkpoint and runs the messages applied since through `update`.
 2. It applies every message that was admitted and not yet applied, a waiting reply included.
 3. It calls `restore` for each delivery still owed, with the State that steps 1 and 2 made.
-4. For `null` it confirms the delivery without calling the handler. For a Cmd it calls
-   the handler, with the delivery id the Cmd had before.
+4. For `null` it confirms the delivery without calling the handler. For a Cmd it does what
+   the cell declares. This one is a `receipt`, so it calls the handler, with the delivery
+   id the Cmd had before.
+
+A request that was admitted and not yet applied owed nothing before. Step 2 applies it, and
+its Cmd gets one first send, before any work that was already owed.
 
 So what happens to `save("milk")` depends on how far its reply got:
 
@@ -889,24 +1028,29 @@ answers to names such as `toString`, and a schema may drop a `__proto__` key.
 **A missing answer does not mean the write failed.** The service may have stored the note
 just before the process died, and the log cannot tell that from a write that never
 arrived. `null` prevents a repeat only when the reply is in the log. In every other case
-the write may be repeated, so make the repeat safe at the receiver:
+the write may be repeated, so make the repeat safe at the receiver, and declare it:
 
-- Send a key the receiver stores in the same transaction as the write, and have it answer a
-  repeated key with the first result. Here the key is `requestId`: `milk-1` gets note 7
+- `receipt` needs a key that the receiver stores in the same transaction as the write, with
+  the input and its first reply. It answers a repeated key with that reply, and refuses the
+  key for another input. Here the key is `requestId`: `milk-1` gets note 7
   every time, and a new request with the same text gets note 8. A delivery id survives a
   wake, but it is unique only within one log.
-- If the receiver cannot do that, look the request up there before writing again. If it
-  cannot be looked up either, do not repeat the write automatically: leave it for someone to
-  reconcile.
+- If the receiver cannot do that, but can say what became of a request, declare a `query`.
+  If it cannot be asked either, declare a `hold`: the write is not repeated, and someone
+  reconciles it.
 
 **Even a failed reply can hide a write.** The service may store the note before the handler
-fails, and how the handler ends decides what the wake does:
+fails, and how the handler ended the first time decides what the wake does:
 
-| The handler | The State says | On the wake |
+| The handler, the first time | The State says | On the wake |
 | --- | --- | --- |
 | returns `ok(value)`, and `value` fails the `ok` schema | `needs_reconciling`, from `malformed_result` | retired, not called again |
 | throws, for example while parsing the reply | `saving`: the error goes to `onError`, there is no answer, and the delivery stays owed | called again with the same delivery id and `requestId` |
 | returns `err({ _tag: "rejected" })` | `rejected` | retired, not called again |
+
+When a wake calls it again, a throw or an unreadable reply says nothing about the first
+write. The save stays `saving` and owed, and `onError` gets an `UnresolvedDeliveryNotice`
+with the `requestId` as its `key` and the error as its `cause`.
 
 `openNotebook` logs a throw with `console.error`; pass your own `onError` as its third argument
 to report it elsewhere. Watch that callback, because `dispatch` still resolves. Do not leave

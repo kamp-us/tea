@@ -23,11 +23,13 @@ import {
   readInstalledState,
 } from "../internal/engine/installed-state";
 import {
+  bootHasWork,
   defaultOnError,
   type Postable,
   post,
   sinkOrDefault,
   type TellAnswer,
+  wokeOwing,
 } from "../internal/engine/loop";
 import type { Cmd, Machine, Sub } from "../pure/core";
 import type { DispatchOptions } from "../runtime-types";
@@ -301,6 +303,9 @@ class HostedRun<S, M extends { _tag: string }>
         return "queued";
     }
   };
+
+  readonly [wokeOwing] = (): boolean =>
+    this.phase._tag === "live" && bootHasWork(this.phase.target);
 
   readonly [installedState] = (): S | undefined =>
     this.phase._tag === "live"

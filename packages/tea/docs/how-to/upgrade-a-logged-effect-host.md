@@ -79,14 +79,14 @@ A handler has two places to look, and they answer different questions:
 
 | Read | What it answers |
 | --- | --- |
-| `Cmd.answers(ctx).kept(part)` | Is there an answer under this `part`, for this delivery, among the records this run still holds? |
+| `Cmd.answers(ctx).kept(part)` | Is there an answer under this `part`, for this delivery, on the log? |
 | `logState(host, store)` | What is the Model now, by a fresh read of the log? |
 
-**`undefined` from `kept` does not mean the work is undone.** Once a checkpoint
-covers an answer, `kept` can lose it, though the Model holds it. With
-`snapshotEvery: 1`, a host stopped after both answers are saved opens again to
-find only the second. With the default of 100 it takes a longer log, so a host
-that trusts `kept` alone passes its tests and then charges somebody twice.
+**`undefined` from `kept` does not mean the work is undone.** It finds an answer to
+work still owed however many checkpoints ago it was saved, but only one saved for
+this delivery. The Model also holds what an earlier delivery of the same request
+did. Up to 0.44 a checkpoint could hide an answer from `kept` too, so a host that
+trusted `kept` alone passed its tests and then charged somebody twice.
 
 So keep each answer in the Model, with the tool and the input it answers, and
 look in both.
@@ -137,79 +137,87 @@ form is refused: the receiver would take each new key for new work. Then the
 handler:
 
 ```ts
+const finished = (exit: Exit): Msg => ({ _tag: "finished", exit });
+
 /** The host's one handler: run `program`, saving each answer as it comes. */
-export const programCell =
-  <In, Out, Err>(
-    program: Program<In, Out, Err>,
-    store: LoggedStore<Model, Msg, RunProgram>,
-    outside: Outside,
-    request: Request,
-  ) =>
-  (cmd: RunProgram, ctx: unknown) =>
-    Effect.gen(function* () {
-      const answers = Cmd.answers<Msg>(ctx);
-      if (answers === undefined)
-        return yield* refuse("run_program needs a logged run");
+export const programCell = <In, Out, Err>(
+  program: Program<In, Out, Err>,
+  store: LoggedStore<Model, Msg, RunProgram>,
+  outside: Outside,
+  request: Request,
+) =>
+  recover(
+    (cmd: RunProgram, ctx: unknown) =>
+      Effect.gen(function* () {
+        const answers = Cmd.answers<Msg>(ctx);
+        if (answers === undefined)
+          return yield* refuse("run_program needs a logged run");
 
-      // Every answer an earlier attempt saved is applied before a delivery is
-      // handed out again, so this Model has them all.
-      const model = yield* modelOf(store, request).pipe(Effect.orDie);
-      // `finished` is applied and only its confirmation was lost.
-      if (model?._tag !== "working" || model.run !== cmd.run) return;
-      if (model.answers.some(({ part }, i) => part !== i + 1))
-        return yield* refuse("the Model has a missing or repeated part");
+        // Every answer an earlier attempt saved is applied before a delivery is
+        // handed out again, so this Model has them all.
+        const model = yield* modelOf(store, request).pipe(Effect.orDie);
+        // `finished` is applied and only its confirmation was lost. The same end
+        // again is what confirms it.
+        if (model?._tag === "done" && model.run === cmd.run)
+          return finished(model.exit);
+        if (model?._tag !== "working" || model.run !== cmd.run) return;
+        if (model.answers.some(({ part }, i) => part !== i + 1))
+          return yield* refuse("the Model has a missing or repeated part");
 
-      let parts = 0;
-      const call: Call = (tool, raw) =>
-        Effect.gen(function* () {
-          const part = ++parts;
-          const contract = contracts[tool];
-          const input = canonical(contract.input, raw);
-          // `kept` can lose an answer a checkpoint has covered, so its
-          // `undefined` is no proof the work is undone. Ask the Model too.
-          const kept = yield* answers.kept(part);
-          const saved =
-            kept?._tag === "answered" ? kept : model.answers[part - 1];
-          if (saved !== undefined) {
-            if (saved.tool !== tool || !isDeepStrictEqual(saved.input, input))
-              return yield* refuse(
-                `part ${part} was ${saved.tool} ${JSON.stringify(saved.input)}, not ${tool} ${JSON.stringify(input)}`,
-              );
-            return yield* replyOf(tool, saved.exit);
-          }
-          const act = outside[tool](
-            contract.input.parse(input),
-            keyOf(request.runId, cmd.run, part),
+        let parts = 0;
+        const call: Call = (tool, raw) =>
+          Effect.gen(function* () {
+            const part = ++parts;
+            const contract = contracts[tool];
+            const input = canonical(contract.input, raw);
+            // `kept` finds only what was saved for this delivery, so its
+            // `undefined` is no proof the work is undone. Ask the Model too.
+            const kept = yield* answers.kept(part);
+            const saved =
+              kept?._tag === "answered" ? kept : model.answers[part - 1];
+            if (saved !== undefined) {
+              if (saved.tool !== tool || !isDeepStrictEqual(saved.input, input))
+                return yield* refuse(
+                  `part ${part} was ${saved.tool} ${JSON.stringify(saved.input)}, not ${tool} ${JSON.stringify(input)}`,
+                );
+              return yield* replyOf(tool, saved.exit);
+            }
+            const act = outside[tool](
+              contract.input.parse(input),
+              keyOf(request.runId, cmd.run, part),
+            );
+            const save = (exit: Exit) =>
+              answers.save({ _tag: "answered", part, tool, input, exit }, part);
+            // Parsed before the save, both ways: a reply its schema rejects would
+            // leave a log no one can read.
+            return yield* act.pipe(
+              Effect.map((value) => contract.ok.parse(value)),
+              Effect.mapError((error) => contract.err.parse(error)),
+              Effect.tap((value) => save({ _tag: "ok", value })),
+              Effect.tapError((error) => save({ _tag: "err", error })),
+            );
+          });
+
+        const end = yield* program
+          .steps(program.input.parse(request.input), call)
+          .pipe(
+            Effect.match({
+              onSuccess: (value) =>
+                finished({ _tag: "ok", value: program.ok.parse(value) }),
+              onFailure: (error) =>
+                finished({ _tag: "err", error: program.err.parse(error) }),
+            }),
           );
-          const save = (exit: Exit) =>
-            answers.save({ _tag: "answered", part, tool, input, exit }, part);
-          // Parsed before the save, both ways: a reply its schema rejects would
-          // leave a log no one can read.
-          return yield* act.pipe(
-            Effect.map((value) => contract.ok.parse(value)),
-            Effect.mapError((error) => contract.err.parse(error)),
-            Effect.tap((value) => save({ _tag: "ok", value })),
-            Effect.tapError((error) => save({ _tag: "err", error })),
+        if (parts < model.answers.length)
+          return yield* refuse(
+            `the program ended after ${parts} of ${model.answers.length} saved parts`,
           );
-        });
-
-      const finished = (exit: Exit): Msg => ({ _tag: "finished", exit });
-      const end = yield* program
-        .steps(program.input.parse(request.input), call)
-        .pipe(
-          Effect.match({
-            onSuccess: (value) =>
-              finished({ _tag: "ok", value: program.ok.parse(value) }),
-            onFailure: (error) =>
-              finished({ _tag: "err", error: program.err.parse(error) }),
-          }),
-        );
-      if (parts < model.answers.length)
-        return yield* refuse(
-          `the program ended after ${parts} of ${model.answers.length} saved parts`,
-        );
-      return end;
-    });
+        return end;
+      }),
+    // Every call goes out under `keyOf`, which starts with this key, and a
+    // restart sends it again only to a service that keeps what `Outside` says.
+    { _tag: "receipt", key: (cmd) => `${request.runId}/${cmd.run}` },
+  );
 ```
 
 What it refuses, before it sends the operation in question:
@@ -235,7 +243,14 @@ program's own end. A service that fails with a tag its schema does not declare
 is a defect. Nothing is saved, so the log stays readable, and the next attempt
 asks again under the same key.
 
-A refusal is a defect, so the delivery is not confirmed and stays owed. Deploy
+The cell declares a `receipt`, because a restart hands the delivery out again and its
+calls go out under the same keys. That is true only of a service that keeps a key, what
+was asked and its first reply together, and refuses the key for anything else. Without
+one, [choose a `query` or a `hold`](./make-durable.md#8-say-what-a-restart-may-do-with-unanswered-work).
+
+A refusal is a defect, so the delivery is not confirmed and stays owed. On an open that
+finds it owed, `run` reports the refusal to `onError` as the `cause` of an
+`UnresolvedDeliveryNotice`, and the example fails with that cause. Deploy
 the program that wrote the log and the next open finishes it. When it refuses
 tells you what it wrote:
 
@@ -265,7 +280,7 @@ acts and before `save` lands, the log holds nothing and the next attempt asks
 again. The example sends the same key, `runId/run/part`, on every attempt. Its
 `receiver()` keeps what was asked and its reply under that key, failures too. It
 repeats the reply for the same question and refuses the key for any other. A
-service that keeps no such record acts twice.
+service that keeps no such record acts twice, so do not declare a `receipt` for it.
 
 ## 5. Hand over a 0.40.1 log
 

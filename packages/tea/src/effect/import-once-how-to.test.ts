@@ -22,6 +22,7 @@ import {
   askedIn,
   type Command,
   carriedFrom,
+  cells,
   drafts,
   edited,
   idsOf,
@@ -45,6 +46,7 @@ import {
 import { logLedger, logState, logUpdates } from "../index";
 import { fileJournal } from "../node";
 import type { Journal } from "../persistence";
+import { recover } from "./index";
 
 vi.hoisted(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
@@ -88,7 +90,7 @@ const refuseReads = (file: Journal): Journal => ({
   ...file,
   read: async () => readRefused,
 });
-/** Refuse the reads that follow the first write: the ones a cell makes. */
+/** Refuse the reads that follow the first write: the ones that ask State. */
 const refuseLaterReads = (file: Journal): Journal => {
   let written = false;
   return {
@@ -101,6 +103,24 @@ const refuseLaterReads = (file: Journal): Journal => {
     },
   };
 };
+
+/** The notebook's answer never reaches the log, as when the process ends there. */
+const refuseAnswers = (file: Journal): Journal => ({
+  ...file,
+  append: (stream, records) =>
+    records.some((r) => {
+      const { record } = JSON.parse(r);
+      return record.msg?._tag === "notes_imported";
+    })
+      ? Promise.reject(new Error("the process ended"))
+      : file.append(stream, records),
+});
+/** The older host as it ends: its call never leaves, so nothing answers. */
+const never = recover(
+  (_: Command) => Effect.die(new Error("the process ended")),
+  { _tag: "repeat" },
+);
+const unanswered = { import_notes: never, import_notes_once: never };
 
 async function onLog<A>(
   directory: string,
@@ -157,11 +177,13 @@ async function measured(
   stub: Stub,
   importId: string,
   { state }: Awaited<ReturnType<typeof opened>>,
+  left: readonly string[] = [],
 ) {
   const statuses = logUpdates(machine, await history(directory)).map((step) =>
     statusOf(step.state, importId),
   );
-  expect(await owed(directory)).toEqual([]);
+  const still = await owed(directory);
+  expect(still.map(({ effect }) => effect.importId)).toEqual(left);
   // What a later process reads is what this one held.
   const read = await onLog(directory, (log) => logState(machine, log));
   expect(read).toEqual(state);
@@ -198,7 +220,8 @@ describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
     tag: Tag,
     behind: readonly Msg[],
     [first, changed] = [drafts, edited],
-    cellsOf?: Options["cellsOf"],
+    interpret?: Options["interpret"],
+    left?: readonly string[],
   ) => {
     const stub = stubNotebook(first);
     const options = { snapshotEvery, on: notebookMachine(tag) };
@@ -206,8 +229,8 @@ describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
     // A first import reads no history.
     if (tag === "import_notes_once") expect(liveReads).toBe(0);
     stub.sources = changed;
-    const woken = await opened(copy, stub, [], { snapshotEvery, cellsOf });
-    return measured(copy, stub, importId, woken);
+    const woken = await opened(copy, stub, [], { snapshotEvery, interpret });
+    return measured(copy, stub, importId, woken, left);
   };
 
   it.each(tags)("%s: a lost acknowledgement repeats nothing", async (tag) => {
@@ -229,15 +252,48 @@ describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
     });
   });
 
+  // The second was handed out by a host that ended, so it is never sent again
+  // unseen: a person looks in the notebook, and settles it.
   it("two equal older Cmds, both owed, import once", async () => {
     const stub = stubNotebook(blank);
     const old = { snapshotEvery, on: notebookMachine("import_notes") };
     const { copy } = await interrupted(stub, old, sent, [requested]);
     stub.sources = drafts;
     // The older host applies the correction, and ends before it imports.
-    await activation(copy, stub, [], { ...old, journalOf: refuseLaterReads });
+    await expect(
+      activation(copy, stub, [], { ...old, interpret: unanswered }),
+    ).rejects.toThrow("the process ended");
     expect(await owed(copy)).toHaveLength(2);
-    const woken = await opened(copy, stub, [], { snapshotEvery });
+    const held = await activation(copy, stub, [], {
+      snapshotEvery,
+      interpret: cells,
+    });
+    if (Result.isFailure(held)) throw held.failure;
+    expect(stub.calls).toBe(1);
+    expect(statusOf(held.success.state, importId)).toBe("pending");
+    const [left, ...more] = await owed(copy);
+    if (left === undefined) throw new Error("the second one should be owed");
+    expect(more).toEqual([]);
+    expect(held.success.errors).toMatchObject([
+      {
+        _tag: "UnresolvedDeliveryNotice",
+        key: importId,
+        delivery: left.id,
+        nextCheck: expect.stringContaining("look in the notebook"),
+      },
+    ]);
+    // The stub counts its calls, so this one is known never to have arrived.
+    await opened(
+      copy,
+      stub,
+      [{ _tag: "import_rejected", importId, source: "second" }],
+      { snapshotEvery, interpret: cells },
+    );
+    // State waits for it no longer, so the next open closes it.
+    await opened(copy, stub, [], { snapshotEvery });
+    expect(await owed(copy)).toEqual([]);
+    expect(stub.calls).toBe(1);
+    const woken = await opened(copy, stub, [requested], { snapshotEvery });
     expect(await measured(copy, stub, importId, woken)).toEqual({
       ...once,
       calls: 2,
@@ -262,10 +318,49 @@ describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
     });
   });
 
+  it("a stop before the answer is kept never imports again unseen", async () => {
+    for (const tag of tags) {
+      const stub = stubNotebook(drafts);
+      const directory = folder();
+      const options = { snapshotEvery, on: notebookMachine(tag) };
+      // The notebook makes the notes, and the log keeps nothing of them.
+      await activation(directory, stub, sent, {
+        ...options,
+        journalOf: refuseAnswers,
+      });
+      expect([stub.calls, idsOf(stub)]).toEqual([1, "7,8"]);
+      expect(await owed(directory)).toHaveLength(1);
+      stub.sources = edited;
+      for (const _ of [1, 2]) {
+        const woken = await opened(directory, stub, [], {
+          ...options,
+          interpret: cells,
+        });
+        expect(woken.errors).toMatchObject([
+          { _tag: "UnresolvedDeliveryNotice", key: importId },
+        ]);
+        expect(statusOf(woken.state, importId)).toBe("pending");
+        expect(stub.calls).toBe(1);
+      }
+      // The person who looked says what the notebook holds, and the next open
+      // closes the delivery.
+      await opened(
+        directory,
+        stub,
+        [{ _tag: "notes_imported", importId, notes: [...stub.notes] }],
+        { ...options, interpret: cells },
+      );
+      const settled = await opened(directory, stub, [], options);
+      expect(await measured(directory, stub, importId, settled)).toEqual(once);
+    }
+  });
+
   it("control: trusting part 1 alone imports again", async () => {
     const twice = { ids: "7,8,9,10", applied: 1, notes: original };
     const lost: [typeof drafts, typeof drafts] = [drafts, edited];
-    expect(await recover("import_notes", [], lost, partOnly)).toEqual({
+    // tea keeps the first answer, and leaves the second import for a person.
+    const owing = [importId];
+    expect(await recover("import_notes", [], lost, partOnly, owing)).toEqual({
       ...twice,
       calls: 2,
     });
@@ -274,11 +369,12 @@ describe.each(runs)("import $importId, a checkpoint every $snapshotEvery", ({
       [requested],
       [blank, drafts],
       partOnly,
+      owing,
     );
     expect(corrected).toEqual({ ...twice, calls: 3 });
-    // The part is gone only where a checkpoint has passed it.
-    const evicted = await recover("import_notes_once", [later], lost, partOnly);
-    expect(evicted.calls).toBe(snapshotEvery === 1 ? 2 : 1);
+    // A checkpoint past the part does not hide it.
+    const passed = await recover("import_notes_once", [later], lost, partOnly);
+    expect(passed.calls).toBe(1);
   });
 });
 

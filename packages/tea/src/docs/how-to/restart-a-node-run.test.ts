@@ -151,15 +151,25 @@ describe(
       });
       expect(after.owed).toBe("text-1");
       expect(after.counts).toBe(
-        "4 commands, 7 handler calls, 2 listener starts, 4 receiver writes",
+        "4 commands, 5 handler calls, 2 listener starts, 4 receiver writes",
       );
-      expect(run.handlers().slice(4)).toEqual(["note-2", "note-3", "text-1"]);
+      // Only the note the receiver does not have reaches the handler.
+      expect(run.handlers().slice(4)).toEqual(["note-3"]);
+      expect(wake.stdout).toContain(
+        "note-2: already written, so only its receipt is kept",
+      );
+      expect(wake.stdout).toContain(
+        "text-1: cannot be looked up, so not sent again",
+      );
       expect(run.listeners()).toHaveLength(2);
       expect(run.writes()).toEqual(["note-1", "note-2", "text-1", "note-3"]);
 
       // What cannot be looked up is never sent again, however often it wakes.
-      expect(run.call("wake").status).toBe(0);
-      expect(run.handlers().slice(7)).toEqual(["text-1"]);
+      const again = run.call("wake");
+      expect(again.status).toBe(0);
+      expect(again.stdout).toContain("text-1: cannot be looked up");
+      expect(printed(again.stdout, "after the wake").owed).toBe("text-1");
+      expect(run.handlers()).toHaveLength(5);
       expect(run.writes()).toHaveLength(4);
     });
 
@@ -187,12 +197,18 @@ describe(
       expect(wake.stderr).toContain("written twice: note-2");
     });
 
-    it("fails on a text sent again by a handler that ignores what was tried", () => {
+    it("fails on a text sent again when `ask` guesses that it never landed", () => {
       const run = freshRun();
       run.call("start");
-      const wake = run.call("wake", broken("tried.has(id)", "false"));
+      const wake = run.call(
+        "wake",
+        broken(
+          'if (to === "phone")',
+          'if (to === "phone") return { _tag: "cannot_land" }; else if (false)',
+        ),
+      );
       expect(wake.status).toBe(1);
-      expect(wake.stderr).toContain("written twice: note-2, text-1");
+      expect(wake.stderr).toContain("written twice: text-1");
     });
 
     // `text-1` is answered, and the process dies before its confirmation is logged.
@@ -221,15 +237,38 @@ describe(
       expect(receiptOf(after.state)).toBe("receipt-text-1");
       expect(after.owed).toBe("nothing");
       expect(after.counts).toBe(
-        "4 commands, 6 handler calls, 2 listener starts, 4 receiver writes",
+        "4 commands, 5 handler calls, 2 listener starts, 4 receiver writes",
       );
-      expect(run.handlers().slice(4)).toEqual(["note-2", "note-3"]);
+      expect(run.handlers().slice(4)).toEqual(["note-3"]);
       expect(run.writes()).toEqual(["note-1", "note-2", "text-1", "note-3"]);
 
       // Confirmed for good: the next wake only listens.
       expect(run.call("wake").status).toBe(0);
-      expect(run.handlers()).toHaveLength(6);
+      expect(run.handlers()).toHaveLength(5);
       expect(run.writes()).toHaveLength(4);
+    });
+
+    it("sends a text once when it was logged and not yet applied, for nobody had", () => {
+      const run = freshRun();
+      // The process dies on its way in: the text never leaves, and the step that
+      // would have issued it is not on the log.
+      const lost = broken(
+        '"text-1": "process dies before the reply"',
+        '"text-1": "lost on the way"',
+      );
+      run.call("start", lost);
+      expect(run.writes()).toEqual(["note-1", "note-2"]);
+      expect(run.cut(1)).toEqual(["applied"]);
+      const look = printed(run.call("inspect").stdout, "first look");
+      expect(look.owed).toBe("note-2, note-3");
+
+      const wake = run.call("wake");
+      expect(wake.stderr).toBe("");
+      expect(wake.stdout).not.toContain("text-1: cannot be looked up");
+      const after = printed(wake.stdout, "after the wake");
+      expect(after.owed).toBe("nothing");
+      expect(receiptOf(after.state)).toBe("receipt-text-1");
+      expect(run.writes().filter((key) => key === "text-1")).toHaveLength(1);
     });
 
     it("leaves that text owed for ever when restore ignores its receipt", () => {
