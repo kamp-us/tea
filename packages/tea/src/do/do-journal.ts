@@ -165,24 +165,11 @@ function append(
   }
 }
 
-/** Limit adjacent record positions, rather than SQL parts, so split records remain whole. */
-function readEntries(
-  sql: SqlStorage,
-  stream: string,
-  after: number,
-  limit: number,
-): JournalRead | JournalRefusal {
+/** Only the current record needs its raw parts. Consume the cursor synchronously. */
+function decodeRows(rows: SqlStorageCursor<Row>): JournalEntry[] {
+  const entries: JournalEntry[] = [];
+  let row = rows.next();
   try {
-    sql.exec(SCHEMA);
-    const rows = sql.exec<Row>(
-      "SELECT seq, part, record FROM tea_journal WHERE stream = ? AND seq > ? AND seq <= ? ORDER BY seq, part",
-      stream,
-      after,
-      Math.max(0, Math.floor(after)) + limit,
-    );
-    const entries: JournalEntry[] = [];
-    // Consume the cursor synchronously. Only the current record needs its raw parts.
-    let row = rows.next();
     while (!row.done) {
       const { seq } = row.value;
       if (typeof seq !== "number")
@@ -199,6 +186,33 @@ function readEntries(
       } while (!row.done && row.value.seq === seq);
       entries.push({ seq, record: textOf(seq, pieces) });
     }
+  } catch (error) {
+    // workerd holds a read lock until the cursor is exhausted. A later SQL
+    // error still takes precedence over corruption, as with an eager read.
+    if (error instanceof Corrupt) {
+      while (!row.done) row = rows.next();
+    }
+    throw error;
+  }
+  return entries;
+}
+
+/** Limit adjacent record positions, rather than SQL parts, so split records remain whole. */
+function readEntries(
+  sql: SqlStorage,
+  stream: string,
+  after: number,
+  limit: number,
+): JournalRead | JournalRefusal {
+  try {
+    sql.exec(SCHEMA);
+    const rows = sql.exec<Row>(
+      "SELECT seq, part, record FROM tea_journal WHERE stream = ? AND seq > ? AND seq <= ? ORDER BY seq, part",
+      stream,
+      after,
+      Math.max(0, Math.floor(after)) + limit,
+    );
+    const entries = decodeRows(rows);
     const last = entries.at(-1);
     return {
       _tag: "read",
