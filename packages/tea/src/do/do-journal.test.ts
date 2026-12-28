@@ -15,7 +15,7 @@
  * Cloudflare, "Storage API": "If callback() throws an exception, the transaction will be rolled
  * back." Cloudflare, "Pricing": "Rows written ... $1.00 / million rows".
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   clipsLargeRecords,
   type Driver,
@@ -217,10 +217,12 @@ describe(
       expect(reopened.tally.rowsWritten).toBe(0);
     });
 
-    it("bytes that are not UTF-8, and a record that lost a part, are journal_corrupt", async () => {
+    it("finishes the SQL read before reporting a missing part or invalid UTF-8 as journal_corrupt", async () => {
       const fake = fakeDoSqlStorage();
       const journal = doJournal(fake.storage, { partBytes: 4 });
-      await journal.append(stream, ["abcdefghij", "k"]);
+      // Leave records after each fault, even after reading a row ahead.
+      await journal.append(stream, ["abcdefghij", "k", "l", "m"]);
+      const exec = vi.spyOn(fake.storage.sql, "exec");
       fake.db.exec("DELETE FROM tea_journal WHERE seq = 1 AND part = 1");
       expect(await journal.read(stream, 0)).toMatchObject({
         _tag: "journal_corrupt",
@@ -232,6 +234,11 @@ describe(
       expect(await journal.read(stream, 0)).toMatchObject({
         _tag: "journal_corrupt",
       });
+      // workerd holds a read lock while a cursor still has rows.
+      for (const result of exec.mock.results) {
+        if (result.type === "return")
+          expect(result.value.next().done).toBe(true);
+      }
     });
 
     it("an empty record, a BOM and a NUL come back as written", async () => {
