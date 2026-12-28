@@ -2,14 +2,16 @@ import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { packs } from "../doc-links";
 import {
   exampleHome,
   loadReferenceInputs,
+  REFERENCE_DIR,
   type ReferenceInputs,
   recommendedSymbols,
   renderReferenceDocs,
+  writeReferenceDocs,
 } from "../reference/generate-reference";
 import { type Rule, rules } from "./rules";
 
@@ -17,6 +19,7 @@ const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const AGENTS = join(ROOT, "AGENTS.md");
 const README = join(ROOT, "docs/README.md");
 const WRITE = process.env.TEA_DOCS_WRITE === "1";
+const VERSIONED = process.env.TEA_DOCS_WRITE === "versioned";
 const pkg = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8"));
 
 async function readDocs(dir = "docs"): Promise<Map<string, string>> {
@@ -34,8 +37,8 @@ async function readDocs(dir = "docs"): Promise<Map<string, string>> {
   return pages;
 }
 
-const docs = await readDocs();
 const inputs = await loadReferenceInputs();
+let docs: ReadonlyMap<string, string>;
 const h1 = (text: string) => text.match(/^# (.+)$/m)?.[1];
 
 function renderIndex(): string {
@@ -206,18 +209,34 @@ function rowWith(index: string, text: string): string {
   return rows[0] ?? "";
 }
 
+async function writeGuide() {
+  docs = await readDocs();
+  await writeFile(AGENTS, renderAgents(), "utf8");
+  const readme = await readFile(README, "utf8");
+  await writeFile(README, renderReadme(readme), "utf8");
+}
+
 // Its proofs compile the package's export map as one TypeScript program: a second alone, and past
 // the 5s default when the whole workspace shares the CPU (#575).
 describe("coding agent guide", { timeout: 60_000 }, () => {
-  describe.runIf(WRITE)("regenerate (TEA_DOCS_WRITE=1)", () => {
-    it("writes AGENTS.md and the task table of docs/README.md", async () => {
-      await writeFile(AGENTS, renderAgents(), "utf8");
-      const readme = await readFile(README, "utf8");
-      await writeFile(README, renderReadme(readme), "utf8");
-    });
-  });
+  it.runIf(WRITE)(
+    "writes AGENTS.md and the task table of docs/README.md",
+    writeGuide,
+  );
 
-  describe.skipIf(WRITE)("proofs", () => {
+  it.runIf(VERSIONED)(
+    "writes the versioned reference and both indexes",
+    async () => {
+      // Use one TypeDoc model. The guide must see the files the writer just added or removed.
+      await writeReferenceDocs(REFERENCE_DIR, renderReferenceDocs(inputs));
+      await writeGuide();
+    },
+  );
+
+  describe.skipIf(WRITE || VERSIONED)("proofs", () => {
+    beforeAll(async () => {
+      docs = await readDocs();
+    });
     it("every use resolves through the export map and its source entry's exports", () => {
       const entries = new Map<string, string>();
       for (const rule of rules) {
