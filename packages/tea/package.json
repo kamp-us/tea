@@ -26,6 +26,7 @@
   ],
   "files": [
     "dist",
+    "examples/saved-answers-effect.ts",
     "docs",
     "examples/live-search.ts",
     "examples/live-search-walk.ts",
