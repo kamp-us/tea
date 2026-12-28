@@ -173,6 +173,8 @@ export const FENCE = /```(\w+)\n([\s\S]*?)```/g;
 
 /** One command the page ran whose output it goes on to state. */
 export interface Printed {
+  /** The reader's active file at this output, where a following diff applies. */
+  readonly file: string;
   readonly command: string;
   readonly printed: string;
   readonly pageSays: string;
@@ -182,16 +184,18 @@ export interface Printed {
  * Follow the page in the directory `cwd`, block by block, with `tea` the
  * directory `buildTea` filled. A command that fails rejects, and so does a diff
  * that does not apply. What the page says each run prints is returned beside
- * what it printed.
+ * what it printed. To continue in a copy of the folder after an output block,
+ * pass that output as `after`.
  */
 export async function follow(
   markdown: string,
   cwd: string,
   tea: string,
+  after?: Printed,
 ): Promise<Printed[]> {
   const stated: Printed[] = [];
-  let last: { command: string; printed: string } | undefined;
-  let file = UNNAMED_PAGE_FILE;
+  let last: Pick<Printed, "command" | "printed"> | undefined = after;
+  let file = after?.file ?? UNNAMED_PAGE_FILE;
   for (const [, lang, body = ""] of markdown.matchAll(FENCE)) {
     if (lang === "ts") {
       const marker = FILE_MARKER.exec(body);
@@ -209,7 +213,7 @@ export async function follow(
     else if (lang === "text") {
       if (last === undefined)
         throw new Error("the page states an output before it runs anything");
-      stated.push({ ...last, pageSays: body });
+      stated.push({ ...last, file, pageSays: body });
     } else
       throw new Error(`the page has a \`${lang}\` block nothing here acts on`);
   }
