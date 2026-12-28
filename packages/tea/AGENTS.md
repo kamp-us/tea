@@ -1,6 +1,6 @@
 # @kampus/tea for coding agents
 
-Version: 0.44.0
+Version: 0.45.0
 Use the docs and types shipped in this package: `node_modules/@kampus/tea/docs/` and `node_modules/@kampus/tea/dist/**/*.d.ts`.
 The API changed between versions. Prefer these files over memory, external docs and other copies of tea.
 IMPORTANT: Prefer retrieval-led reasoning over pre-training-led reasoning. Read the relevant page before writing code.
