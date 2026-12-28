@@ -34,6 +34,23 @@ Consult the [roadmap](ROADMAP.md) for priorities. For Tea API changes, follow th
 For a new machine, start from a [type-checked example](packages/tea/examples/order.ts).
 Regenerate reference pages with `pnpm --filter @kampus/tea docs:reference`.
 
+## Running tests
+
+While iterating, pass the changed test file to Vitest from the root, for example
+`pnpm exec vitest run packages/tea/src/node/file-lock.test.ts`. This keeps the workspace
+config and runs each project that owns the file. Take turns on full suites across
+worktrees. Each Vitest run sizes its own worker pool for the machine.
+
+In a restricted shell, check that Node can read system uptime for file locks and
+open a local socket for the WebSocket tests before spending a full run on them.
+
+```sh
+node -e 'require("node:os").uptime(); require("node:net").createServer().listen(0, "127.0.0.1", function () { this.close() })'
+```
+
+If either call reports `EPERM`, request permission to run the tests with that access.
+Keep the real lock and socket tests in the suite.
+
 ## PRs
 
 Run `pnpm typecheck && pnpm typecheck:test && pnpm lint && pnpm test` from the root before
