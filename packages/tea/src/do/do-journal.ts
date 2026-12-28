@@ -174,28 +174,29 @@ function readEntries(
 ): JournalRead | JournalRefusal {
   try {
     sql.exec(SCHEMA);
-    const rows = sql
-      .exec<Row>(
-        "SELECT seq, part, record FROM tea_journal WHERE stream = ? AND seq > ? AND seq <= ? ORDER BY seq, part",
-        stream,
-        after,
-        Math.max(0, Math.floor(after)) + limit,
-      )
-      .toArray();
+    const rows = sql.exec<Row>(
+      "SELECT seq, part, record FROM tea_journal WHERE stream = ? AND seq > ? AND seq <= ? ORDER BY seq, part",
+      stream,
+      after,
+      Math.max(0, Math.floor(after)) + limit,
+    );
     const entries: JournalEntry[] = [];
-    for (let i = 0; i < rows.length; ) {
-      const seq = rows[i]?.seq;
+    // Consume the cursor synchronously. Only the current record needs its raw parts.
+    let row = rows.next();
+    while (!row.done) {
+      const { seq } = row.value;
       if (typeof seq !== "number")
         throw new Corrupt("A stored row has no position");
       const pieces: Uint8Array[] = [];
-      for (let part = 0; rows[i]?.seq === seq; part++, i++) {
-        const piece = rows[i]?.record;
-        if (rows[i]?.part !== part || !(piece instanceof ArrayBuffer))
+      do {
+        const { part, record } = row.value;
+        if (part !== pieces.length || !(record instanceof ArrayBuffer))
           throw new Corrupt(
             `Record ${seq} of the stream has a missing or invalid part`,
           );
-        pieces.push(new Uint8Array(piece));
-      }
+        pieces.push(new Uint8Array(record));
+        row = rows.next();
+      } while (!row.done && row.value.seq === seq);
       entries.push({ seq, record: textOf(seq, pieces) });
     }
     const last = entries.at(-1);
