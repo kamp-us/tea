@@ -45,7 +45,7 @@ export type KitOptions = {
   readonly replay?: { readonly id: KitCase; readonly path: string };
 };
 type Batch = readonly [string, ...string[]];
-type JournalModel = Map<string, readonly string[]>;
+type JournalModel = Map<string, string[]>;
 type History = readonly {
   readonly stream: string;
   readonly batches: readonly Batch[];
@@ -115,13 +115,17 @@ const modelRead = (
       message: "Journal read limit must be a positive integer or Infinity",
     };
   const records = model.get(stream) ?? [];
+  const start = records.findIndex((_, i) => i + 1 > after);
   return {
     _tag: "read",
     head: records.length,
-    entries: records
-      .map((record, i) => ({ seq: i + 1, record }))
-      .filter((entry) => entry.seq > after)
-      .slice(0, limit),
+    entries:
+      start < 0
+        ? []
+        : records.slice(start, start + limit).map((record, i) => ({
+            seq: start + i + 1,
+            record,
+          })),
   };
 };
 const modelAppend = (
@@ -235,24 +239,24 @@ const scriptArbitrary: fc.Arbitrary<KitScript> = fc.record({
 });
 // Rotate all three shapes across first/interior/last and singleton positions
 // over the three fixed runs; each timed pair still appends identical text.
+const scaleRecords = [
+  (i: number) =>
+    JSON.stringify({ value: i, pad: "x".repeat(80), unicode: "半🌱" }),
+  () => noncanonical,
+  () => nonJson,
+];
 const scaleBatch = (count: number, variant: number): Batch => {
   const record = (i: number) =>
-    [
-      JSON.stringify({ value: i, pad: "x".repeat(80), unicode: "半🌱" }),
-      noncanonical,
-      nonJson,
-    ][(i + variant) % 3] ?? nonJson;
+    scaleRecords[(i + variant) % scaleRecords.length]?.(i) ?? nonJson;
   return [
     record(0),
     ...Array.from({ length: count - 1 }, (_, i) => record(i + 1)),
   ];
 };
 
-function difference(
-  actual: unknown,
-  expected: unknown,
-  path = "answer",
-): string | undefined {
+// Compare the same own enumerable fields as Object.entries. Build the path
+// only while returning a mismatch, never for the thousands of matching rows.
+function difference(actual: unknown, expected: unknown): string | undefined {
   if (Object.is(actual, expected)) return;
   if (
     typeof actual !== "object" ||
@@ -260,22 +264,33 @@ function difference(
     typeof expected !== "object" ||
     expected === null
   )
-    return `${path}: expected ${fc.stringify(expected)}, received ${fc.stringify(actual)}`;
-  const left = new Map(Object.entries(actual));
-  const right = Object.entries(expected);
+    return `: expected ${fc.stringify(expected)}, received ${fc.stringify(actual)}`;
+  const fields = Object.entries(actual);
   if (
     Array.isArray(actual) &&
     Array.isArray(expected) &&
     actual.length !== expected.length
   )
-    return `${path}.length: expected ${expected.length}, received ${actual.length}`;
-  for (const [key, value] of right) {
-    if (!left.has(key)) return `${path}.${key}: missing`;
-    const diff = difference(left.get(key), value, `${path}.${key}`);
-    if (diff) return diff;
+    return `.length: expected ${expected.length}, received ${actual.length}`;
+  const right = expected as Record<string, unknown>;
+  const expectedKeys = Object.keys(right);
+  let byName: Map<string, unknown> | undefined;
+  let index = 0;
+  for (const key of expectedKeys) {
+    const next = fields[index++];
+    let value: unknown;
+    if (next?.[0] === key) value = next[1];
+    else {
+      // Drivers may enumerate keys in any order. Index them only once.
+      byName ??= new Map(fields);
+      if (!byName.has(key)) return `.${key}: missing`;
+      value = byName.get(key);
+    }
+    const diff = difference(value, right[key]);
+    if (diff) return `.${key}${diff}`;
   }
-  if (left.size !== right.length)
-    return `${path}: expected ${right.length} fields/items, received ${left.size}`;
+  if (fields.length !== expectedKeys.length)
+    return `: expected ${expectedKeys.length} fields/items, received ${fields.length}`;
 }
 class ScriptFailure extends Error {
   constructor(
@@ -302,10 +317,17 @@ async function withModel(
   const model: JournalModel = new Map(
     script.history.map(({ stream }) => [stream, []]),
   );
+  // Each history owns its model. Extend it in place so singleton appends
+  // do not copy the entire stream on every step.
+  const commit = (stream: string, records: Batch) => {
+    const history = model.get(stream) ?? [];
+    for (const record of records) history.push(record);
+    model.set(stream, history);
+  };
   let bytesMustStay = false;
   const equal = (actual: unknown, expected: unknown) => {
     const diff = difference(actual, expected);
-    if (diff) throw new ScriptFailure([...calls], diff);
+    if (diff) throw new ScriptFailure([...calls], `answer${diff}`);
   };
   const open = async () => {
     calls.push("open()");
@@ -385,7 +407,7 @@ async function withModel(
       fixture.interruptAt(undefined);
       if (ack._tag === "appended" || ack._tag === "journal_conflict") {
         equal(ack, wanted);
-        if (ack._tag === "appended") model.set(stream, [...prior, ...records]);
+        if (ack._tag === "appended") commit(stream, records);
       } else {
         if (!interrupted || ack._tag !== "journal_io") equal(ack, wanted);
         await reopen();
@@ -401,7 +423,7 @@ async function withModel(
           ack.uncertain &&
           !difference(recovered, whole)
         )
-          model.set(stream, [...prior, ...records]);
+          commit(stream, records);
         else equal(recovered, unchanged);
       }
       return elapsed;
@@ -470,7 +492,7 @@ async function withModel(
               : { _tag: "journal_conflict", expected, head: wanted.head },
           );
         });
-        model.set(stream, [...(model.get(stream) ?? []), ...records]);
+        commit(stream, records);
         await read(stream, 0);
         if (separate) for (const reader of readers) await close(reader);
       },
