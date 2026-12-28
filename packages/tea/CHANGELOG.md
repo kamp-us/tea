@@ -1,5 +1,183 @@
 # @kampus/tea
 
+## 0.45.0
+
+### Minor Changes
+
+- 468d38b: **Breaking (`./effect`):** a booted run has `send`, and `tell` is removed from `@kampus/tea/effect`.
+
+  The run knows which machine it runs, so you no longer pass it. Call the run `ready` gives:
+
+  ```ts
+  // before
+  import { run, tell } from "@kampus/tea/effect";
+  const worker = yield * (yield * run(machine, handlers)).ready;
+  yield * tell(machine, worker, msg);
+
+  // after
+  import { run } from "@kampus/tea/effect";
+  const worker = yield * (yield * run(machine, handlers)).ready;
+  yield * worker.send(msg);
+  ```
+
+  - `send(msg)` is an Effect, as `tell` was. Nothing is checked or queued until it runs: one made before a `stop()` and run after it answers `"stopped"`. In `spawn`, write `notify: parentRun.send(msg)`.
+  - It answers what `tell` did: `"stopped"` first, then `"no_cell"`, else `"queued"`. It never fails, and `TellAnswer` keeps its name. A failure after `"queued"` still reaches the receiver's `onError`.
+  - `send` is bound to its run, so a detached `send` and a spread of the run both work.
+  - The handle `run` yields has no `send`. Wait for `ready`, which now succeeds with an object of its own and no longer with that same handle.
+  - A handle cast past its type (`{} as EffectRun<S, M>`) throws JavaScript's `TypeError` at the call, before there is an Effect. `tell` gave an Effect that died with "`tell` needs a run handle from `run`".
+  - `send` checks the State, not the shape of the Msg. Validate a Msg from outside the program before you send it.
+
+- d0fdbd1: **Additive (declaration only): `eventSourcedStore` takes an optional `guard`, and `./persistence` exports its type, `LogGuard`.** A host that must run its own check around a logged store, such as that it still holds a lease, passes `guard` instead of wrapping the store. It runs once around each operation: reads the store answers from memory (`Cmd.answers(ctx).kept`), `logState` and `readLog()`, writes, and a save the log already keeps. What it throws reaches the caller as thrown, or as the `cause` of the engine's error; refusing a read or a repeated save, before or after a restart, does not end the run's writes. A Cmd whose read was refused before its cell ran stays owed; a repeat of its input's `id` runs it, or confirms it when its `loggedCmd` finds the State no longer asks for it. It may run a failed operation again after it reads its lease again: the retry recovers an append whose reply was lost, and a `StoreConflictError` is final.
+
+  A wrapper that listed the store's methods lost the store's in-memory view, so the engine read the whole log for every owed Cmd: 128 inputs read 82,048 entries, and the same run with `guard` reads none after boot. A wrapper that spread the store kept the view, and its checks never ran for a read the view answered. Neither ran its checks for a save repeated in the same activation, which the engine answers itself. [Guard every operation of a logged store](https://github.com/kamp-us/tea/blob/main/packages/tea/docs/how-to/guard-a-logged-store.md) names both.
+
+  **Breaking for a logged store you wrote yourself:** `appendMessage` must answer a repeat with the message's actual position. When it answers `appended: false`, the engine now tells a message still to be applied from a settled repeat by `entry.seq`, and no longer reads the log to find out. For a message the log keeps, pending or applied, answer the exact position of its first admission; answer `0` only for a settled repeat whose message the store has dropped. A store that answered `0`, or another position, for a message still pending used to have it applied after that read; now this run skips it. `eventSourcedStore` already answers this way, so a host that uses it changes nothing.
+
+  **One change for any logged store, with a `guard` or without.** When the read before a Cmd is handed out fails, a repeat of its input's `id` hands that Cmd out. Before, the repeat failed with the first error until the run was opened again. A repeat that cannot finish because a write has failed rejects with that write's error, and what it did not start stays owed.
+
+- eec0141: `logOwed(store)` gives the deliveries a log still owes, the same entries in the same order as `logLedger(await store.readLog()).surviving()`, read from the newest checkpoint and the frames after it instead of from the whole log. It starts no handler, and each Cmd is as the log stores it. A host that asks on every alarm or poll whether a run owes anything pays for the checkpoint and its tail, not the length of the log. A log whose newest checkpoint cannot be used, or a store that is not made by `eventSourcedStore`, is read whole, and a log nothing has written to owes nothing.
+- eec0141: `logSteps(machine, store, { fromSeq, toSeq })` gives the rows `logUpdates` gives, one at a time, read from a window of the store's journal instead of from `readLog()`, which holds the whole log. It starts at the newest checkpoint at or before `fromSeq` whose State the schema accepts, else at the birth, and stops after `toSeq`. Over a journal with `ranged: true`, as tea's own are, a read holds the State it is folding, a page of four frames and the messages admitted and not yet applied: 0.2 MB at the most in one measurement, every step of a 24 MB log on `memoryJournal`. Any other journal answers each page with the whole rest of the log. For its lifetime the store also keeps two numbers for each frame it read to find a checkpoint. It finds the checkpoint from the `checkpointAt` each frame already carries, so it reads any log written by 0.42 or later and the log's format is unchanged. Each row is a `StoredLogUpdate`, a new exported type: a `logUpdates` row that also carries `messageBytes` and `bytes`, the UTF-8 bytes the journal holds for the step's message and for the step, its message and the commit that applied it. `logStepCount(store)` says how many steps the log has applied, reading from the newest checkpoint on, and `logBirth(store)` gives the State the log was born with, the provenance its birth recorded and the bytes its frame holds, reading the first frame alone. A store that is not made by `eventSourcedStore` refuses `logSteps` and `logBirth`. A store with a `guard` asks it before each of these reads the journal; `logSteps` asks before every step it gives, one already in memory included, and holds nothing between steps. `logUpdates` and `logSteps` share one fold; `logUpdates` is unchanged.
+- 21218cf: **Breaking:** On a store that keeps a log (`eventSourcedStore`), every `interpret` cell says what a restart may do with a request whose reply never came back. Before this, a wake always sent it again, which could start a second build or make a second charge.
+
+  Wrap each cell with the new `recover(handler, choice)` from `@kampus/tea/promise` or `@kampus/tea/effect`. The choice is `{ _tag: "repeat" }` when a second send is harmless, `{ _tag: "receipt", key }` when the receiver keeps the key, the input and its first outcome in one write, `{ _tag: "query", key, withinMs, ask }` when it can say what became of a key, or `{ _tag: "hold", key, check }` when none of these is true. A cell without one does not compile in `run`, an agent's `run` or `useMachine`, where the store's own type says it keeps a log. A store typed plain `Store`, an agent whose tools are typed only as a list, `createAgentHost` and JavaScript are refused at start with `RecoveryUndeclaredError`, before anything is loaded or sent. Runs on other stores change nothing.
+
+  Both engine entries also export the types `RecoveryChoice` (what a cell declares), `RecoveryAnswer` (what `ask` resolves to) and `RecoveryDeclared` (a cell that declares one), and the class `UnresolvedDeliveryNotice`; `@kampus/tea/agent` exports the type `ModelRecovery`. The declaration is one extra property on the cell, so a cell that has none is still a cell everywhere else.
+
+  Work that a restart cannot settle stays owed and is reported to `onError` as an `UnresolvedDeliveryNotice` with its key and what to check, while the rest of the run goes on. A receiver's answer that the Cmd's schemas refuse counts as no answer, and so does a throw from a handler called again: it is reported with its key and no longer rejects `ready`. An answer the log already keeps stands: one that contradicts it, returned or dispatched, is not folded. What a handler's first call returns or throws still settles it, but its `key` is read before it is sent, and one that throws, is empty or is not a string fails that dispatch with nothing sent, which ends an agent's `run` at once with the operation and the cause. The first answer is found however many checkpoints ago it was kept, by going back along them once a wake to the step that issued the work. `Cmd.answers(ctx).kept(part)` finds such an answer too, and so does a dispatch with `answerTo`, which then confirms the work and folds no second reply. `owed()` works from a tool built by another installed copy of tea. A handler called again that returns `owed()` is reported too. Only `ask` has a time limit, so give a `repeat` or `receipt` handler's request one of its own: one that never returns holds up the boot.
+
+  `autoBoot` and `bootResume` from `@kampus/tea/do` dispatch nothing while the run's log has handed out or holds work. Before this they asked for it again beside the engine, which could call a held tool twice.
+
+  For an agent, declare `recovery` on each `tool()` and `modelRecovery` on `defineAgent`; a wrapper passed to `.with` declares again with `recover`. A tool handler is now handed `call`, whose `id` and `callId` make a key for the receiver, and may return `owed()` when it does not know what became of its request. A run that waits on such a call rejects with a `DriveStalledError` that names it, without waiting for `deadlineMs`. `DriveFailedError` names one the run left behind.
+
+- ed6bd41: **Breaking (`./promise`):** a booted run has `send`, and `tell` is removed from `@kampus/tea/promise`.
+
+  The run knows which machine it runs, so you no longer pass it. Call the run `ready` gives:
+
+  ```ts
+  // before
+  import { run, tell } from "@kampus/tea/promise";
+  const worker = await run(machine, handlers).ready;
+  tell(machine, worker, msg);
+
+  // after
+  import { run } from "@kampus/tea/promise";
+  const worker = await run(machine, handlers).ready;
+  worker.send(msg);
+  ```
+
+  - `send` answers what `tell` did, at the call: `"stopped"` first, then `"no_cell"`, else `"queued"`. `TellAnswer` keeps its name. A failure after `"queued"` still reaches the receiver's `onError`.
+  - `send` is bound to its run, so a detached `send` and a spread of the run both work.
+  - The handle `run` returns has no `send`. Wait for `ready`, which now resolves to an object of its own and no longer to that same handle.
+  - `Run` no longer carries tea's private line key in its type.
+  - A handle cast past its type (`{} as Run<S, M>`) throws JavaScript's `TypeError` at the call, where `tell` threw "`tell` needs a run handle from `run`".
+  - `send` checks the State, not the shape of the Msg. Validate a Msg from outside the program before you send it.
+
+  `tell` leaves `@kampus/tea/effect` in the same release, for the same `send`.
+
+- 7d868e2: **Breaking:** a Msg runs only a handler that is an own property of the machine's `update` table, or of the state's own row in it. A handler or row that `update` inherited used to run. It is now refused with `NoCellError` by `applyCell`, `tryApplyCell`, both engines' `run`, and every fold and replay. This is what stops a Msg tagged `toString`, or a State with that tag, from reaching the method every object inherits. A handler you declare under such a name runs, and a handler or row declared as a non-enumerable property still counts.
+
+  You are affected if a table or a row is a class instance, a subclass, or made with `Object.create`. Name every function it needs as an own entry:
+
+  ```ts
+  // Before: `edit` is inherited from `baseRow`, so it is now refused.
+  const open = Object.assign(Object.create(baseRow), { close });
+
+  // After: each handler is an own entry.
+  const open = { edit: baseRow.edit, close };
+  ```
+
+  Spreading the object that inherits, `{ ...open }`, does not help: a spread copies own enumerable properties only, so it leaves out inherited handlers and every class method. A whole inherited row is moved the same way: `{ ...rows, closed: rows.closed }`. Make this change before you deploy the upgrade to a host with stored runs. A log store wakes a run by folding its stored messages through `update`, so a stored message that an inherited handler applied makes the wake refuse until the table declares that handler.
+
+  `acceptedTypes`, `acceptsOf`, `describeMachine`, `msgKeysOf` and `toMermaid` list exactly the rows and handlers dispatch uses. They now include non-enumerable ones. `describeMachine`, `msgKeysOf` and `toMermaid` no longer list an entry that is not a function as a Msg type, or an entry such as `closed: null` as a state. `detectUpdateForm` reads a table whose entries are all non-enumerable by the first of them.
+
+  `NoCellError`'s message now says that no handler ran, which row of `update` (or which flat table) to check, and what the state accepts. Its opening, up to the state name, and its `msgType`, `stateName` and `acceptedTypes` are unchanged. The rest of the wording changed, so match on those fields.
+
+- 6c317f2: **Breaking:** `acceptedTypes(machine, "closed")` no longer compiles when the machine's type says its State is tagged. A phase name is not a State value, so the call always answered `[]` for a transitions machine, whatever that phase handles. The error sits on the string and names `acceptsOf`.
+
+  ```ts
+  // Before: compiled, and answered [] for a phase that handles two Msgs.
+  acceptedTypes(doc, "closed");
+
+  // After: ask by phase name, or pass a State value.
+  acceptsOf(doc, "closed"); // ["idle", "reopen"]
+  acceptedTypes(doc, { _tag: "closed" }); // ["idle", "reopen"]
+  ```
+
+  `msgKeysOf(doc)` is the other question: every Msg type the machine handles, across all of its phases.
+
+  An argument that may be a string, such as `Doc | "closed"`, is refused too. Some correct uses can meet the refusal:
+
+  - **A flat reducer whose State is tagged.** Its answer to a string was right, but `Machine` does not record the update form in its type, so the two forms cannot be told apart. Pass the State, or call `acceptsOf`.
+  - **A generic wrapper around a machine whose State is tagged.** An `S` not known to have a `_tag` is refused. Constrain it to `{ _tag: string }` or type it `unknown`.
+  - **A generic wrapper whose machine or State is still a type parameter.** An `S` passed to a `Machine<S, …>`, or to an `M extends Machine<S, …>`, compiles as before. So does an `S` or a `string` passed to an `M extends { update: object }`. An argument whose type TypeScript cannot resolve yet can be refused. For example:
+    - A `Q extends S`, where `S` is not constrained to have a `_tag`. Write the State out: `acceptedTypes<S>(machine, q)`.
+    - A type computed from the machine, such as `StateOf<M>` for a conditional type of your own that reads the State out of `M`. Write it out: `acceptedTypes<StateOf<M>>(machine, state)`.
+    - A `Partial<S>`, or a `string`, passed to a `Machine<S, …>`. Pass the actual State, an `S`.
+
+  Only an inferred argument is checked. A type argument you write is believed, so `acceptedTypes<string>(doc, name)` and `acceptedTypes<{}>(doc, name)` still compile and still answer `[]` for a transitions machine. So does an argument typed `unknown` or `any`.
+
+  Unchanged: a machine whose State is a string or may be one, a bare `{ update }` record, a partial `{ _tag }`, `null` and `undefined`, a union of States, `acceptedTypes<State>(machine, state)`, and what the function returns at runtime.
+
+  The function has two more type parameters now, inferred from the machine; leave them out. Because the machine is inferred, a table written inline in the call may carry keys other than `update` and `__form`, which used to be an excess-property error. A missing `update` or a wrong `__form` is still an error.
+
+- b773194: **Breaking (runtime):** `defineMachine` returns a new object when `update` is a transitions table. It used to return the object you passed in. That object is no longer changed at all, so keep using what `defineMachine` returns: `defineMachine(spec) === spec` is now false, and a field you assign on `spec` afterwards does not reach the machine. The machine has the same prototype and the same properties, declared the same way, and only its `init` is wrapped. It is not frozen, even if `spec` is. A getter still runs on `spec`, so it can read a `#private` field. A method cannot rely on that: one that reads a private field, `init` included, may throw when it is called on the machine or by an engine. Engines already called `init` that way. Defining a machine again still returns that machine, and a flat `Reducer` machine is still the object you passed in.
+
+  **Breaking:** beside a table typed on its own as `Transitions<State, Msg, Cmds>`, a machine's type now says what its definition uses. Its Cmds are the ones the table names, and with no `subs` it has no Sub. Running one takes no `subscribe`, and a mistyped Cmd in `init` is refused. Three calls that compiled before need a change:
+
+  1. Delete a `subscribe` handler for a machine that lists no `subs`. It could never run.
+
+     ```ts
+     run(machine, { interpret, subscribe: { tick } }); // before
+     run(machine, { interpret }); // after
+     ```
+
+  2. Name on the table a Cmd that only `init` starts.
+
+     ```ts
+     const update: Transitions<State, Msg, never> = { … }; // before
+     const update: Transitions<State, Msg, Load> = { … }; // after
+     ```
+
+     `never` and `Cmd<never>` both say "no Cmd", but the table and an annotated `init` now have to say it the same way. A `Transitions<State, Msg, never>` beside an `init` that returns `readonly Cmd<never>[]` is refused: write `readonly never[]`, or leave both annotations out.
+
+  3. Declare the wide type of a variable, an array or a copy that starts with a machine that has no Subs and later holds one that has.
+
+     ```ts
+     const quiet = defineMachine({ init, update });
+     let current = quiet; // before
+     let current: Machine<State, Msg, Load, Sub, unknown> = quiet; // after
+     current = machineWithSubs;
+     ```
+
+  A machine that lists `subs`, or takes its Sub from an annotation, a spread machine, `types` or explicit type arguments, keeps the type it had.
+
+  **Additive (declaration only):** the table names the State, Msg and Cmd types, so `init` needs no return annotation. A phase or a command payload the table does not have is reported at that value, as is a misspelled optional property. `Cmds` can be left out of `Transitions` for a table that emits none.
+
+  **Additive:** beside such a table, `init` may return the State alone when it starts no command: `init: () => ({ _tag: "viewing", text: "" })`. The machine's own `init` still returns `[state, cmds]`, and a tuple you return is passed on as the same array. Two starts need the longer form:
+
+  - A State that is itself an array is written `[state, []]`.
+  - In a call assigned to an annotated `Machine<…>`, a State returned alone needs `init: (): State => …`, and the annotation's Sub is `Sub<never>` rather than `never`. Leaving the annotation out needs neither.
+
+### Patch Changes
+
+- 1db8b90: Add a guide, "Import once with a saved answer", for an Effect handler that must not repeat an import after a lost acknowledgement. The package now ships its runnable program, `examples/import-once-with-a-saved-answer.ts`. The handler saves the notes as answer part 1, and its cell declares `hold`, so a wake never imports again. The host closes a delivery that State already answers, and reports one it still waits for. The guide also shows how to refuse an import id that `z.record` drops from State, and how to audit an older log that may have used it. No API or runtime change.
+- 105e5f0: Extend the "Ignore an answer that arrives too late" guide from Submit to live search, and ship its two example files in the package so you can copy and run them. The guide shows why matching the text alone is not enough, where the Cmd becomes a Sub, and how the types and `replay` catch a wait that has no way out.
+- df77de6: An agent run written by 0.41 or 0.42 no longer asks the model again for a call it stopped waiting on. Those versions logged each owed model call with its whole prompt, and a wake handed such a call to the model as written, even when the run had been cancelled while the call was in flight: the model was asked once more and its answer dropped. A wake now checks a logged full prompt's call id against the call the run is waiting on, as it already did for a prompt kept in the shorter form since 0.43. A call still waited on is made once, with exactly the prompt the log holds. Any other is confirmed without asking the model. The same now holds for a compaction summary (`compact_run`), which every version logs whole: a run cancelled while its summary was being written asked for it again on a wake.
+- 45823a8: Add a how-to for restarting a Node run without repeating a write. It kills a process part way, reads its `fileJournal` log from a new one with `logState` and `logLedger`, then wakes it. Both package indexes find it under "restart". No export, type or runtime behavior changes.
+- df77de6: An agent run resumed from a log answers the request it was born with, even when the host that wakes it passes another one. A wake replays the steps since the last checkpoint, and replaying the run's start took the `input` of the agent doing the waking, so `agent.run("CHANGED", { store })` over a run started with `"Hello"` asked the model for `"CHANGED"` if no checkpoint had been taken since the start, and for `"Hello"` if one had. It is now `"Hello"` either way, as `instructions` already were. A run on an empty store, and a new run started over a finished one, answer the request they are given, as before. So does a saved State whose run had not begun, in a store with no log. A log that holds a birth and no start yet keeps the request it was born with.
+
+  Upgrading: use one empty log per distinct run. Check four kinds of old log in your host before this version wakes them. In the first, a low-level host wrote the birth with `machine("X")`, stopped, and then dispatched the first `agent_start` with `machine("Y")`. Up to 0.44 the model was asked `"Y"`; with no checkpoint since that start, or with it not yet applied, a wake now asks `"X"`, and passing `"Y"` does not change that. The second is one born before 0.41, whose birth saved no input, if its first start is admitted and not yet applied: a wake, `agent.run` included, uses the waking host's input, and no call is owed yet for the automatic refusal to stop. If an `agent_boot` or another message that is not a cancel came before that start, and no checkpoint lies between them, the wake asks the model for nothing, whatever input it is given. The third is one on which a low-level host dispatched `agent_start` for more than one `runId`, or cancelled the run before its first start. A start that replaces another run, or a run cancelled before it started, does not have its input in the log. With no checkpoint since such a start, or with the start admitted and not yet applied, a wake uses the input of the machine doing the waking. The fourth is one that owes a tool call logged before 0.41, with no id: a wake runs the tool, drops its answer and leaves the run `running` with nothing owed, even with the right input. An answer with no id that was admitted and not yet applied, a summary's `compact_ok` too, is dropped and its call repeated. Tea does not refuse any of these wakes; only an owed model call with no call id is refused automatically. Before waking one, match each `runId` the wake will replay or apply, a first start too, to its original input in your own records. A first start is safe only if that input is the one saved at birth. Compare it too with the request in each model call 0.41 or 0.42 logged with its prompt. Since 0.43 the prompt is not logged, so with no checkpoint a record that wrongly names the birth's request cannot be told apart from a right one: use a record made when the run was started. For a start with no input on the log, pass the original to `machine(input)`, and only if it is right for every such start. With no record, one that contradicts the log or its newest checkpoint, any owed call or later answer with no id, or a run you asked for that is not on the log, do not open it: keep its bytes and reconcile it first. [Make a machine durable](https://github.com/kamp-us/tea/blob/main/packages/tea/docs/how-to/make-durable.md) has this check as a function. Keep `compactWhen` and `keepTurns` compatible with a run in progress too, even with the same instructions: a changed `keepTurns` can drop a turn from the transcript with no error.
+
+- 05c56b3: The make-durable guide shows how a logged save recovers when the process dies around its reply: when `loggedCmd.restore` retires the finished work, and when the write may be repeated.
+- 98d1231: `stepLoopMachine`'s update table no longer compiles inside tea unless every phase says what `deadline_passed` does, so a phase added later cannot leave a drive's deadline refused with `NoCellError`. What the machine decides, and its published types, are unchanged.
+- c5b318c: Add two how-to guides about one shared document. `find-a-lost-draft.md` records a removal that loses a draft, replays it to the row at fault and changes only that row. `preview-an-edit.md` previews an edit, asks the machine again on delivery, and tells a refusal from an unchanged State and a dropped message. Both package indexes list them. No export, type or runtime behavior changes.
+- 4236cca: Find an import by task. `docs/README.md` now lists the recommendations `AGENTS.md` lists, from the same records, each with what to call, its constraints, a copyable import and the symbol's own stability: `rowStore` reads `experimental` though `@kampus/tea/persistence` is a battery. New rows cover `acceptedTypes`, `acceptsOf`, `msgKeysOf`, `tryApplyCell`, `applyCellChecked`, `replay`, agent progress, agent tracing and Jev. Reference entries link back to the tasks and print complete examples, including `rowStore` over one SQL row and a Durable Object deadline. Rows whose page shows only fragments say so. No export, type or runtime behavior changes.
+- df77de6: An agent run whose log owes a model call with no call id, as 0.40.1 wrote them, for a turn or for a compaction summary, now refuses to wake with a `StoreRefusedError` instead of asking the model again. Without the id nothing says whether the run still waits on that call. The wake asked the model anyway, dropped the answer for the id it lacked and confirmed the call, so an active run was left `running` with nothing owed. The refusal comes before anything is replayed or written: the log keeps every byte and the call stays owed. The error names the delivery and says how to reconcile it: keep the log unchanged, read the call and its whole prompt from `logLedger(await store.readLog()).surviving()`, check your own records and the model provider's for whether it was answered, and only then carry the work on in a new run. Do not send the call again on the error alone. `logUpdates` still reads such a log, but do not go by the State it shows: it can leave out answers that were logged without an id, so a run whose owed prompt holds two turns can show none. The refusal holds when an app has two installs of tea and runs an agent built by one on the engine and store of the other, if both installs have this fix.
+
+  Reading such a log across two installs works too. `logUpdates` or `logState` from one install, given an agent built by the other, threw `structuralHash received an unsupported deps value of type "symbol"` where the log held an answer 0.40.1 applied with no id. It now gives what it gives with one install: the same steps from `logUpdates`, and from `logState` the same State or the same `StoreRefusedError`. Upgrade both installs: with only one on this version, the refusal does not run and the read still throws.
+
+- 465692e: Add a guide to upgrading a logged Effect host from 0.40.1, and ship its runnable example, `examples/saved-answers-effect.ts`, in the package. The example runs a program of two outside operations and does not repeat one whose answer the log holds. The guide also gives a one-time hand-over for a 0.40.1 log, checked against the receiver's records.
+
 ## 0.44.0
 
 ### Minor Changes
