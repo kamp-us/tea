@@ -126,11 +126,13 @@ describe("a job the verdict lets skip starts only on changes' answer", () => {
     }
   });
 
-  it("changes reads the whole history, for the pull request's merge base and the group's base", () => {
+  it("changes keeps history for the pull request and the queue, and needs only the tip for a push", () => {
     const checkout = jobs.changes.steps.find((step) =>
       String(step.uses).startsWith("actions/checkout"),
     );
-    expect(checkout.with["fetch-depth"]).toBe(0);
+    expect(compact(checkout.with["fetch-depth"])).toBe(
+      "github.event_name=='push'&&1||0",
+    );
   });
 
   it("changes gets the base and head of the pull request and of the merge group", () => {
