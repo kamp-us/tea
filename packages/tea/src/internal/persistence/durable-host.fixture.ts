@@ -1,4 +1,5 @@
 /** Shared crash contract: engines translate only their handler and handle doors. */
+import assert from "node:assert/strict";
 import fc from "fast-check";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
@@ -151,23 +152,29 @@ export async function execute(
     uploaded: expected,
   });
   const admitted = log.records.flatMap(({ record }) =>
-    record._tag === "message" ? [record.msg] : [],
+    record._tag === "message" ? [record] : [],
   );
   expect(
-    admitted.filter((msg) => msg._tag === "picked").map((msg) => msg.file),
+    admitted
+      .filter(({ msg }) => msg._tag === "picked")
+      .map(({ msg }) => msg.file),
   ).toEqual(expected);
   expect(
-    admitted.filter((msg) => msg._tag === "uploaded").map((msg) => msg.file),
+    admitted
+      .filter(({ msg }) => msg._tag === "uploaded")
+      .map(({ msg }) => msg.file),
   ).toEqual(expected);
   expect([...receipts]).toEqual(expected);
-  const messages = log.records.flatMap(({ record }) =>
-    record._tag === "message" ? [record.id] : [],
-  );
-  for (let index = 0; index < messageCount; index += 1) {
-    const key = `file-${index}.png`;
-    expect(messages).toContain(JSON.stringify(["caller", key]));
-    expect(attempts.get(key)).toBeGreaterThanOrEqual(1);
-    expect(effects.get(key)).toBe(1);
+  const messageIds = new Set(admitted.map(({ id }) => id));
+  for (const key of expected) {
+    const id = JSON.stringify(["caller", key]);
+    assert(messageIds.has(id), `Missing caller message ${id}`);
+    const count = attempts.get(key);
+    assert(
+      typeof count === "number" && count >= 1,
+      `Expected at least one upload attempt for ${key}, got ${count}`,
+    );
+    assert.equal(effects.get(key), 1, `Expected one upload effect for ${key}`);
   }
   expect([...crashedAt]).toEqual([...cuts].sort((a, b) => a - b));
   return { state: final, writes, crashed: crashedAt.size > 0 };
