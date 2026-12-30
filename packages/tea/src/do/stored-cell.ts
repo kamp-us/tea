@@ -9,7 +9,7 @@
  *
  * A read reassembles a manifest from its parts before anything parses it. A
  * part that is missing, or parts whose bytes do not add up to the manifest's,
- * read as {@link MissingParts} instead of a value, never as a shorter text. So
+ * read as {@link missingParts} instead of a value, never as a shorter text. So
  * does a value that starts `@@es/cell:` and is not a version 1 manifest: a
  * layout this build does not know, or a damaged manifest, is refused, never
  * read as an ordinary value (an ordinary cell is JSON text and starts `{`).
@@ -30,18 +30,8 @@ const GET_BATCH = 128;
 
 const utf8 = new TextEncoder();
 
-/**
- * A cell stored in parts whose parts do not reassemble. `serializedBytes` is
- * the size of the parts read before the first missing one, or of all of them
- * when their total does not match the manifest, or 0 for a manifest this build
- * cannot read.
- */
-export class MissingParts {
-  constructor(
-    readonly key: string,
-    readonly serializedBytes: number,
-  ) {}
-}
+/** The manifest is unreadable, a part is missing, or the byte count disagrees. */
+export const missingParts = Symbol("missingParts");
 
 /** What a stored cell's manifest says: how many parts, and their total bytes. */
 interface Manifest {
@@ -82,7 +72,7 @@ function manifestOf(value: unknown): Manifest | "unreadable" | null {
 
 /**
  * `cells` as stored values: an ordinary value as it is, a manifest as the text
- * its parts join to, or {@link MissingParts} when they do not. Keeps the order
+ * its parts join to, or {@link missingParts} when they do not. Keeps the order
  * of `cells`.
  */
 export async function readStoredCells(
@@ -114,7 +104,7 @@ export async function readStoredCells(
   for (const [key, value] of cells) {
     const manifest = manifests.get(key);
     if (manifest === undefined) read.set(key, value);
-    else if (manifest === "unreadable") read.set(key, new MissingParts(key, 0));
+    else if (manifest === "unreadable") read.set(key, missingParts);
     else read.set(key, joined(partPrefix, key, manifest, parts));
   }
   return read;
@@ -125,18 +115,16 @@ function joined(
   key: string,
   manifest: Manifest,
   parts: ReadonlyMap<string, unknown>,
-): string | MissingParts {
+): string | typeof missingParts {
   const texts: string[] = [];
   let bytes = 0;
   for (let index = 0; index < manifest.parts; index += 1) {
     const text = parts.get(partKey(partPrefix, key, index));
-    if (typeof text !== "string") return new MissingParts(key, bytes);
+    if (typeof text !== "string") return missingParts;
     bytes += utf8.encode(text).byteLength;
     texts.push(text);
   }
-  return bytes === manifest.bytes
-    ? texts.join("")
-    : new MissingParts(key, bytes);
+  return bytes === manifest.bytes ? texts.join("") : missingParts;
 }
 
 /** One stored value read at `key`, reassembled as {@link readStoredCells} does. */

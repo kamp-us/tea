@@ -25,7 +25,7 @@ import {
 } from "./recording-frames";
 import {
   DEFAULT_PART_PREFIX,
-  MissingParts,
+  missingParts,
   readStoredCell,
   readStoredCells,
 } from "./stored-cell";
@@ -183,10 +183,7 @@ export type StoredEventRefusal =
   | FrameRefusal;
 
 /**
- * One stored event cell as read, decoded or refused. `serializedBytes` is the
- * UTF-8 size of the stored text (0 when the value is not text), whether it is
- * stored in one value or, past the value bound, in parts; for a step
- * frame of a recording it is the size of the Msg JSON inside it. A cell refused
+ * One stored event cell as read, decoded or refused. A cell refused
  * as `oversized` is the marker written in place of a frame too large for its
  * row; its `bytes` is the size measured for the frame that was not written.
  */
@@ -195,14 +192,12 @@ export type StoredEvent<M> =
       readonly _tag: "decoded";
       readonly key: string;
       readonly seq: number;
-      readonly serializedBytes: number;
       readonly event: M;
     }
   | {
       readonly _tag: "refused";
       readonly key: string;
       readonly seq: number | null;
-      readonly serializedBytes: number;
       readonly reason: StoredEventRefusal;
       readonly cause?: unknown;
       readonly bytes?: number;
@@ -212,25 +207,20 @@ export type StoredEvent<M> =
  * One stored cell read as a frame of the log. A `message` is a cell of a log
  * written as bare messages, with no evidence. An `init` or `step` frame is a
  * recording frame; its `evidence` is rebuilt only when the read asked for it.
- * `serializedBytes` is the UTF-8 size of the whole stored text and
- * `messageBytes` the size of the Msg JSON inside it. An `init` frame at a
- * moved anchor carries `skipped`, the transitions before it; a boot has none.
+ * An `init` frame at a moved anchor carries `skipped`, the transitions before it.
+ * A boot has none.
  */
 export type StoredFrame<M> =
   | {
       readonly _tag: "message";
       readonly key: string;
       readonly seq: number;
-      readonly serializedBytes: number;
-      readonly messageBytes: number;
       readonly event: M;
     }
   | {
       readonly _tag: "step";
       readonly key: string;
       readonly seq: number;
-      readonly serializedBytes: number;
-      readonly messageBytes: number;
       readonly event: M;
       readonly encoding: EvidenceEncoding;
       readonly evidence?: FrameEvidence;
@@ -239,7 +229,6 @@ export type StoredFrame<M> =
       readonly _tag: "init";
       readonly key: string;
       readonly seq: number;
-      readonly serializedBytes: number;
       readonly restored: boolean;
       readonly provenance: unknown;
       readonly skipped?: number;
@@ -323,8 +312,6 @@ export interface EventLogReader<M> {
   ): AsyncIterable<StoredFrame<M>>;
 }
 
-const utf8 = new TextEncoder();
-
 function parseMeta(raw: string): number {
   return parseMetaCell(raw).lastSeq;
 }
@@ -354,27 +341,16 @@ function decodeStoredEvent<M>(
 ): StoredEvent<M> {
   const seq = Number(key.slice(eventPrefix.length));
   const position = Number.isSafeInteger(seq) ? seq : null;
-  if (value instanceof MissingParts) {
-    return {
-      _tag: "refused",
-      key,
-      seq: position,
-      serializedBytes: value.serializedBytes,
-      reason: "part",
-    };
-  }
   if (typeof value !== "string") {
     return {
       _tag: "refused",
       key,
       seq: position,
-      serializedBytes: 0,
-      reason: "not-text",
+      reason: value === missingParts ? "part" : "not-text",
     };
   }
-  const serializedBytes = utf8.encode(value).byteLength;
   if (position === null) {
-    return { _tag: "refused", key, seq: null, serializedBytes, reason: "key" };
+    return { _tag: "refused", key, seq: null, reason: "key" };
   }
   let raw: unknown;
   try {
@@ -384,7 +360,6 @@ function decodeStoredEvent<M>(
       _tag: "refused",
       key,
       seq: position,
-      serializedBytes,
       reason: "json",
       cause,
     };
@@ -395,15 +370,10 @@ function decodeStoredEvent<M>(
       _tag: "refused",
       key,
       seq: position,
-      serializedBytes,
       reason: "event",
     };
   }
-  return { _tag: "decoded", key, seq: position, serializedBytes, event };
-}
-
-function jsonBytes(value: unknown): number {
-  return utf8.encode(JSON.stringify(value)).byteLength;
+  return { _tag: "decoded", key, seq: position, event };
 }
 
 /**
@@ -439,7 +409,7 @@ async function firstCell(
 
 /** `cell`, or a throw when it is a cell whose parts do not reassemble. */
 function wholeCell(cell: unknown): unknown {
-  if (cell instanceof MissingParts) throw new Error(EVENT_PARTS_MISSING);
+  if (cell === missingParts) throw new Error(EVENT_PARTS_MISSING);
   return cell;
 }
 
@@ -454,23 +424,20 @@ function openRecordingCell(
   | Refused
   | {
       readonly seq: number;
-      readonly serializedBytes: number;
       readonly raw: unknown;
     } {
-  const serializedBytes = utf8.encode(value).byteLength;
   const seq = Number(key.slice(eventPrefix.length));
   const refused = (reason: Refused["reason"], cause?: unknown): Refused => ({
     _tag: "refused",
     key,
     seq: Number.isSafeInteger(seq) ? seq : null,
-    serializedBytes,
     reason,
     ...(cause === undefined ? {} : { cause }),
   });
   if (!Number.isSafeInteger(seq)) return refused("key");
   if (!value.startsWith(RECORDING_PREFIX)) return refused("frame");
   try {
-    return { seq, serializedBytes, raw: JSON.parse(value) };
+    return { seq, raw: JSON.parse(value) };
   } catch (cause) {
     return refused("json", cause);
   }
@@ -492,28 +459,24 @@ function decodeStoredFrame<M>(
   if (typeof value !== "string" || cellFormatOf(value) === "messages") {
     const stored = decodeStoredEvent(eventPrefix, parseEvent, key, value);
     if (stored._tag === "refused") return { frame: stored, encoded: null };
-    const { event, serializedBytes } = stored;
     return {
       frame: {
         _tag: "message",
         key,
         seq: stored.seq,
-        serializedBytes,
-        messageBytes: serializedBytes,
-        event,
+        event: stored.event,
       },
       encoded: null,
     };
   }
   const opened = openRecordingCell(eventPrefix, key, value);
   if ("_tag" in opened) return { frame: opened, encoded: null };
-  const { seq, serializedBytes } = opened;
+  const { seq } = opened;
   const refused = (reason: Refused["reason"]) => ({
     frame: {
       _tag: "refused",
       key,
       seq,
-      serializedBytes,
       reason,
     } satisfies Refused,
     encoded: null,
@@ -525,7 +488,6 @@ function decodeStoredFrame<M>(
         _tag: "refused",
         key,
         seq,
-        serializedBytes,
         reason: "oversized",
         bytes: marker.bytes,
       },
@@ -542,7 +504,6 @@ function decodeStoredFrame<M>(
         _tag: "init",
         key,
         seq,
-        serializedBytes,
         restored,
         provenance,
         ...(skipped > 0 ? { skipped } : {}),
@@ -558,8 +519,6 @@ function decodeStoredFrame<M>(
       _tag: "step",
       key,
       seq,
-      serializedBytes,
-      messageBytes: jsonBytes(encoded.msg),
       event,
       encoding,
     },
@@ -601,7 +560,6 @@ function decodeFoldCell<M>(
     _tag: "refused",
     key,
     seq: opened.seq,
-    serializedBytes: opened.serializedBytes,
     reason,
   });
   const cell = parseCellMsg(opened.raw);
@@ -826,7 +784,6 @@ function openLogReader<M extends { _tag: string }>(
               _tag: "refused",
               key,
               seq: frame.seq,
-              serializedBytes: frame.serializedBytes,
               reason: typeof rebuilt === "string" ? rebuilt : "frame",
             };
         continue;
@@ -860,7 +817,6 @@ function openLogReader<M extends { _tag: string }>(
         _tag: "decoded",
         key: frame.key,
         seq: frame.seq,
-        serializedBytes: frame.messageBytes,
         event: frame.event,
       };
     }
