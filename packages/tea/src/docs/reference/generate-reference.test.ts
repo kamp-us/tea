@@ -1,9 +1,10 @@
 /**
- * The reference-docs drift gate — one file, two mutually exclusive modes keyed
- * on the `TEA_DOCS_WRITE` env flag (mirrors the shipped b8e docs factory):
+ * The reference-docs drift gate uses `TEA_DOCS_WRITE` to select a single job.
  *
  *   - TEA_DOCS_WRITE=1 → regenerate: write every page to disk (the `docs:reference`
  *     script). Nothing is asserted; this is the author-side regen.
+ *   - TEA_DOCS_WRITE=check → refuse strays before regenerating. The writer
+ *     removes them, so checking afterwards would hide unexpected files.
  *   - unset → the mechanism proofs: the drift guard fires on a tampered page,
  *     `docs/reference/` holds nothing the generator does not write, every
  *     function row carries its signature, every page and catalog row prints the
@@ -11,8 +12,7 @@
  *     Whether the committed pages match source is `docs:reference:check`'s
  *     alone (ADR 0008), which regenerates and prints the patch.
  *
- * Both modes generate, and generating refuses a public export with no TSDoc
- * summary, so an undescribed export fails either one.
+ * Generating refuses a public export with no TSDoc summary in every mode.
  */
 
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
@@ -35,6 +35,11 @@ import {
 import { tierOf } from "./tier-table";
 
 const WRITE = process.env.TEA_DOCS_WRITE === "1";
+const CHECK = process.env.TEA_DOCS_WRITE === "check";
+
+async function expectNoStrays() {
+  expect(await collectReferenceStrays()).toEqual([]);
+}
 
 // One typedoc run serves every test that only renders.
 let loaded: Promise<ReferenceInputs> | undefined;
@@ -58,16 +63,16 @@ const exportRows = (page: string) =>
 
 // typedoc compiles the whole package on each generate; give it real headroom.
 describe("reference generator", { timeout: 120_000 }, () => {
-  describe.runIf(WRITE)(
-    "reference docs — regenerate (TEA_DOCS_WRITE=1)",
-    () => {
-      it("writes every generated page to docs/reference/", async () => {
-        await writeReferenceDocs();
-      });
-    },
+  it.runIf(WRITE)("writes every generated page to docs/reference/", () =>
+    writeReferenceDocs(),
   );
 
-  describe.skipIf(WRITE)("reference docs — drift gate", () => {
+  it.runIf(CHECK)("refuses stray files before regenerating", async () => {
+    await expectNoStrays();
+    await writeReferenceDocs();
+  });
+
+  describe.skipIf(WRITE || CHECK)("reference docs — drift gate", () => {
     it("the drift guard fires when a committed page is tampered", async () => {
       const docs = renderReferenceDocs(await inputs());
       const tampered = "index.md";
@@ -255,11 +260,10 @@ describe("reference generator", { timeout: 120_000 }, () => {
       );
     });
 
-    // `docs:reference:check` runs this one by name, before it regenerates: the
-    // writer removes a stray, so afterwards there is nothing left to catch.
-    it("docs/reference/ holds nothing the generator does not write", async () => {
-      expect(await collectReferenceStrays()).toEqual([]);
-    });
+    it(
+      "docs/reference/ holds nothing the generator does not write",
+      expectNoStrays,
+    );
 
     it("a file the generator did not write is named as a stray, and the writer removes it", async () => {
       const root = await mkdtemp(join(tmpdir(), "tea-reference-"));
