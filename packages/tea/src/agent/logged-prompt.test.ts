@@ -15,9 +15,7 @@
  *   - a call the State no longer waits on is not made again, whichever released writer logged it;
  *   - a call logged with no id refuses the wake, and the log stays as it was.
  */
-import { cpSync, mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -29,6 +27,7 @@ import { eventSourcedStore } from "../persistence";
 import { recover, run } from "../promise";
 import { type AnyCmdDef, cmdContractOver } from "../pure/core";
 import {
+  copyReleasedLog,
   expectOwedCallKept,
   expectWakeRefused,
   releasedLogs,
@@ -310,9 +309,7 @@ describe("a log written before the prompt was left out of it", () => {
 
   it("wakes, runs the call it owed with the prompt it was written with, and finishes", async () => {
     const asked: (readonly AgentMessage[])[] = [];
-    // The run appends to the log it wakes, so it wakes a copy.
-    const dir = mkdtempSync(join(tmpdir(), "tea-written-by-0.42-"));
-    cpSync(fixture.pathname, dir, { recursive: true });
+    const dir = copyReleasedLog(fixture);
     const store = eventSourcedStore(fileJournal(dir), {
       state: anything<unknown>(),
       message: anything<{ _tag: string }>(),

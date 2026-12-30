@@ -24,6 +24,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -75,6 +76,8 @@ if (otelImporters.join() !== join("otel", "index.js")) {
 // `catalog:` specifier to the pnpm-workspace.yaml range (#358), and `npm pack`
 // ships the `catalog:` string verbatim, which no consumer's npm can install.
 const work = mkdtempSync(join(tmpdir(), "tea-clean-install-"));
+// The tarball and both consumers belong to this check, including when fail() exits.
+process.once("exit", () => rmSync(work, { recursive: true, force: true }));
 run("pnpm", ["pack", "--pack-destination", work], pkgDir);
 const tarball = readdirSync(work).find((f) => f.endsWith(".tgz"));
 if (!tarball) fail("pnpm pack produced no tarball");

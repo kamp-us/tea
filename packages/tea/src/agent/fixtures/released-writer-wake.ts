@@ -1,11 +1,16 @@
 /**
  * Waking an agent run that a released build of tea logged and left inside a model call. Both engines' `logged-prompt.test.ts` hold a wake to the same outcome through this.
  */
-import { cpSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { expect } from "vitest";
+import { expect, onTestFinished } from "vitest";
 import { z } from "zod";
 import type { Cmd, Schema } from "../../index";
 import {
@@ -97,15 +102,18 @@ const storeIn = (dir: string, snapshotEvery: number) =>
     snapshotEvery,
   });
 
+/** Waking appends to a log. Give each test its own writable copy of the fixture. */
+export function copyReleasedLog(source: URL): string {
+  const dir = mkdtempSync(join(tmpdir(), "tea-released-writer-"));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(source, dir, { recursive: true });
+  return dir;
+}
+
 /** A copy of the log at `path` for a wake to append to, and its stores. */
 function copyOf(path: string, snapshotEvery: number) {
-  const dir = mkdtempSync(join(tmpdir(), "tea-released-writer-"));
-  cpSync(
-    fileURLToPath(
-      new URL(`./written-by-old-writers/${path}/`, import.meta.url),
-    ),
-    dir,
-    { recursive: true },
+  const dir = copyReleasedLog(
+    new URL(`./written-by-old-writers/${path}/`, import.meta.url),
   );
   return {
     store: () => storeIn(dir, snapshotEvery),
