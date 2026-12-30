@@ -114,6 +114,7 @@ function oldRecording<S, M extends { _tag: string }>(
   machine: Machine<S, M, Cmd, Sub, undefined>,
   msgs: readonly M[],
   provenance: unknown,
+  { copiesPerStep = 1, level }: { copiesPerStep?: number; level?: number } = {},
 ): [string, string][] {
   const utf8 = new TextEncoder();
   const base64 = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
@@ -126,7 +127,7 @@ function oldRecording<S, M extends { _tag: string }>(
     if (known !== undefined) return known;
     const stateBytes = utf8.encode(stateText);
     const made = {
-      full: base64(deflateRawSync(stateBytes)),
+      full: base64(deflateRawSync(stateBytes, { level })),
       cmds: base64(createDelta(stateBytes, utf8.encode(cmdsText))),
     };
     encoded.set(`${stateText}${cmdsText}`, made);
@@ -146,23 +147,20 @@ function oldRecording<S, M extends { _tag: string }>(
       }),
     ],
   ];
-  msgs.forEach((msg, at) => {
+  for (const msg of msgs) {
     [state, cmds] = applyCell(machine, state, msg);
-    cells.push([
-      key(at + 2),
-      JSON.stringify({
-        tea: "recording/1",
-        frame: "step",
-        msg,
-        evidence: evidence(state, cmds),
-      }),
-    ]);
-  });
-  cells.push(["@@es/meta", JSON.stringify({ lastSeq: msgs.length + 1 })]);
-  cells.push([
-    "@@es/snapshot",
-    JSON.stringify({ seq: msgs.length + 1, state }),
-  ]);
+    const frame = JSON.stringify({
+      tea: "recording/1",
+      frame: "step",
+      msg,
+      evidence: evidence(state, cmds),
+    });
+    for (let i = 0; i < copiesPerStep; i++)
+      cells.push([key(cells.length + 1), frame]);
+  }
+  const lastSeq = cells.length;
+  cells.push(["@@es/meta", JSON.stringify({ lastSeq })]);
+  cells.push(["@@es/snapshot", JSON.stringify({ seq: lastSeq, state })]);
   return cells;
 }
 
@@ -602,18 +600,20 @@ describe("convertDoLog — deleting an old log of large parts", () => {
     init: (): ReturnType<typeof counter.init> => [
       {
         ...fresh,
-        items: [...fresh.items, randomBytes(2_200_000).toString("base64")],
+        items: [...fresh.items, "x".repeat(2_220_000)],
       },
       [],
     ],
   };
+  // Each reset leaves the same State and Cmds. Encode its frame once, then
+  // store it at every sequence number. Deflate level 0 keeps the parts large
+  // without generating and compressing random bytes to defeat compression.
   const old = () =>
     inParts(
-      oldRecording(
-        large,
-        Array.from({ length: STEPS }, (): Msg => ({ _tag: "reset" })),
-        null,
-      ),
+      oldRecording(large, [{ _tag: "reset" }], null, {
+        copiesPerStep: STEPS,
+        level: 0,
+      }),
       PART_BYTES,
     );
 
