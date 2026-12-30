@@ -71,11 +71,16 @@ const TRANSACTION = /^\s*(begin|commit|rollback|savepoint|release|end)\b/i;
 
 type Bound = string | number | null | Uint8Array;
 
-const exactBuffer = (view: Uint8Array): ArrayBuffer =>
-  view.buffer.slice(
-    view.byteOffset,
-    view.byteOffset + view.byteLength,
-  ) as ArrayBuffer;
+// node:sqlite gives each BLOB a fresh buffer covering exactly the column's bytes.
+// Keep plain row objects without building entry pairs or copying the bytes again.
+function storageRow(row: Record<string, unknown>) {
+  const result = { ...row };
+  for (const key of Object.keys(row)) {
+    const value = row[key];
+    if (value instanceof Uint8Array) result[key] = value.buffer;
+  }
+  return result;
+}
 
 export function fakeDoSqlStorage(options: FakeSqlOptions = {}): FakeSqlStorage {
   const db = options.db ?? new DatabaseSync(":memory:");
@@ -134,8 +139,6 @@ export function fakeDoSqlStorage(options: FakeSqlOptions = {}): FakeSqlStorage {
       : value instanceof Uint8Array
         ? value.byteLength
         : 0;
-  const out = (value: unknown): unknown =>
-    value instanceof Uint8Array ? exactBuffer(value) : value;
 
   const statements = new Map<string, StatementSync>();
   const prepared = (query: string): StatementSync => {
@@ -164,11 +167,7 @@ export function fakeDoSqlStorage(options: FakeSqlOptions = {}): FakeSqlStorage {
       rowsWritten = Number(statement.run(...values).changes);
       tally.writeStatements += 1;
     } else if (READ.test(query)) {
-      rows = statement
-        .all(...values)
-        .map((row) =>
-          Object.fromEntries(Object.entries(row).map(([k, v]) => [k, out(v)])),
-        );
+      rows = statement.all(...values).map(storageRow);
     } else {
       if (SCHEMA.test(query)) tally.schemaStatements += 1;
       statement.run(...values);
