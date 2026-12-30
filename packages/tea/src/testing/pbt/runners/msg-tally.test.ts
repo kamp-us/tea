@@ -913,11 +913,14 @@ describe("a property on a large state", () => {
         _tag: (["bump", "flip", "a", "b", "c", "d"] as const)[i % 6] ?? "a",
       }),
     );
-    const { steps } = foldEvents(machine, {}, null, msgs);
+    const { states, steps } = foldEvents(machine, {}, null, msgs);
 
+    // One step's next State is the following step's previous State.
+    let previous = structuralHash(states[0]);
     for (const step of steps) {
-      const changed = structuralHash(step.next) !== structuralHash(step.prev);
-      expect(actedOnStep(step.prev, step.next)).toBe(changed);
+      const next = structuralHash(step.next);
+      expect(actedOnStep(step.prev, step.next)).toBe(next !== previous);
+      previous = next;
     }
   });
 });
